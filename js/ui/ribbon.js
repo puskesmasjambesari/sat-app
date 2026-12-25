@@ -1,5 +1,6 @@
 /**
- * Ribbon & Shell Controller — Mengelola Top Bar, File Menu, Analysis Ribbon,
+ * Ribbon & Shell Controller — SAT v1.1
+ * Mengelola Top Bar, File Menu, Analysis Ribbon (dengan sub-kelompok & requiresData),
  * Welcome Dropzone, Modal Data Library, Modal Pemilih Sheet Excel, dan Toast.
  */
 import { eventBus, EVENTS } from "../core/eventBus.js";
@@ -11,7 +12,6 @@ export class RibbonUI {
     this._presets = [];
     this._activeRibbonCatId = null;
 
-    // Elemen DOM utama
     this.elFileBtn = document.getElementById("btn-file-menu");
     this.elFileDropdown = document.getElementById("file-dropdown");
     this.elActOpenFile = document.getElementById("act-open-file");
@@ -57,20 +57,30 @@ export class RibbonUI {
 
   _renderRibbonCategories() {
     const categories = registry.getCategories();
+    const hasData = dataStore.hasData();
+
     this.elRibbonTrack.innerHTML = categories
-      .map(
-        (cat) => `
-          <button class="ribbon-btn" type="button" data-cat-id="${cat.id}" disabled>
+      .map((cat) => {
+        const disabledAttr = cat.requiresData !== false && !hasData ? "disabled" : "";
+        return `
+          <button class="ribbon-btn" type="button" data-cat-id="${cat.id}" ${disabledAttr}>
             ${cat.icon}
             <span>${cat.label}</span>
           </button>
-        `
-      )
+        `;
+      })
       .join("");
   }
 
+  _syncRibbonAvailability() {
+    const hasData = dataStore.hasData();
+    this.elRibbonTrack.querySelectorAll(".ribbon-btn").forEach((btn) => {
+      const cat = registry.getCategory(btn.dataset.catId);
+      btn.disabled = cat?.requiresData !== false && !hasData;
+    });
+  }
+
   _bindEvents() {
-    // Toggle File Menu
     this.elFileBtn.addEventListener("click", (e) => {
       e.stopPropagation();
       this._closeRibbonDropdown();
@@ -79,7 +89,6 @@ export class RibbonUI {
       this.elFileBtn.setAttribute("aria-expanded", String(willOpen));
     });
 
-    // Aksi File Menu
     this.elActOpenFile.addEventListener("click", () => {
       this._closeFileDropdown();
       this.elHiddenFileInput.value = "";
@@ -105,20 +114,18 @@ export class RibbonUI {
       this._closeFileDropdown();
       eventBus.emit(EVENTS.EXPORT_ALL_REQUESTED, { format: "excel" });
     });
-    
+
     this.elActCloseData.addEventListener("click", () => {
       this._closeFileDropdown();
       dataStore.clear();
       this.showToast("Dataset aktif ditutup.", "info");
     });
 
-    // Input file tersembunyi
     this.elHiddenFileInput.addEventListener("change", (e) => {
       const file = e.target.files?.[0];
       if (file) this._handleFileUpload(file);
     });
 
-    // Welcome Dropzone (klik & drag-and-drop)
     this.elBtnWelcomeBrowse.addEventListener("click", (e) => {
       e.stopPropagation();
       this.elHiddenFileInput.value = "";
@@ -156,15 +163,14 @@ export class RibbonUI {
       if (file) this._handleFileUpload(file);
     });
 
-    // Sakelar Data View / Analysis View
     this.elBtnViewData.addEventListener("click", () => {
       eventBus.emit(EVENTS.VIEW_CHANGED, "data");
     });
+
     this.elBtnViewAnalysis.addEventListener("click", () => {
       eventBus.emit(EVENTS.VIEW_CHANGED, "analysis");
     });
 
-    // Klik kategori Ribbon
     this.elRibbonTrack.addEventListener("click", (e) => {
       const btn = e.target.closest(".ribbon-btn");
       if (!btn || btn.disabled) return;
@@ -179,7 +185,6 @@ export class RibbonUI {
       }
     });
 
-    // Tutup modal preset
     document.querySelectorAll("[data-close-modal]").forEach((btn) => {
       btn.addEventListener("click", () => {
         const id = btn.dataset.closeModal;
@@ -193,7 +198,6 @@ export class RibbonUI {
       }
     });
 
-    // Tutup dropdown saat klik luar atau tekan Escape
     document.addEventListener("click", () => {
       this._closeFileDropdown();
       this._closeRibbonDropdown();
@@ -219,18 +223,9 @@ export class RibbonUI {
       this.elBtnViewAnalysis.disabled = false;
       this.elActExportCsv.disabled = false;
       this.elActCloseData.disabled = false;
-
-      this.elRibbonTrack.querySelectorAll(".ribbon-btn").forEach((b) => {
-        b.disabled = false;
-      });
+      this._syncRibbonAvailability();
     });
 
-    eventBus.on(EVENTS.RESULTS_UPDATED, ({ instances }) => {
-      const hasRes = Array.isArray(instances) && instances.length > 0;
-      if (this.elActExportAllWord) this.elActExportAllWord.disabled = !hasRes;
-      if (this.elActExportAllExcel) this.elActExportAllExcel.disabled = !hasRes;
-    });
-    
     eventBus.on(EVENTS.DATA_CLOSED, () => {
       this.elDatasetBadge.classList.add("empty");
       this.elDatasetBadgeText.textContent = "Belum ada dataset dimuat";
@@ -240,10 +235,7 @@ export class RibbonUI {
       this.elActExportCsv.disabled = true;
       this.elActCloseData.disabled = true;
       this._closeRibbonDropdown();
-
-      this.elRibbonTrack.querySelectorAll(".ribbon-btn").forEach((b) => {
-        b.disabled = true;
-      });
+      this._syncRibbonAvailability();
     });
 
     eventBus.on(EVENTS.VIEW_CHANGED, (view) => {
@@ -252,6 +244,12 @@ export class RibbonUI {
       this.elBtnViewData.setAttribute("aria-selected", String(isData));
       this.elBtnViewAnalysis.classList.toggle("active", !isData);
       this.elBtnViewAnalysis.setAttribute("aria-selected", String(!isData));
+    });
+
+    eventBus.on(EVENTS.RESULTS_UPDATED, ({ instances }) => {
+      const hasRes = Array.isArray(instances) && instances.length > 0;
+      if (this.elActExportAllWord) this.elActExportAllWord.disabled = !hasRes;
+      if (this.elActExportAllExcel) this.elActExportAllExcel.disabled = !hasRes;
     });
 
     eventBus.on(EVENTS.TOAST, ({ message, type = "info" }) => {
@@ -370,7 +368,7 @@ export class RibbonUI {
   }
 
   _openRibbonDropdown(catId, triggerBtn) {
-    const category = registry.getCategories().find((c) => c.id === catId);
+    const category = registry.getCategory(catId);
     if (!category) return;
 
     this._activeRibbonCatId = catId;
@@ -378,22 +376,31 @@ export class RibbonUI {
       b.classList.toggle("active", b.dataset.catId === catId);
     });
 
-    this.elRibbonDropdown.innerHTML = category.modules
-      .map((mod) => {
-        const isReady = mod.status === "ready";
-        const badgeLabel = isReady ? mod.engine : mod.status === "planned-t2" ? "Tahap 2" : "Migrasi ST";
-        return `
-          <button class="ribbon-subitem" type="button" data-mod-id="${mod.id}">
-            <span>${this._esc(mod.name)}</span>
-            <span class="engine-tag">${badgeLabel}</span>
-          </button>
-        `;
-      })
-      .join("");
+    let lastGroup = null;
+    const htmlParts = [];
 
-    // Posisikan dropdown sejajar tombol kategori
+    for (const mod of category.modules) {
+      if (mod.group && mod.group !== lastGroup) {
+        htmlParts.push(`<div class="ribbon-group-label">${this._esc(mod.group)}</div>`);
+        lastGroup = mod.group;
+      }
+
+      const isReady = mod.status === "ready";
+      const badgeClass = isReady ? "engine-tag ready" : "engine-tag";
+      const badgeLabel = isReady ? mod.engine : "Migrasi ST";
+
+      htmlParts.push(`
+        <button class="ribbon-subitem" type="button" data-mod-id="${mod.id}">
+          <span>${this._esc(mod.name)}</span>
+          <span class="${badgeClass}">${badgeLabel}</span>
+        </button>
+      `);
+    }
+
+    this.elRibbonDropdown.innerHTML = htmlParts.join("");
+
     const rect = triggerBtn.getBoundingClientRect();
-    const maxLeft = Math.max(12, window.innerWidth - 280);
+    const maxLeft = Math.max(12, window.innerWidth - 290);
     this.elRibbonDropdown.style.left = `${Math.min(rect.left, maxLeft)}px`;
     this.elRibbonDropdown.classList.remove("hidden");
 
@@ -404,13 +411,23 @@ export class RibbonUI {
         const modMeta = registry.getModuleMeta(modId);
         this._closeRibbonDropdown();
 
-        if (modMeta && modMeta.status === "ready") {
+        if (!modMeta) return;
+
+        if (modMeta.requiresData !== false && !dataStore.hasData()) {
+          this.showToast("Muat dataset terlebih dahulu sebelum menjalankan analisis ini.", "info");
+          return;
+        }
+
+        if (modMeta.status === "ready") {
+          this.elBtnViewAnalysis.disabled = false;
           eventBus.emit(EVENTS.VIEW_CHANGED, "analysis");
           eventBus.emit(EVENTS.MODULE_SELECTED, modMeta);
         } else {
-          eventBus.emit(EVENTS.VIEW_CHANGED, "analysis");
+          if (dataStore.hasData()) {
+            eventBus.emit(EVENTS.VIEW_CHANGED, "analysis");
+          }
           this.showToast(
-            `Modul "${modMeta?.name || modId}" terdaftar pada arsitektur SAT dan akan diaktifkan pada Tahap 2 / sesi migrasi ST Engine.`,
+            `Modul "${modMeta.name}" sudah terdaftar di SAT dan siap diisi pada sesi migrasi ST Engine.`,
             "info"
           );
         }
