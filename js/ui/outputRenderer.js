@@ -92,6 +92,7 @@ export class OutputRendererUI {
 
     this.elPanel.innerHTML = `${topbarHtml}${statusHtml}${cardsHtml}`;
     this._bindEvents();
+    this.elPanel.scrollTop = prevScrollTop;
   }
 
   _renderInstanceCard(inst, isActive) {
