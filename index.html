@@ -1,0 +1,268 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>SAT — Statistikian Analytic Tools</title>
+  <link rel="stylesheet" href="./css/tokens.css" />
+  <link rel="stylesheet" href="./css/layout.css" />
+  <link rel="stylesheet" href="./css/datagrid.css" />
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <!-- TOP BAR -->
+    <header class="topbar">
+      <div class="topbar-left">
+        <div class="menu-wrapper">
+          <button id="btn-file-menu" class="btn-file" type="button" aria-haspopup="true" aria-expanded="false">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <line x1="3" y1="6" x2="21" y2="6"></line>
+              <line x1="3" y1="12" x2="21" y2="12"></line>
+              <line x1="3" y1="18" x2="21" y2="18"></line>
+            </svg>
+            <span>File</span>
+          </button>
+          <div id="file-dropdown" class="dropdown-menu hidden" role="menu">
+            <button id="act-open-file" class="dropdown-item" type="button" role="menuitem">
+              <span>Buka File (CSV / Excel)...</span>
+            </button>
+            <button id="act-open-presets" class="dropdown-item" type="button" role="menuitem">
+              <span>Data Library (Preset)...</span>
+            </button>
+            <div class="dropdown-divider"></div>
+            <button id="act-export-csv" class="dropdown-item" type="button" role="menuitem" disabled>
+              <span>Simpan Data sebagai CSV</span>
+            </button>
+            <button id="act-close-data" class="dropdown-item danger" type="button" role="menuitem" disabled>
+              <span>Tutup Dataset Aktif</span>
+            </button>
+          </div>
+        </div>
+
+        <div class="brand">
+          <span class="brand-logo">SAT</span>
+          <span class="brand-name">Statistikian Analytic Tools</span>
+        </div>
+      </div>
+
+      <div class="topbar-center">
+        <div id="dataset-badge" class="dataset-badge empty">
+          <span class="badge-dot"></span>
+          <span id="dataset-badge-text">Belum ada dataset dimuat</span>
+        </div>
+      </div>
+
+      <div class="topbar-right">
+        <div class="view-switcher" role="tablist" aria-label="Workspace View">
+          <button id="btn-view-data" class="view-tab active" type="button" role="tab" aria-selected="true" disabled>
+            Data View
+          </button>
+          <button id="btn-view-analysis" class="view-tab" type="button" role="tab" aria-selected="false" disabled>
+            Analysis View
+          </button>
+        </div>
+      </div>
+
+      <input id="hidden-file-input" type="file" accept=".csv,.tsv,.txt,.xlsx,.xls" hidden />
+    </header>
+
+    <!-- ANALYSIS RIBBON (Gaya JASP) -->
+    <nav class="ribbon" aria-label="Analysis Categories">
+      <div id="ribbon-categories" class="ribbon-track"></div>
+      <div id="ribbon-dropdown" class="ribbon-dropdown hidden" role="menu"></div>
+    </nav>
+
+    <!-- WORKSPACE UTAMA -->
+    <main id="workspace" class="workspace">
+      <!-- 1. WELCOME / DATA LIBRARY SCREEN -->
+      <section id="welcome-screen" class="welcome-screen">
+        <div class="welcome-container">
+          <div class="welcome-header">
+            <h1>Statistikian Analytic Tools</h1>
+            <p>Satu dataset, berbagai analisis statistik langsung di browser Anda — ringan, cepat, dan tanpa membebani server.</p>
+          </div>
+
+          <div class="welcome-grid">
+            <!-- Panel Import File -->
+            <div class="welcome-card">
+              <div class="card-head">
+                <h2>Muat Dataset Lokal</h2>
+                <span class="pill">CSV · TSV · XLSX · XLS</span>
+              </div>
+              <div id="welcome-dropzone" class="dropzone" tabindex="0" role="button" aria-label="Pilih atau tarik file data ke sini">
+                <svg class="dropzone-icon" width="40" height="40" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6">
+                  <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
+                  <polyline points="17 8 12 3 7 8"></polyline>
+                  <line x1="12" y1="3" x2="12" y2="15"></line>
+                </svg>
+                <p class="dropzone-title">Tarik dan letakkan file data di sini</p>
+                <p class="dropzone-sub">atau klik untuk memilih dari komputer Anda</p>
+                <button id="btn-welcome-browse" class="btn-primary" type="button">Pilih File Data</button>
+              </div>
+              <p class="card-footnote">
+                Seluruh pemrosesan dilakukan 100% di browser perangkat Anda. Data tidak pernah dikirim ke server eksternal.
+              </p>
+            </div>
+
+            <!-- Panel Data Library (Preset) -->
+            <div class="welcome-card">
+              <div class="card-head">
+                <h2>Data Library (Preset)</h2>
+                <span class="pill">Siap Uji</span>
+              </div>
+              <div id="welcome-preset-list" class="preset-list">
+                <div class="preset-loading">Memuat daftar preset...</div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 2. DATA VIEW (Spreadsheet + Variable Summary) -->
+      <section id="view-data" class="workspace-pane hidden">
+        <div class="dataview-toolbar">
+          <div class="toolbar-left">
+            <div class="subtab-group" role="tablist">
+              <button id="tab-grid-view" class="subtab active" type="button" role="tab" aria-selected="true">
+                Data Grid
+              </button>
+              <button id="tab-var-view" class="subtab" type="button" role="tab" aria-selected="false">
+                Variable Summary
+              </button>
+            </div>
+            <div id="data-summary-strip" class="summary-strip"></div>
+          </div>
+
+          <div id="grid-controls" class="toolbar-right">
+            <select id="filter-col-select" class="ctrl-select" title="Cakupan kolom pencarian" aria-label="Cakupan kolom pencarian">
+              <option value="__ALL__">Semua Kolom</option>
+            </select>
+            <input id="filter-search-input" class="ctrl-input" type="search" placeholder="Cari nilai baris..." aria-label="Cari nilai baris" />
+            <button id="btn-filter-missing" class="ctrl-btn" type="button" aria-pressed="false" title="Tampilkan hanya baris yang memiliki nilai kosong">
+              Hanya Missing
+            </button>
+            <label class="ctrl-decimal" title="Presisi tampilan desimal (hanya visual)">
+              <span>Desimal:</span>
+              <select id="decimal-select" class="ctrl-select-sm">
+                <option value="auto" selected>Auto</option>
+                <option value="2">2</option>
+                <option value="3">3</option>
+                <option value="4">4</option>
+              </select>
+            </label>
+            <button id="btn-reset-view" class="ctrl-btn subtle hidden" type="button">Reset Tampilan</button>
+          </div>
+        </div>
+
+        <div id="filter-banner" class="filter-banner hidden">
+          <span id="filter-banner-text"></span>
+          <button id="btn-banner-reset" class="link-btn" type="button">Kembalikan Tampilan Asli</button>
+        </div>
+
+        <!-- Sub-Tab A: Virtual Scroll Data Grid -->
+        <div id="datagrid-wrapper" class="datagrid-wrapper">
+          <div id="grid-viewport" class="grid-viewport">
+            <div id="grid-header" class="grid-header" role="row"></div>
+            <div id="grid-spacer" class="grid-spacer">
+              <div id="grid-rows" class="grid-rows"></div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Sub-Tab B: Variable Summary -->
+        <div id="varsummary-wrapper" class="varsummary-wrapper hidden">
+          <div class="varsummary-scroll">
+            <table id="varsummary-table" class="varsummary-table">
+              <thead>
+                <tr>
+                  <th class="col-idx">#</th>
+                  <th>Nama Variabel</th>
+                  <th>Skala Pengukuran</th>
+                  <th>Tipe Data</th>
+                  <th class="num">Valid N</th>
+                  <th class="num">Missing N (%)</th>
+                  <th class="num">Unique</th>
+                  <th class="num">Min</th>
+                  <th class="num">Max</th>
+                </tr>
+              </thead>
+              <tbody id="varsummary-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- 3. ANALYSIS VIEW (Kerangka Split-Pane untuk Tahap 2) -->
+      <section id="view-analysis" class="workspace-pane hidden">
+        <div class="analysis-split">
+          <aside id="config-panel" class="config-panel">
+            <div class="empty-analysis-hint">
+              <h3>Panel Konfigurasi Analisis</h3>
+              <p>Pilih metode analisis dari menu Ribbon di atas untuk mengatur variabel dan opsi estimasi.</p>
+            </div>
+          </aside>
+          <div id="split-resizer" class="split-resizer" title="Geser untuk mengubah lebar panel"></div>
+          <div id="results-panel" class="results-panel">
+            <div class="empty-analysis-hint">
+              <h3>Panel Hasil Statistik</h3>
+              <p>Output tabel berstandar APA dan grafik vektor akan ditampilkan di sini setelah Anda menekan <strong>Run Analysis</strong>.</p>
+              <span class="stage-tag">Mesin Eksekusi &amp; Output Renderer siap diaktifkan pada Tahap 2</span>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- POPOVER UBAH SKALA VARIABEL -->
+  <div id="scale-popover" class="scale-popover hidden" role="menu">
+    <div class="popover-title">Skala Pengukuran</div>
+    <button class="scale-opt" data-measure="scale" type="button">
+      <span class="measure-icon scale"></span>
+      <span>Scale (Interval / Rasio)</span>
+    </button>
+    <button class="scale-opt" data-measure="ordinal" type="button">
+      <span class="measure-icon ordinal"></span>
+      <span>Ordinal (Peringkat)</span>
+    </button>
+    <button class="scale-opt" data-measure="nominal" type="button">
+      <span class="measure-icon nominal"></span>
+      <span>Nominal (Kategori)</span>
+    </button>
+  </div>
+
+  <!-- MODAL DATA LIBRARY -->
+  <div id="modal-presets" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="modal-presets-title">
+    <div class="modal-box">
+      <div class="modal-header">
+        <h3 id="modal-presets-title">Data Library (Preset SAT)</h3>
+        <button class="modal-close" data-close-modal="modal-presets" type="button" aria-label="Tutup">&times;</button>
+      </div>
+      <div id="modal-preset-list" class="modal-body preset-list"></div>
+    </div>
+  </div>
+
+  <!-- MODAL PEMILIH SHEET EXCEL -->
+  <div id="modal-sheet-picker" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="modal-sheet-title">
+    <div class="modal-box modal-sm">
+      <div class="modal-header">
+        <h3 id="modal-sheet-title">Pilih Worksheet Excel</h3>
+        <button class="modal-close" id="btn-sheet-close" type="button" aria-label="Tutup">&times;</button>
+      </div>
+      <div class="modal-body">
+        <p id="sheet-picker-desc" class="modal-desc"></p>
+        <div id="sheet-picker-list" class="sheet-list"></div>
+      </div>
+      <div class="modal-footer">
+        <button id="btn-sheet-cancel" class="ctrl-btn" type="button">Batal</button>
+        <button id="btn-sheet-confirm" class="btn-primary" type="button">Muat Sheet</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- TOAST NOTIFICATIONS -->
+  <div id="toast-container" class="toast-container" aria-live="polite"></div>
+
+  <script type="module" src="./js/app.js"></script>
+</body>
+</html>
