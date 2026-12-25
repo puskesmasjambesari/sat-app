@@ -1,0 +1,14 @@
+{
+  "version": "1.0",
+  "presets": [
+    {
+      "id": "general-cross-section",
+      "name": "General Cross-Section Dataset",
+      "file": "general_cross_section.csv",
+      "rows": 60,
+      "cols": 9,
+      "description": "Dataset campuran Scale, Ordinal, Nominal (2 & 3 grup), biner (0/1), serta 4 sel missing value untuk uji validasi.",
+      "tags": ["Descriptives", "T-Test / ANOVA", "OLS", "Logistic", "GLM", "Path"]
+    }
+  ]
+}
