@@ -1,0 +1,74 @@
+:root {
+  /* Palet Warna Bergaya JASP (Profesional, Bersih, Kontras Tinggi) */
+  --bg-app: #f3f5f8;
+  --bg-surface: #ffffff;
+  --bg-subtle: #f8fafc;
+  --bg-hover: #edf2f7;
+  --bg-active: #e2ecf5;
+
+  --brand-primary: #1a659e;
+  --brand-primary-hover: #144f7d;
+  --brand-primary-soft: #e7f1f9;
+  --brand-dark: #102a43;
+
+  --text-primary: #1e293b;
+  --text-secondary: #475569;
+  --text-muted: #64748b;
+  --text-missing: #94a3b8;
+
+  --border-color: #d8e0e8;
+  --border-strong: #bcc8d4;
+
+  --color-scale: #1a659e;
+  --color-ordinal: #0f766e;
+  --color-nominal: #b45309;
+
+  --color-warning-bg: #fffbeb;
+  --color-warning-border: #fcd34d;
+  --color-warning-text: #92400e;
+
+  --color-danger: #b91c1c;
+  --color-danger-bg: #fef2f2;
+  --color-success: #15803d;
+
+  /* Tipografi */
+  --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+
+  /* Dimensi Layout */
+  --topbar-height: 44px;
+  --ribbon-height: 56px;
+  --row-height: 30px;
+  --header-height: 36px;
+
+  /* Efek & Radius */
+  --radius-sm: 4px;
+  --radius-md: 6px;
+  --radius-lg: 10px;
+  --shadow-sm: 0 1px 2px rgba(16, 42, 67, 0.06);
+  --shadow-md: 0 6px 18px rgba(16, 42, 67, 0.12);
+  --shadow-lg: 0 14px 34px rgba(16, 42, 67, 0.18);
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  height: 100%;
+  font-family: var(--font-sans);
+  font-size: 13px;
+  color: var(--text-primary);
+  background: var(--bg-app);
+  overflow: hidden;
+  -webkit-font-smoothing: antialiased;
+}
+
+.hidden {
+  display: none !important;
+}
