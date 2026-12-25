@@ -48,7 +48,7 @@ export class ConfigPanelUI {
     eventBus.on(EVENTS.VARIABLE_MEASURE_CHANGED, () => {
       if (this._activeModule) {
         this._pruneIncompatibleSlotVars();
-        this._renderPanel();
+        this._renderPanel(true);
       }
     });
 
@@ -98,7 +98,8 @@ export class ConfigPanelUI {
         this._config = this._buildDefaultConfig(modDef);
       }
 
-      this._renderPanel();
+      // Saat membuka modul baru, mulai gulir dari posisi paling atas (false)
+      this._renderPanel(false);
     } catch (err) {
       console.error("[ConfigPanelUI] Gagal memuat modul:", err);
       eventBus.emit(EVENTS.TOAST, {
@@ -164,12 +165,20 @@ export class ConfigPanelUI {
     `;
   }
 
-  _renderPanel() {
+  _renderPanel(preserveScroll = true) {
     const mod = this._activeModule;
     if (!mod) {
       this._renderEmpty();
       return;
     }
+
+    // 1. Simpan posisi scroll sebelum elemen digambar ulang
+    const prevCfgScroll = preserveScroll
+      ? this.elPanel.querySelector(".cfg-scroll")?.scrollTop || 0
+      : 0;
+    const prevPoolScroll = preserveScroll
+      ? this.elPanel.querySelector("#cfg-pool-list")?.scrollTop || 0
+      : 0;
 
     const allVars = dataStore.getVariables();
     const assigned = this._getAssignedVarSet();
@@ -257,6 +266,13 @@ export class ConfigPanelUI {
     `;
 
     this._bindPanelEvents();
+
+    // 2. Pulihkan posisi scroll agar tidak melompat ke atas
+    const nextCfgScroll = this.elPanel.querySelector(".cfg-scroll");
+    if (nextCfgScroll) nextCfgScroll.scrollTop = prevCfgScroll;
+
+    const nextPoolScroll = this.elPanel.querySelector("#cfg-pool-list");
+    if (nextPoolScroll) nextPoolScroll.scrollTop = prevPoolScroll;
   }
 
   _renderSlotGroup(slot) {
@@ -399,7 +415,7 @@ export class ConfigPanelUI {
       searchInput.addEventListener("input", () => {
         const pos = searchInput.selectionStart;
         this._poolSearch = searchInput.value.trim().toLowerCase();
-        this._renderPanel();
+        this._renderPanel(true);
         const nextInput = document.getElementById("cfg-pool-search");
         if (nextInput) {
           nextInput.focus();
@@ -420,7 +436,7 @@ export class ConfigPanelUI {
           this._selectedPoolVars.clear();
           this._selectedPoolVars.add(name);
         }
-        this._renderPanel();
+        this._renderPanel(true);
       });
 
       el.addEventListener("dblclick", () => {
@@ -437,7 +453,7 @@ export class ConfigPanelUI {
           slotId: el.dataset.slotId,
           varName: el.dataset.slotVar
         };
-        this._renderPanel();
+        this._renderPanel(true);
       });
 
       el.addEventListener("dblclick", () => {
@@ -466,7 +482,7 @@ export class ConfigPanelUI {
         const g = btn.dataset.toggleGroup;
         if (this._collapsedGroups.has(g)) this._collapsedGroups.delete(g);
         else this._collapsedGroups.add(g);
-        this._renderPanel();
+        this._renderPanel(true);
       });
     });
 
@@ -476,7 +492,7 @@ export class ConfigPanelUI {
       input.addEventListener("change", () => {
         if (input.type === "checkbox") {
           this._config.options[id] = input.checked;
-          this._renderPanel(); // Update dependensi dependsOn
+          this._renderPanel(true); // Update dependensi dependsOn tanpa lompat scroll
         } else if (input.type === "number") {
           this._config.options[id] = Number(input.value);
         } else {
@@ -499,14 +515,14 @@ export class ConfigPanelUI {
       this._validationErrors = [];
       this._selectedPoolVars.clear();
       this._selectedSlotVar = null;
-      this._renderPanel();
+      this._renderPanel(false);
     });
 
     document.getElementById("btn-cfg-new-mode")?.addEventListener("click", () => {
       this._editInstanceId = null;
       this._config = this._buildDefaultConfig(this._activeModule);
       this._validationErrors = [];
-      this._renderPanel();
+      this._renderPanel(false);
     });
 
     // Tombol Run Analysis
@@ -519,7 +535,6 @@ export class ConfigPanelUI {
     const vMeta = dataStore.getVariableByName(varName);
     if (!vMeta || !this._activeModule) return;
 
-    // Pilih slot pertama yang menerima skala variabel ini & masih bisa menampung
     for (const slot of this._activeModule.slots || []) {
       const allowed = slot.allowedMeasures || ["scale", "ordinal", "nominal"];
       if (!allowed.includes(vMeta.measure)) continue;
@@ -558,7 +573,7 @@ export class ConfigPanelUI {
         }
       } else {
         this._config.slots[slotId] = varName;
-        break; // Slot tunggal hanya menampung 1 variabel
+        break;
       }
     }
 
@@ -571,7 +586,7 @@ export class ConfigPanelUI {
 
     this._selectedPoolVars.clear();
     this._validationErrors = [];
-    this._renderPanel();
+    this._renderPanel(true);
   }
 
   _removeFromSlot(slotId, varName) {
@@ -585,13 +600,12 @@ export class ConfigPanelUI {
     }
 
     this._selectedSlotVar = null;
-    this._renderPanel();
+    this._renderPanel(true);
   }
 
   async _handleRun() {
     if (!this._activeModule) return;
 
-    // Validasi slot wajib bawaan
     const errors = [];
     for (const slot of this._activeModule.slots || []) {
       const val = this._config.slots[slot.id];
@@ -609,7 +623,7 @@ export class ConfigPanelUI {
 
     if (errors.length > 0) {
       this._validationErrors = errors;
-      this._renderPanel();
+      this._renderPanel(false);
       return;
     }
 
@@ -622,11 +636,10 @@ export class ConfigPanelUI {
 
     if (res?.validationErrors) {
       this._validationErrors = res.validationErrors;
-      this._renderPanel();
+      this._renderPanel(false);
     } else if (res?.instance) {
-      // Setelah run sukses, simpan ID agar klik ulang bisa memperbarui atau tetap mudah dilihat
       this._editInstanceId = null;
-      this._renderPanel();
+      this._renderPanel(true);
     }
   }
 
