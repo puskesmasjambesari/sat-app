@@ -1,6 +1,6 @@
 /**
  * Runner — Execution Adapter seragam untuk "js-sync", "js-worker", dan "webr".
- * Melakukan validasi pra-eksekusi, pencatatan computeTimeMs, serta penulisan ke ResultStore.
+ * Mendukung modul berbasis dataset (default) maupun utilitas tanpa dataset (requiresData: false).
  */
 import { eventBus, EVENTS } from "./eventBus.js";
 import { dataStore } from "./dataStore.js";
@@ -19,9 +19,6 @@ class AnalysisRunner {
     return this._isBusy;
   }
 
-  /**
-   * Menjalankan satu modul berdasarkan definisi & objek config dari ConfigPanel.
-   */
   async execute({ moduleDef, config, editInstanceId = null }) {
     if (this._isBusy) {
       eventBus.emit(EVENTS.TOAST, {
@@ -31,12 +28,13 @@ class AnalysisRunner {
       return null;
     }
 
+    const requiresData = moduleDef.meta?.requiresData !== false;
     const dataContext = dataStore.createDataContext();
-    if (!dataContext) {
+
+    if (requiresData && !dataContext) {
       throw new Error("Belum ada dataset aktif di DataStore.");
     }
 
-    // 1. Validasi Pra-Eksekusi
     if (typeof moduleDef.validate === "function") {
       const check = moduleDef.validate(dataContext, config);
       if (check && check.valid === false) {
@@ -62,7 +60,6 @@ class AnalysisRunner {
       } else if (engine === "webr") {
         outputJson = await this._runInWebR(moduleDef, dataContext, config);
       } else {
-        // Prioritas 1: js-sync
         const runtime = {
           reportProgress: (msg) => eventBus.emit(EVENTS.ANALYSIS_PROGRESS, { message: msg })
         };
