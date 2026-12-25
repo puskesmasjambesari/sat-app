@@ -7,6 +7,10 @@
   <link rel="stylesheet" href="./css/tokens.css" />
   <link rel="stylesheet" href="./css/layout.css" />
   <link rel="stylesheet" href="./css/datagrid.css" />
+  <link rel="stylesheet" href="./css/tokens.css" />
+  <link rel="stylesheet" href="./css/layout.css" />
+  <link rel="stylesheet" href="./css/datagrid.css" />
+  <link rel="stylesheet" href="./css/output-apa.css" />
 </head>
 <body>
   <div id="app" class="app-shell">
@@ -29,10 +33,17 @@
             <button id="act-open-presets" class="dropdown-item" type="button" role="menuitem">
               <span>Data Library (Preset)...</span>
             </button>
-            <div class="dropdown-divider"></div>
             <button id="act-export-csv" class="dropdown-item" type="button" role="menuitem" disabled>
               <span>Simpan Data sebagai CSV</span>
             </button>
+            <div class="dropdown-divider"></div>
+            <button id="act-export-all-word" class="dropdown-item" type="button" role="menuitem" disabled>
+              <span>Export Semua Hasil (Word .doc)</span>
+            </button>
+            <button id="act-export-all-excel" class="dropdown-item" type="button" role="menuitem" disabled>
+              <span>Export Semua Hasil (Excel .xlsx)</span>
+            </button>
+            <div class="dropdown-divider"></div>
             <button id="act-close-data" class="dropdown-item danger" type="button" role="menuitem" disabled>
               <span>Tutup Dataset Aktif</span>
             </button>
