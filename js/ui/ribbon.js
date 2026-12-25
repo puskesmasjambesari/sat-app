@@ -17,6 +17,8 @@ export class RibbonUI {
     this.elActOpenFile = document.getElementById("act-open-file");
     this.elActOpenPresets = document.getElementById("act-open-presets");
     this.elActExportCsv = document.getElementById("act-export-csv");
+    this.elActExportAllWord = document.getElementById("act-export-all-word");
+    this.elActExportAllExcel = document.getElementById("act-export-all-excel");
     this.elActCloseData = document.getElementById("act-close-data");
     this.elHiddenFileInput = document.getElementById("hidden-file-input");
 
@@ -94,6 +96,16 @@ export class RibbonUI {
       this._downloadActiveDataAsCSV();
     });
 
+    this.elActExportAllWord?.addEventListener("click", () => {
+      this._closeFileDropdown();
+      eventBus.emit(EVENTS.EXPORT_ALL_REQUESTED, { format: "word" });
+    });
+
+    this.elActExportAllExcel?.addEventListener("click", () => {
+      this._closeFileDropdown();
+      eventBus.emit(EVENTS.EXPORT_ALL_REQUESTED, { format: "excel" });
+    });
+    
     this.elActCloseData.addEventListener("click", () => {
       this._closeFileDropdown();
       dataStore.clear();
@@ -213,6 +225,12 @@ export class RibbonUI {
       });
     });
 
+    eventBus.on(EVENTS.RESULTS_UPDATED, ({ instances }) => {
+      const hasRes = Array.isArray(instances) && instances.length > 0;
+      if (this.elActExportAllWord) this.elActExportAllWord.disabled = !hasRes;
+      if (this.elActExportAllExcel) this.elActExportAllExcel.disabled = !hasRes;
+    });
+    
     eventBus.on(EVENTS.DATA_CLOSED, () => {
       this.elDatasetBadge.classList.add("empty");
       this.elDatasetBadgeText.textContent = "Belum ada dataset dimuat";
