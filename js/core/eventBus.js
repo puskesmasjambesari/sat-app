@@ -1,18 +1,11 @@
 /**
  * EventBus — Sistem Pub/Sub ringan untuk komunikasi antar lapisan SAT.
- * Mencegah ketergantungan sirkular antara DataStore, UI, dan Engine analisis.
  */
 class EventBus {
   constructor() {
     this._listeners = new Map();
   }
 
-  /**
-   * Mendaftarkan pendengar event.
-   * @param {string} eventName
-   * @param {Function} handler
-   * @returns {Function} Fungsi unsubscribe
-   */
   on(eventName, handler) {
     if (!this._listeners.has(eventName)) {
       this._listeners.set(eventName, new Set());
@@ -21,11 +14,6 @@ class EventBus {
     return () => this.off(eventName, handler);
   }
 
-  /**
-   * Menghapus pendengar event.
-   * @param {string} eventName
-   * @param {Function} handler
-   */
   off(eventName, handler) {
     const handlers = this._listeners.get(eventName);
     if (handlers) {
@@ -36,11 +24,6 @@ class EventBus {
     }
   }
 
-  /**
-   * Memancarkan event ke seluruh pendengar terdaftar.
-   * @param {string} eventName
-   * @param {*} payload
-   */
   emit(eventName, payload) {
     const handlers = this._listeners.get(eventName);
     if (!handlers) return;
@@ -62,5 +45,12 @@ export const EVENTS = Object.freeze({
   VARIABLE_MEASURE_CHANGED: "VARIABLE_MEASURE_CHANGED",
   VIEW_CHANGED: "VIEW_CHANGED",
   MODULE_SELECTED: "MODULE_SELECTED",
+  ANALYSIS_STARTED: "ANALYSIS_STARTED",
+  ANALYSIS_PROGRESS: "ANALYSIS_PROGRESS",
+  ANALYSIS_FINISHED: "ANALYSIS_FINISHED",
+  ANALYSIS_ERROR: "ANALYSIS_ERROR",
+  RESULTS_UPDATED: "RESULTS_UPDATED",
+  RESULT_EDIT_REQUESTED: "RESULT_EDIT_REQUESTED",
+  EXPORT_ALL_REQUESTED: "EXPORT_ALL_REQUESTED",
   TOAST: "TOAST"
 });
