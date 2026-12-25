@@ -1,16 +1,22 @@
 /**
  * app.js — Bootstrapper utama SAT (Statistikian Analytic Tools).
- * Menghubungkan App Shell, RibbonUI, DataViewUI, perpindahan Workspace,
- * serta resizer panel split untuk Analysis View (Tahap 2).
+ * Menghubungkan seluruh lapisan: RibbonUI, DataViewUI, ConfigPanelUI,
+ * OutputRendererUI, ResultStore, dan ExportEngine.
  */
 import { eventBus, EVENTS } from "./core/eventBus.js";
+import { resultStore } from "./core/resultStore.js";
 import { RibbonUI } from "./ui/ribbon.js";
 import { DataViewUI } from "./ui/dataView.js";
+import { ConfigPanelUI } from "./ui/configPanel.js";
+import { OutputRendererUI } from "./ui/outputRenderer.js";
+import { exportInstancesToWord, exportInstancesToExcel } from "./ui/exportEngine.js";
 
 class SATApp {
   constructor() {
     this.ribbonUI = new RibbonUI();
     this.dataViewUI = new DataViewUI();
+    this.configPanelUI = new ConfigPanelUI();
+    this.outputRendererUI = new OutputRendererUI();
 
     this.elWelcome = document.getElementById("welcome-screen");
     this.elViewData = document.getElementById("view-data");
@@ -21,8 +27,12 @@ class SATApp {
 
   async init() {
     this.dataViewUI.init();
+    this.configPanelUI.init();
+    this.outputRendererUI.init();
     await this.ribbonUI.init();
+
     this._bindWorkspaceNavigation();
+    this._bindGlobalExports();
     this._initSplitResizer();
   }
 
@@ -46,9 +56,17 @@ class SATApp {
     });
   }
 
-  /**
-   * Mengaktifkan garis pemisah geser antara Config Panel (kiri) dan Results Panel (kanan).
-   */
+  _bindGlobalExports() {
+    eventBus.on(EVENTS.EXPORT_ALL_REQUESTED, ({ format }) => {
+      const all = resultStore.getAll();
+      if (format === "word") {
+        exportInstancesToWord(all, "SAT_All_Results.doc");
+      } else if (format === "excel") {
+        exportInstancesToExcel(all, "SAT_All_Results.xlsx");
+      }
+    });
+  }
+
   _initSplitResizer() {
     if (!this.elSplitResizer || !this.elConfigPanel) return;
 
@@ -63,8 +81,8 @@ class SATApp {
 
     window.addEventListener("mousemove", (e) => {
       if (!isDragging) return;
-      const minW = 260;
-      const maxW = Math.min(680, window.innerWidth * 0.55);
+      const minW = 280;
+      const maxW = Math.min(720, window.innerWidth * 0.58);
       const nextW = Math.max(minW, Math.min(maxW, e.clientX));
       this.elConfigPanel.style.width = `${nextW}px`;
     });
