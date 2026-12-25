@@ -103,19 +103,20 @@ Modul analisis dilarang menduplikasi fungsi inversi matriks atau *p-value* secar
 
 ---
 
-## 5. Taksonomi Menu Top Ribbon & Pemetaan Modul
+## 5. Taksonomi Menu Top Ribbon & Pemetaan Modul (v1.1 — 34 Modul)
 
-Seluruh tombol kategori Ribbon berstatus *disabled* hingga satu dataset berhasil dimuat ke `DataStore`.
+Seluruh kategori Ribbon berstatus *disabled* sebelum dataset dimuat, kecuali kategori bertanda `requiresData: false` (**Utilities**).
 
-| Kategori Ribbon | Cakupan Sub-Menu Analisis (ST Engine) | Target Engine Utama |
+| Kategori Ribbon | Cakupan Sub-Menu Analisis (1 Bawaan + 33 ST Engine) | Target Engine Utama |
 |---|---|---|
-| **Descriptives** | Descriptive Statistics, Frequency Tables, Exploration & Normality | `js-sync` |
-| **Hypothesis & Diff** | T-Tests, ANOVA / MANOVA, Non-Parametric, Experimental Design | `js-sync` |
-| **Regression & GLM** | Linear Regression (OLS + Asumsi), Binary Logistic, GLM, Discriminant, Survival Analysis | `js-sync` / `js-worker` |
-| **Panel Data** | Static Panel (CEM, FEM, REM + Uji Pemilihan & Robust SE), Diff-GMM, Sys-GMM, GMM PVAR | `js-worker` |
-| **Time Series** | Stationarity & Cointegration, ARIMA, ARDL (Bounds Test & ECM), VECM | `js-worker` |
-| **SEM & Path** | Path Analysis, PLS-SEM (Outer/Inner + Bootstrap), CB-SEM / CFA | `js-worker` *(CB-SEM: evaluasi `js-worker` vs `webr`)* |
-| **Data Tools** | Export Data (CSV / Excel), Utilitas Transformasi Ringan *(tahap lanjut)* | `js-sync` |
+| **Descriptives** | Descriptive Statistics (`ready`), Normalitas, Validitas | `js-sync` |
+| **Hypothesis** | Independent T & Mann-Whitney, Paired T & Wilcoxon, ANOVA & MANOVA, Chi-Square, Spearman & Kendall Tau | `js-sync` |
+| **Regression** | *Linear & IV:* Regresi Linear Sederhana, Regresi Linear Berganda, Curve Estimasi, TSLS / 2SLS<br>*Categorical & Limited:* Regresi Logistik, Regresi Ordinal, Regresi Multinomial, Probit & Tobit<br>*GLM & Survival:* Generalized Linear Model (GLM), Analisis Survival | `js-sync` / `js-worker` |
+| **Panel Data** | Regresi Data Panel (CEM / FEM / REM), GMM (Dynamic Panel) | `js-worker` |
+| **Time Series** | Stasioneritas, ARIMA, ECM, ARDL, VAR, VECM | `js-worker` |
+| **Multivariate** | Analisis Faktor, Analisis Diskriminan, Kluster K-Means, Kluster Hirarki | `js-sync` / `js-worker` |
+| **SEM & Path** | Path Analysis, PLS-SEM, CB-SEM | `js-worker` *(CB-SEM: evaluasi `js-worker` vs `webr`)* |
+| **Utilities** (`requiresData: false`) | Sampel Minimal (tanpa perlu memuat dataset) | `js-sync` |
 
 ---
 
