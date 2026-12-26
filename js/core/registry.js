@@ -11,7 +11,7 @@ export const RIBBON_CATEGORIES = [
     modules: [
       { id: "descriptive-stats", name: "Descriptive Statistics", engine: "js-sync", status: "ready", path: "../modules/descriptives/descriptiveStats.js" },
       { id: "normality", name: "Normality Tests", engine: "js-sync", status: "ready", path: "../modules/descriptives/normality.js" },
-      { id: "validity", name: "Validity Tests", engine: "js-sync", status: "planned", path: "../modules/descriptives/validity.js" }
+      { id: "validity", name: "Validity Tests", engine: "js-sync", status: "ready", path: "../modules/descriptives/validity.js" }
     ]
   },
   {
