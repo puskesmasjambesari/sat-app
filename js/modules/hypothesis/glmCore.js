@@ -214,7 +214,6 @@ export function fitMultivariateQR(X, Ymat, sqrtW = null) {
     }
   }
 
-  // Weighted residuals & leverages h_ii = sum_k Q_{ik}^2
   const weightedResiduals = Array.from({ length: n }, () => new Float64Array(m));
   const leverages = new Float64Array(n);
   for (let r = 0; r < n; r++) {
@@ -231,7 +230,6 @@ export function fitMultivariateQR(X, Ymat, sqrtW = null) {
     }
   }
 
-  // Error SSCP E = (Y - XB)^T W (Y - XB)
   const E = Array.from({ length: m }, () => new Array(m).fill(0));
   for (let a = 0; a < m; a++) {
     for (let b = a; b < m; b++) {
@@ -242,7 +240,6 @@ export function fitMultivariateQR(X, Ymat, sqrtW = null) {
     }
   }
 
-  // Basic solution B (redundant parameters set to 0)
   const B = Array.from({ length: p }, () => new Array(m).fill(0));
   const isRedundant = new Array(p).fill(true);
   for (let i = 0; i < rank; i++) isRedundant[perm[i]] = false;
@@ -257,7 +254,6 @@ export function fitMultivariateQR(X, Ymat, sqrtW = null) {
     for (let i = 0; i < rank; i++) B[perm[i]][c] = bp[i];
   }
 
-  // Unweighted fitted & raw residuals: yHat = X B, e = Y - X B
   const fitted = Array.from({ length: n }, () => new Float64Array(m));
   const residuals = Array.from({ length: n }, () => new Float64Array(m));
   for (let r = 0; r < n; r++) {
@@ -269,7 +265,6 @@ export function fitMultivariateQR(X, Ymat, sqrtW = null) {
     }
   }
 
-  // Generalized inverse (X^T W X)^+ on independent basis
   const invR = Array.from({ length: rank }, () => new Float64Array(rank));
   for (let i = rank - 1; i >= 0; i--) {
     invR[i][i] = 1.0 / R[i][i];
@@ -485,7 +480,6 @@ export function noncentralFCDF(x, df1, df2, lambda) {
 
   let sum = p0 * regularizedIncompleteBeta(y, df1 / 2 + j0, df2 / 2);
 
-  // Sum upwards from j0 + 1
   let pj = p0;
   for (let j = j0 + 1; j <= j0 + 500; j++) {
     pj *= halfLam / j;
@@ -494,7 +488,6 @@ export function noncentralFCDF(x, df1, df2, lambda) {
     if (pj < 1e-13 && term < 1e-13) break;
   }
 
-  // Sum downwards from j0 - 1
   pj = p0;
   for (let j = j0 - 1; j >= 0; j--) {
     pj *= (j + 1) / halfLam;
@@ -543,7 +536,6 @@ export function computeMultivariateTests(H, E, dfH, dfE, alpha = 0.05) {
   const m = (Math.abs(p - dfH) - 1) / 2;
   const nMat = (dfE - p - 1) / 2;
 
-  // 1. Pillai's Trace
   let pillai = 0;
   for (let i = 0; i < p; i++) pillai += lambdas[i] / (1 + lambdas[i]);
   const df1P = s * (2 * m + s + 1);
@@ -554,7 +546,6 @@ export function computeMultivariateTests(H, E, dfH, dfE, alpha = 0.05) {
   const pP = Number.isFinite(fP) ? fPValue(fP, df1P, df2P) : NaN;
   const etaP = pillai / s;
 
-  // 2. Wilks' Lambda (Rao's F)
   let wilks = 1;
   for (let i = 0; i < p; i++) wilks *= 1 / (1 + lambdas[i]);
   wilks = Math.min(1, Math.max(1e-15, wilks));
@@ -571,7 +562,6 @@ export function computeMultivariateTests(H, E, dfH, dfE, alpha = 0.05) {
   const pW = Number.isFinite(fW) ? fPValue(fW, df1W, df2W) : NaN;
   const etaW = 1 - Math.pow(wilks, 1 / s);
 
-  // 3. Hotelling's Trace
   let hotelling = 0;
   for (let i = 0; i < p; i++) hotelling += lambdas[i];
   const df1H = pq;
@@ -586,7 +576,6 @@ export function computeMultivariateTests(H, E, dfH, dfE, alpha = 0.05) {
   const pH = Number.isFinite(fH) ? fPValue(fH, df1H, df2H) : NaN;
   const etaH = (hotelling / s) / (1 + hotelling / s);
 
-  // 4. Roy's Largest Root
   const roy = lambdas[0];
   const rMax = Math.max(p, dfH);
   const df1R = rMax;
@@ -606,6 +595,11 @@ export function computeMultivariateTests(H, E, dfH, dfE, alpha = 0.05) {
 /**
  * Design Matrix Builder supporting Intercept/No-Intercept, Effects/Reference coding,
  * up to 3-way factor interactions, and optional Factor x Covariate slope interactions.
+ *
+ * Importantly: when includeIntercept=false, factor 0 has k main indicator columns,
+ * while its interaction basis uses (k-1) columns (effects-coded for SS/EMMeans, or
+ * first k-1 indicators for SPSS reference Parameter Estimates) so the interaction
+ * block always has exact full rank (k1-1)*(k2-1) without arbitrary QR column dropping.
  */
 export function buildDesignMatrix({
   n,
@@ -649,9 +643,8 @@ export function buildDesignMatrix({
     covColMap.push(colIdx);
   }
 
-  // 2. Main effects (Fixed Factors)
-  // Without intercept, factor 0 uses full k indicator columns (no reference dropped).
-  const factorTermCols = [];
+  // 2. Main effects (Fixed Factors) + (k-1) interaction basis vectors per factor
+  const factorIntBasis = []; // per factor: array of { name, vec: Float64Array(n) }
   for (let f = 0; f < factorsMeta.length; f++) {
     const fInfo = factorsMeta[f];
     const k = fInfo.levels.length;
@@ -659,9 +652,9 @@ export function buildDesignMatrix({
     const lastKey = fInfo.levels[k - 1].key;
     const fVals = factorColData[f];
     const fullIndicator = !includeIntercept && f === 0;
-    const nCols = fullIndicator ? k : k - 1;
+    const nMainCols = fullIndicator ? k : k - 1;
 
-    for (let j = 0; j < nCols; j++) {
+    for (let j = 0; j < nMainCols; j++) {
       const lvl = fInfo.levels[j];
       const colIdx = colNames.length;
       colNames.push(`${fInfo.name} [${lvl.label}]`);
@@ -678,7 +671,21 @@ export function buildDesignMatrix({
       cols.push(colIdx);
     }
 
-    factorTermCols.push(cols);
+    // Build exact (k-1) interaction basis for this factor
+    const intBasis = [];
+    for (let j = 0; j < k - 1; j++) {
+      const lvl = fInfo.levels[j];
+      const vec = new Float64Array(n);
+      for (let r = 0; r < n; r++) {
+        const valKey = fVals[r];
+        if (valKey === lvl.key) vec[r] = 1;
+        else if (coding === "effects" && valKey === lastKey) vec[r] = -1;
+        else vec[r] = 0;
+      }
+      intBasis.push({ name: `${fInfo.name} [${lvl.label}]`, vec });
+    }
+    factorIntBasis.push(intBasis);
+
     terms.push({
       id: `fac_${f}`,
       name: fInfo.name,
@@ -699,23 +706,23 @@ export function buildDesignMatrix({
     for (let order = 2; order <= maxOrder; order++) {
       const combos = combinations(fIdxAll, order);
       for (const combo of combos) {
-        let prodCols = factorTermCols[combo[0]].map(c => [c]);
+        let tuples = factorIntBasis[combo[0]].map(b => [b]);
         for (let m = 1; m < combo.length; m++) {
           const next = [];
-          const targetCols = factorTermCols[combo[m]];
-          for (const prev of prodCols) {
-            for (const tc of targetCols) next.push([...prev, tc]);
+          const rhs = factorIntBasis[combo[m]];
+          for (const prev of tuples) {
+            for (const item of rhs) next.push([...prev, item]);
           }
-          prodCols = next;
+          tuples = next;
         }
 
         const intCols = [];
-        for (const tuple of prodCols) {
+        for (const tuple of tuples) {
           const colIdx = colNames.length;
-          colNames.push(tuple.map(ci => colNames[ci]).join(" * "));
+          colNames.push(tuple.map(item => item.name).join(" * "));
           for (let r = 0; r < n; r++) {
             let v = 1;
-            for (let t = 0; t < tuple.length; t++) v *= X[r][tuple[t]];
+            for (let t = 0; t < tuple.length; t++) v *= tuple[t].vec[r];
             X[r].push(v);
           }
           intCols.push(colIdx);
@@ -737,13 +744,13 @@ export function buildDesignMatrix({
   if (includeSlopeInteractions && covVars.length > 0 && factorsMeta.length > 0) {
     for (let f = 0; f < factorsMeta.length; f++) {
       for (let c = 0; c < covVars.length; c++) {
-        const fCols = factorTermCols[f];
+        const fBasis = factorIntBasis[f];
         const cCol = covColMap[c];
         const cols = [];
-        for (const fc of fCols) {
+        for (const item of fBasis) {
           const colIdx = colNames.length;
-          colNames.push(`${colNames[fc]} * ${covVars[c]}`);
-          for (let r = 0; r < n; r++) X[r].push(X[r][fc] * X[r][cCol]);
+          colNames.push(`${item.name} * ${covVars[c]}`);
+          for (let r = 0; r < n; r++) X[r].push(item.vec[r] * X[r][cCol]);
           cols.push(colIdx);
         }
         const st = {
@@ -832,7 +839,7 @@ export function computeTermHypotheses(Xw, Yw, terms, fullFit, ssType) {
         );
       }
     } else {
-      // Type I (Sequential): Intercept (if present) enters first against zero model
+      // Type I (Sequential)
       const prevCols = [];
       for (let j = 0; j < tIdx; j++) {
         for (const c of terms[j].cols) prevCols.push(c);
@@ -857,7 +864,8 @@ export function computeTermHypotheses(Xw, Yw, terms, fullFit, ssType) {
 }
 
 /**
- * Contrast vector x0 for Estimated Marginal Means (supports both Intercept & No-Intercept).
+ * Contrast vector x0 for Estimated Marginal Means (supports Intercept & No-Intercept,
+ * Grand Mean, Main Effects, and Higher-Order Interaction Cells).
  */
 export function buildEMMVector(factorsMeta, covMeans, terms, pCols, factorLevelAssignments, includeIntercept = true) {
   const x0 = new Array(pCols).fill(0);
@@ -869,51 +877,49 @@ export function buildEMMVector(factorsMeta, covMeans, terms, pCols, factorLevelA
     }
   }
 
-  const factorCodes = new Map();
+  // Always compute (k-1) effects codes for interaction block consistency
+  const factorEffCodes = new Map();
   for (const t of terms) {
     if (t.type === "factor") {
       const fIdx = t.factorIndices[0];
       const fInfo = factorsMeta[fIdx];
       const k = fInfo.levels.length;
-      const nCols = t.cols.length;
-      const codes = new Array(nCols).fill(0);
+      const lastKey = fInfo.levels[k - 1].key;
+
+      const effCodes = new Array(k - 1).fill(0);
+      if (factorLevelAssignments.has(fIdx)) {
+        const targetKey = factorLevelAssignments.get(fIdx);
+        for (let j = 0; j < k - 1; j++) {
+          if (fInfo.levels[j].key === targetKey) effCodes[j] = 1;
+          else if (targetKey === lastKey) effCodes[j] = -1;
+        }
+      }
+      factorEffCodes.set(fIdx, effCodes);
 
       if (t.fullIndicator) {
         if (factorLevelAssignments.has(fIdx)) {
           const targetKey = factorLevelAssignments.get(fIdx);
           for (let j = 0; j < k; j++) {
-            if (fInfo.levels[j].key === targetKey) codes[j] = 1;
+            x0[t.cols[j]] = fInfo.levels[j].key === targetKey ? 1 : 0;
           }
         } else {
-          for (let j = 0; j < k; j++) codes[j] = 1 / k;
+          for (let j = 0; j < k; j++) x0[t.cols[j]] = 1 / k;
         }
-      } else if (factorLevelAssignments.has(fIdx)) {
-        const targetKey = factorLevelAssignments.get(fIdx);
-        const lastKey = fInfo.levels[k - 1].key;
-        for (let j = 0; j < k - 1; j++) {
-          if (fInfo.levels[j].key === targetKey) codes[j] = 1;
-          else if (targetKey === lastKey) codes[j] = -1;
-        }
+      } else {
+        for (let j = 0; j < k - 1; j++) x0[t.cols[j]] = effCodes[j];
       }
-
-      factorCodes.set(fIdx, codes);
-      for (let j = 0; j < nCols; j++) x0[t.cols[j]] = codes[j];
     }
   }
 
+  // Interaction terms: nonzero only when ALL factors in the interaction are assigned
   for (const t of terms) {
     if (t.type === "interaction") {
       const allAssigned = t.factorIndices.every(fi => factorLevelAssignments.has(fi));
-      const hasFullInd = t.factorIndices.some(fi => {
-        const ft = terms.find(tt => tt.type === "factor" && tt.factorIndices[0] === fi);
-        return ft && ft.fullIndicator;
-      });
-      if (!allAssigned && !hasFullInd) continue;
-
-      let prod = factorCodes.get(t.factorIndices[0]).slice();
+      if (!allAssigned) continue;
+      let prod = factorEffCodes.get(t.factorIndices[0]).slice();
       for (let m = 1; m < t.factorIndices.length; m++) {
         const next = [];
-        const rhs = factorCodes.get(t.factorIndices[m]);
+        const rhs = factorEffCodes.get(t.factorIndices[m]);
         for (const a of prod) {
           for (const b of rhs) next.push(a * b);
         }
@@ -928,7 +934,6 @@ export function buildEMMVector(factorsMeta, covMeans, terms, pCols, factorLevelA
 
 /**
  * Heteroskedasticity-Consistent (HC0, HC1, HC2, HC3, HC4) Robust Standard Errors.
- * Works seamlessly for both OLS and WLS (using Xw, weightedResiduals, leverages).
  */
 export function computeRobustSE(fit, yIdx, hcMethod = "HC3") {
   const { n, p, rank, Xw, weightedResiduals, leverages, gInvXtX, isRedundant } = fit;
@@ -961,7 +966,6 @@ export function computeRobustSE(fit, yIdx, hcMethod = "HC3") {
         omega[i] = e2 / Math.pow(oneMinusH, delta);
       }
     } else {
-      // HC3 (SPSS default)
       if (oneMinusH <= 1e-10) {
         leverageClamped = true;
         omega[i] = 0;
@@ -971,7 +975,6 @@ export function computeRobustSE(fit, yIdx, hcMethod = "HC3") {
     }
   }
 
-  // Meat matrix M = Xw^T diag(omega) Xw
   const meat = Array.from({ length: p }, () => new Float64Array(p));
   for (let r = 0; r < n; r++) {
     const w = omega[r];
@@ -990,7 +993,6 @@ export function computeRobustSE(fit, yIdx, hcMethod = "HC3") {
     for (let j = 0; j < i; j++) meat[i][j] = meat[j][i];
   }
 
-  // Diagonal of Sandwich: (gInv * meat * gInv)_cc
   const seArr = new Array(p).fill(null);
   for (let c = 0; c < p; c++) {
     if (isRedundant[c]) continue;
