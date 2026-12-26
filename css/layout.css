@@ -757,3 +757,25 @@
   background: #f0fdf4;
   font-weight: 600;
 }
+
+/* ================= TOPBAR BRAND OVERFLOW GUARD (v1.2) ================= */
+.topbar-left {
+  min-width: 0;
+}
+
+.brand {
+  min-width: 0;
+}
+
+.brand-name {
+  font-size: 12.5px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+@media (max-width: 1180px) {
+  .dataset-badge {
+    max-width: 240px;
+  }
+}
