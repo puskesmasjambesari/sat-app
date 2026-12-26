@@ -1,7 +1,9 @@
 /**
  * js/modules/hypothesis/anovaManova.js
- * General Linear Model: ANOVA, MANOVA, ANCOVA & MANCOVA (WLS, HC0-HC4, Observed Power)
- * Entry module for SAT (Statistikian Analytic Tools).
+ * General Linear Model: ANOVA, MANOVA, ANCOVA & MANCOVA
+ * Supports WLS Weight, Intercept/No-Intercept, Type I/II/III SS,
+ * Exact Observed Power, HC0-HC4 Robust SE, Heteroskedasticity Tests,
+ * EMMeans (Grand, Main, & 2-Way Interactions), and SPSS/JASP Post-Hoc.
  */
 
 import {
@@ -54,7 +56,7 @@ export default {
     category: "hypothesis",
     engine: "js-sync",
     requiresData: true,
-    version: "2.2.0",
+    version: "2.3.0",
     customPanel: false
   },
 
@@ -177,8 +179,20 @@ export default {
       collapsed: true,
       items: [
         { id: "runPostHoc", type: "checkbox", label: "Perform Post-Hoc comparisons", default: false },
+        {
+          id: "postHocBasis",
+          type: "select",
+          label: "Comparison basis",
+          default: "observed",
+          dependsOn: "runPostHoc",
+          options: [
+            { value: "observed", label: "Observed / WLS means (SPSS default; EMMeans if ANCOVA)" },
+            { value: "emmeans", label: "Estimated Marginal Means (JASP / Covariate-adjusted)" }
+          ]
+        },
         { id: "phTukey", type: "checkbox", label: "Tukey HSD", default: true, dependsOn: "runPostHoc" },
         { id: "phBonferroni", type: "checkbox", label: "Bonferroni", default: false, dependsOn: "runPostHoc" },
+        { id: "phSidak", type: "checkbox", label: "Šidák", default: false, dependsOn: "runPostHoc" },
         { id: "phHolm", type: "checkbox", label: "Holm", default: false, dependsOn: "runPostHoc" },
         { id: "phGamesHowell", type: "checkbox", label: "Games-Howell (Unequal variances)", default: false, dependsOn: "runPostHoc" },
         { id: "phScheffe", type: "checkbox", label: "Scheffé", default: false, dependsOn: "runPostHoc" },
@@ -657,7 +671,7 @@ export default {
     // ------------------------------------------------------------------------
     if (opts.homogeneityTests && hasFactors) {
       if (isMultivariate) {
-        const boxRes = computeBoxMTest(Ymat, cellKeys);
+        const boxRes = computeBoxMTest(Ymat, cellKeys, weights);
         if (boxRes.ok) {
           blocks.push({
             id: "tbl_box_m",
@@ -671,15 +685,20 @@ export default {
               { key: "p", label: "p", align: "right", format: "pvalue", decimals: 3 }
             ],
             rows: [{ m: boxRes.M, f: boxRes.F, df1: boxRes.df1, df2: boxRes.df2, p: boxRes.p }],
-            footnotes: ["Note. Tests the null hypothesis that the observed covariance matrices of the dependent variables are equal across factor cells."]
+            footnotes: [
+              wlsVar
+                ? `Note. WLS-weighted Box's M test using "${wlsVar}" (SPSS GLM specification).`
+                : "Note. Tests the null hypothesis that the observed covariance matrices of the dependent variables are equal across factor cells."
+            ]
           });
         } else {
           blocks.push({ id: "notice_box_m", type: "notice", level: "warning", message: boxRes.reason });
         }
       }
 
+      // Full-factorial unweighted designs without covariates span exact cell means (even without intercept)
       const isFullFactorialUnweightedNoCov =
-        !hasCovariates && !wlsVar && includeIntercept && (factorsMeta.length === 1 || includeInteractions);
+        !hasCovariates && !wlsVar && (factorsMeta.length === 1 || includeInteractions);
 
       const levRows = [];
       for (let yIdx = 0; yIdx < yVars.length; yIdx++) {
@@ -845,7 +864,9 @@ export default {
         footnotes: [
           n > 5000
             ? "Note. Shapiro-Wilk test is defined for 3 ≤ N ≤ 5000."
-            : "Note. Royston (1995) AS R94 algorithm applied to model residuals."
+            : (wlsVar
+                ? "Note. Royston (1995) AS R94 algorithm applied to WLS-standardized residuals."
+                : "Note. Royston (1995) AS R94 algorithm applied to model residuals.")
         ]
       });
     }
@@ -1283,10 +1304,14 @@ export default {
     }
 
     // ------------------------------------------------------------------------
-    // 10. ESTIMATED MARGINAL MEANS (EMMEANS — INCLUDES GRAND MEAN WITHOUT FACTORS)
+    // 10. ESTIMATED MARGINAL MEANS (GRAND, MAIN FACTORS, & 2-WAY INTERACTIONS)
     // ------------------------------------------------------------------------
     if (opts.emmeans) {
       const pCols = design.X[0].length;
+      const covNote = hasCovariates
+        ? `Note. Covariates evaluated at: ${covVars.map((cv, i) => `${cv} = ${covMeans[i].toFixed(3)}`).join(", ")}.`
+        : "Note. Unweighted marginal means estimated from the fitted GLM.";
+
       for (let yIdx = 0; yIdx < yVars.length; yIdx++) {
         const yName = yVars[yIdx];
         const msError = fullFit.E[yIdx][yIdx] / fullFit.dfError;
@@ -1318,10 +1343,6 @@ export default {
           });
         }
 
-        const covNote = hasCovariates
-          ? `Note. Covariates evaluated at: ${covVars.map((cv, i) => `${cv} = ${covMeans[i].toFixed(3)}`).join(", ")}.`
-          : "Note. Unweighted marginal means estimated from the fitted GLM.";
-
         blocks.push({
           id: `tbl_emmeans_${yIdx}`,
           type: "table",
@@ -1337,16 +1358,65 @@ export default {
           rows: emRows,
           footnotes: [covNote]
         });
+
+        // 2-way Interaction EMMeans tables (matching SPSS /EMMEANS=TABLES(F1*F2))
+        if (includeInteractions && factorsMeta.length >= 2) {
+          for (let fA = 0; fA < factorsMeta.length; fA++) {
+            for (let fB = fA + 1; fB < factorsMeta.length; fB++) {
+              const infoA = factorsMeta[fA];
+              const infoB = factorsMeta[fB];
+              const intRows = [];
+              for (const lvlA of infoA.levels) {
+                infoB.levels.forEach((lvlB, bIdx) => {
+                  const x0 = buildEMMVector(
+                    factorsMeta,
+                    covMeans,
+                    design.terms,
+                    pCols,
+                    new Map([[fA, lvlA.key], [fB, lvlB.key]]),
+                    includeIntercept
+                  );
+                  const res = evalContrast(x0);
+                  intRows.push({
+                    lvlA: bIdx === 0 ? lvlA.label : "",
+                    lvlB: lvlB.label,
+                    mean: res.est,
+                    se: res.se,
+                    ciLo: res.ciLo,
+                    ciHi: res.ciHi
+                  });
+                });
+              }
+
+              blocks.push({
+                id: `tbl_emmeans_int_${yIdx}_${fA}_${fB}`,
+                type: "table",
+                title: `Estimated Marginal Means: ${infoA.name} * ${infoB.name}${isMultivariate ? ` — ${yName}` : ` (${yName})`}`,
+                columns: [
+                  { key: "lvlA", label: infoA.name, align: "left", format: "text" },
+                  { key: "lvlB", label: infoB.name, align: "left", format: "text" },
+                  { key: "mean", label: "Marginal Mean", align: "right", format: "number", decimals: 3 },
+                  { key: "se", label: "SE", align: "right", format: "number", decimals: 3 },
+                  { key: "ciLo", label: `${ciTag} Lower`, align: "right", format: "number", decimals: 3 },
+                  { key: "ciHi", label: `${ciTag} Upper`, align: "right", format: "number", decimals: 3 }
+                ],
+                rows: intRows,
+                footnotes: [covNote]
+              });
+            }
+          }
+        }
       }
     }
 
     // ------------------------------------------------------------------------
-    // 11. POST-HOC MULTIPLE COMPARISONS (FULL SPSS-STYLE: STATISTIC, DF, SE, P, CI)
+    // 11. POST-HOC MULTIPLE COMPARISONS (SPSS OBSERVED/WLS & JASP EMM MODES)
     // ------------------------------------------------------------------------
     if (opts.runPostHoc && hasFactors) {
       const selectedMethods = [];
       if (opts.phTukey) selectedMethods.push("Tukey HSD");
       if (opts.phBonferroni) selectedMethods.push("Bonferroni");
+      if (opts.phSidak) selectedMethods.push("Šidák");
       if (opts.phHolm) selectedMethods.push("Holm");
       if (opts.phScheffe) selectedMethods.push("Scheffé");
       if (opts.phLsd) selectedMethods.push("Fisher's LSD");
@@ -1354,7 +1424,9 @@ export default {
 
       if (selectedMethods.length > 0) {
         const pCols = design.X[0].length;
-        const isOneWayUnweighted = factorsMeta.length === 1 && !hasCovariates && !wlsVar;
+        // SPSS /POSTHOC uses observed (or WLS-weighted) group means & MSE*(1/Wi + 1/Wj) when no covariates exist.
+        // When covariates are present (ANCOVA/MANCOVA) or user selects EMMeans basis, EMMeans contrasts are used.
+        const useObservedBasis = (opts.postHocBasis !== "emmeans") && !hasCovariates;
 
         for (let yIdx = 0; yIdx < yVars.length; yIdx++) {
           const yName = yVars[yIdx];
@@ -1372,26 +1444,37 @@ export default {
               buildEMMVector(factorsMeta, covMeans, design.terms, pCols, new Map([[f, lv.key]]), includeIntercept)
             );
             const rawGroups = info.levels.map(lv => {
-              const arr = [];
-              for (let r = 0; r < n; r++) if (factorColData[f][r] === lv.key) arr.push(yv[r]);
-              return arr;
+              const vals = [];
+              let wTotal = 0;
+              let wyTotal = 0;
+              for (let r = 0; r < n; r++) {
+                if (factorColData[f][r] === lv.key) {
+                  vals.push(yv[r]);
+                  const w = weights ? weights[r] : 1;
+                  wTotal += w;
+                  wyTotal += w * yv[r];
+                }
+              }
+              return { vals, wTotal, wMean: wTotal > EPS ? wyTotal / wTotal : NaN };
             });
 
             const qCritTukey = opts.phTukey ? studentizedRangeQuantile(1 - alpha, k, dfError) : null;
             const tCritBonf = opts.phBonferroni ? studentTQuantile(1 - alpha / (2 * nPairs), dfError) : null;
+            const alphaSidak = 1 - Math.pow(1 - alpha, 1 / nPairs);
+            const tCritSidak = opts.phSidak ? studentTQuantile(1 - alphaSidak / 2, dfError) : null;
             const multScheffe = opts.phScheffe ? Math.sqrt((k - 1) * fQuantile(1 - alpha, k - 1, dfError)) : null;
 
             const basePairs = [];
             for (let i = 0; i < k; i++) {
               for (let j = i + 1; j < k; j++) {
-                const cVec = xVectors[i].map((v, idx) => v - xVectors[j][idx]);
-                let diff = 0;
-                for (let idx = 0; idx < pCols; idx++) diff += cVec[idx] * bVec[idx];
-
-                let se;
-                if (isOneWayUnweighted) {
-                  se = Math.sqrt(msError * (1 / rawGroups[i].length + 1 / rawGroups[j].length));
+                let diff, se;
+                if (useObservedBasis) {
+                  diff = rawGroups[i].wMean - rawGroups[j].wMean;
+                  se = Math.sqrt(msError * (1 / rawGroups[i].wTotal + 1 / rawGroups[j].wTotal));
                 } else {
+                  const cVec = xVectors[i].map((v, idx) => v - xVectors[j][idx]);
+                  diff = 0;
+                  for (let idx = 0; idx < pCols; idx++) diff += cVec[idx] * bVec[idx];
                   let quad = 0;
                   for (let rIdx = 0; rIdx < pCols; rIdx++) {
                     let s = 0;
@@ -1405,10 +1488,11 @@ export default {
                 const qStat = Math.abs(tStat) * Math.SQRT2;
                 const fScheffe = (tStat * tStat) / (k - 1);
                 const pLsd = studentTPValueTwoTailed(Math.abs(tStat), dfError);
+                const pSidak = pLsd <= 0 ? 0 : (pLsd >= 1 ? 1 : 1 - Math.exp(nPairs * Math.log1p(-pLsd)));
 
                 let gh = null;
-                if (opts.phGamesHowell && rawGroups[i].length >= 2 && rawGroups[j].length >= 2) {
-                  const gA = rawGroups[i], gB = rawGroups[j];
+                if (opts.phGamesHowell && rawGroups[i].vals.length >= 2 && rawGroups[j].vals.length >= 2) {
+                  const gA = rawGroups[i].vals, gB = rawGroups[j].vals;
                   const vA = sampleVariance(gA), vB = sampleVariance(gB);
                   const ghDiff = mean(gA) - mean(gB);
                   const seSq = vA / gA.length + vB / gB.length;
@@ -1436,6 +1520,7 @@ export default {
                   fScheffe,
                   pLsd,
                   pBonf: Math.min(1, pLsd * nPairs),
+                  pSidak,
                   pTukey: opts.phTukey ? studentizedRangePValue(qStat, k, dfError) : null,
                   pScheffe: opts.phScheffe ? fPValue(fScheffe, k - 1, dfError) : null,
                   pHolm: pLsd,
@@ -1472,6 +1557,13 @@ export default {
                     diff: pr.diff, se: pr.se, stat: pr.t, df: dfError, p: pr.pBonf,
                     ciLo: pr.diff - margin, ciHi: pr.diff + margin
                   });
+                } else if (method === "Šidák") {
+                  const margin = tCritSidak * pr.se;
+                  mcRows.push({
+                    method: mLabel, lvlI: pr.lvlI, lvlJ: pr.lvlJ,
+                    diff: pr.diff, se: pr.se, stat: pr.t, df: dfError, p: pr.pSidak,
+                    ciLo: pr.diff - margin, ciHi: pr.diff + margin
+                  });
                 } else if (method === "Holm") {
                   const margin = tCrit * pr.se;
                   mcRows.push({
@@ -1505,12 +1597,19 @@ export default {
             }
 
             const mcNotes = [
-              "Note. Statistic reports Studentized Range q for Tukey HSD and Games-Howell, F for Scheffé (df1 = k - 1), and t for Bonferroni, Holm, and Fisher's LSD."
+              "Note. Statistic reports Studentized Range q for Tukey HSD and Games-Howell, F for Scheffé (df1 = k - 1), and t for Bonferroni, Šidák, Holm, and Fisher's LSD."
             ];
-            if (!isOneWayUnweighted) {
-              mcNotes.push("Equal-variance methods are computed from Estimated Marginal Means; Games-Howell uses unadjusted group means and Welch-Satterthwaite df.");
-            } else if (opts.phGamesHowell) {
-              mcNotes.push("Games-Howell does not assume equal variances; df is computed via Welch-Satterthwaite approximation.");
+            if (useObservedBasis) {
+              mcNotes.push(
+                wlsVar
+                  ? `Equal-variance methods computed from WLS-weighted group means using model MSE = ${msError.toFixed(3)} (SPSS GLM Post-Hoc specification).`
+                  : `Equal-variance methods computed from observed group means using model MSE = ${msError.toFixed(3)} (SPSS GLM Post-Hoc specification).`
+              );
+            } else {
+              mcNotes.push("Equal-variance methods are computed from Estimated Marginal Means (JASP / Covariate-adjusted specification).");
+            }
+            if (opts.phGamesHowell) {
+              mcNotes.push("Games-Howell does not assume equal variances; computed from unadjusted group means with Welch-Satterthwaite df.");
             }
 
             blocks.push({
