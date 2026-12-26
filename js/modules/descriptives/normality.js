@@ -420,9 +420,39 @@ function buildBoxPlotSvg(groupEntries, varName, factorName) {
    GROUPING HELPER (WITH SPSS-STYLE VALUE LABELS)
    ============================================================================ */
 
+function extractSingleSlot(slotVal) {
+  if (Array.isArray(slotVal)) {
+    return slotVal.length > 0 && typeof slotVal[0] === "string" && slotVal[0].trim() !== ""
+      ? slotVal[0].trim()
+      : null;
+  }
+  if (typeof slotVal === "string" && slotVal.trim() !== "") {
+    return slotVal.trim();
+  }
+  return null;
+}
+
+function extractMultiSlot(slotVal) {
+  if (Array.isArray(slotVal)) {
+    return slotVal.filter((v) => typeof v === "string" && v.trim() !== "");
+  }
+  if (typeof slotVal === "string" && slotVal.trim() !== "") {
+    return [slotVal.trim()];
+  }
+  return [];
+}
+
 function buildGroupedData(dataContext, varName, factorVar) {
   const yCol = dataContext.getColumn(varName);
+  if (!Array.isArray(yCol)) {
+    throw new Error(`Dependent variable "${varName}" was not found in the active dataset.`);
+  }
+
   const fCol = factorVar ? dataContext.getColumn(factorVar) : null;
+  if (factorVar && !Array.isArray(fCol)) {
+    throw new Error(`Factor variable "${factorVar}" was not found in the active dataset.`);
+  }
+
   const totalRows = yCol.length;
 
   if (!factorVar) {
@@ -569,9 +599,8 @@ export default {
   validate(dataContext, config) {
     const errors = [];
     const warnings = [];
-    const vars = config.slots?.variables || [];
-    const factorArr = config.slots?.factor || [];
-    const factorVar = factorArr.length > 0 ? factorArr[0] : null;
+    const vars = extractMultiSlot(config.slots?.variables);
+    const factorVar = extractSingleSlot(config.slots?.factor);
 
     if (vars.length === 0) {
       errors.push("Select at least one numeric dependent variable.");
@@ -589,7 +618,9 @@ export default {
 
     if (factorVar) {
       const fMeta = dataContext.getVariableMeta(factorVar);
-      if (fMeta && fMeta.uniqueCount > 20) {
+      if (!fMeta) {
+        errors.push(`Factor variable "${factorVar}" was not found in the active dataset.`);
+      } else if (fMeta.uniqueCount > 20) {
         warnings.push(`Factor "${factorVar}" has ${fMeta.uniqueCount} unique groups; plots and tables may be large.`);
       }
     }
@@ -617,9 +648,8 @@ export default {
   },
 
   async run(dataContext, config) {
-    const vars = config.slots?.variables || [];
-    const factorArr = config.slots?.factor || [];
-    const factorVar = factorArr.length > 0 ? factorArr[0] : null;
+    const vars = extractMultiSlot(config.slots?.variables);
+    const factorVar = extractSingleSlot(config.slots?.factor);
     const opts = config.options || {};
 
     const ciLevel = Number.isFinite(Number(opts.ciLevel))
