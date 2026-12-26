@@ -1,12 +1,9 @@
 <!DOCTYPE html>
-<html lang="id">
+<html lang="en">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>SAT — Statistikian Analytic Tools</title>
-  <link rel="stylesheet" href="./css/tokens.css" />
-  <link rel="stylesheet" href="./css/layout.css" />
-  <link rel="stylesheet" href="./css/datagrid.css" />
   <link rel="stylesheet" href="./css/tokens.css" />
   <link rel="stylesheet" href="./css/layout.css" />
   <link rel="stylesheet" href="./css/datagrid.css" />
@@ -27,25 +24,29 @@
             <span>File</span>
           </button>
           <div id="file-dropdown" class="dropdown-menu hidden" role="menu">
+            <button id="act-new-data" class="dropdown-item" type="button" role="menuitem">
+              <span>New Blank Dataset...</span>
+            </button>
             <button id="act-open-file" class="dropdown-item" type="button" role="menuitem">
-              <span>Buka File (CSV / Excel)...</span>
+              <span>Open File (CSV / Excel)...</span>
             </button>
             <button id="act-open-presets" class="dropdown-item" type="button" role="menuitem">
-              <span>Data Library (Preset)...</span>
+              <span>Data Library (Presets)...</span>
             </button>
+            <div class="dropdown-divider"></div>
             <button id="act-export-csv" class="dropdown-item" type="button" role="menuitem" disabled>
-              <span>Simpan Data sebagai CSV</span>
+              <span>Save Data as CSV</span>
             </button>
             <div class="dropdown-divider"></div>
             <button id="act-export-all-word" class="dropdown-item" type="button" role="menuitem" disabled>
-              <span>Export Semua Hasil (Word .doc)</span>
+              <span>Export All Results (Word .doc)</span>
             </button>
             <button id="act-export-all-excel" class="dropdown-item" type="button" role="menuitem" disabled>
-              <span>Export Semua Hasil (Excel .xlsx)</span>
+              <span>Export All Results (Excel .xlsx)</span>
             </button>
             <div class="dropdown-divider"></div>
             <button id="act-close-data" class="dropdown-item danger" type="button" role="menuitem" disabled>
-              <span>Tutup Dataset Aktif</span>
+              <span>Close Active Dataset</span>
             </button>
           </div>
         </div>
@@ -59,7 +60,7 @@
       <div class="topbar-center">
         <div id="dataset-badge" class="dataset-badge empty">
           <span class="badge-dot"></span>
-          <span id="dataset-badge-text">Belum ada dataset dimuat</span>
+          <span id="dataset-badge-text">No dataset loaded</span>
         </div>
       </div>
 
@@ -77,59 +78,62 @@
       <input id="hidden-file-input" type="file" accept=".csv,.tsv,.txt,.xlsx,.xls" hidden />
     </header>
 
-    <!-- ANALYSIS RIBBON (Gaya JASP) -->
+    <!-- ANALYSIS RIBBON -->
     <nav class="ribbon" aria-label="Analysis Categories">
       <div id="ribbon-categories" class="ribbon-track"></div>
       <div id="ribbon-dropdown" class="ribbon-dropdown hidden" role="menu"></div>
     </nav>
 
-    <!-- WORKSPACE UTAMA -->
+    <!-- MAIN WORKSPACE -->
     <main id="workspace" class="workspace">
       <!-- 1. WELCOME / DATA LIBRARY SCREEN -->
       <section id="welcome-screen" class="welcome-screen">
         <div class="welcome-container">
           <div class="welcome-header">
             <h1>Statistikian Analytic Tools</h1>
-            <p>Satu dataset, berbagai analisis statistik langsung di browser Anda — ringan, cepat, dan tanpa membebani server.</p>
+            <p>One dataset, multiple statistical analyses directly in your browser — fast, private, and 100% client-side.</p>
           </div>
 
           <div class="welcome-grid">
-            <!-- Panel Import File -->
+            <!-- Import or Create Panel -->
             <div class="welcome-card">
               <div class="card-head">
-                <h2>Muat Dataset Lokal</h2>
+                <h2>Load or Create Dataset</h2>
                 <span class="pill">CSV · TSV · XLSX · XLS</span>
               </div>
-              <div id="welcome-dropzone" class="dropzone" tabindex="0" role="button" aria-label="Pilih atau tarik file data ke sini">
+              <div id="welcome-dropzone" class="dropzone" tabindex="0" role="button" aria-label="Select or drop a data file here">
                 <svg class="dropzone-icon" width="40" height="40" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6">
                   <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
                   <polyline points="17 8 12 3 7 8"></polyline>
                   <line x1="12" y1="3" x2="12" y2="15"></line>
                 </svg>
-                <p class="dropzone-title">Tarik dan letakkan file data di sini</p>
-                <p class="dropzone-sub">atau klik untuk memilih dari komputer Anda</p>
-                <button id="btn-welcome-browse" class="btn-primary" type="button">Pilih File Data</button>
+                <p class="dropzone-title">Drag and drop your data file here</p>
+                <p class="dropzone-sub">or choose a file from your computer</p>
+                <div style="display:flex;gap:8px;flex-wrap:wrap;justify-content:center;">
+                  <button id="btn-welcome-browse" class="btn-primary" type="button">Choose Data File</button>
+                  <button id="btn-welcome-new" class="ctrl-btn" type="button">New Blank Dataset</button>
+                </div>
               </div>
               <p class="card-footnote">
-                Seluruh pemrosesan dilakukan 100% di browser perangkat Anda. Data tidak pernah dikirim ke server eksternal.
+                All computations run locally inside your browser. Your data never leaves your device.
               </p>
             </div>
 
-            <!-- Panel Data Library (Preset) -->
+            <!-- Data Library Panel -->
             <div class="welcome-card">
               <div class="card-head">
-                <h2>Data Library (Preset)</h2>
-                <span class="pill">Siap Uji</span>
+                <h2>Data Library (Presets)</h2>
+                <span class="pill">Ready to Use</span>
               </div>
               <div id="welcome-preset-list" class="preset-list">
-                <div class="preset-loading">Memuat daftar preset...</div>
+                <div class="preset-loading">Loading preset datasets...</div>
               </div>
             </div>
           </div>
         </div>
       </section>
 
-      <!-- 2. DATA VIEW (Spreadsheet + Variable Summary) -->
+      <!-- 2. DATA VIEW (Editable Spreadsheet + Variable Summary) -->
       <section id="view-data" class="workspace-pane hidden">
         <div class="dataview-toolbar">
           <div class="toolbar-left">
@@ -141,19 +145,28 @@
                 Variable Summary
               </button>
             </div>
+
+            <div class="toolbar-edit-group">
+              <button id="btn-add-row" class="ctrl-btn" type="button" title="Append a new empty row">+ Row</button>
+              <button id="btn-add-col" class="ctrl-btn" type="button" title="Add a new variable column">+ Variable</button>
+              <button id="btn-toggle-labels" class="ctrl-btn active" type="button" aria-pressed="true" title="Toggle between Value Labels and raw codes in Data Grid">
+                Value Labels
+              </button>
+            </div>
+
             <div id="data-summary-strip" class="summary-strip"></div>
           </div>
 
           <div id="grid-controls" class="toolbar-right">
-            <select id="filter-col-select" class="ctrl-select" title="Cakupan kolom pencarian" aria-label="Cakupan kolom pencarian">
-              <option value="__ALL__">Semua Kolom</option>
+            <select id="filter-col-select" class="ctrl-select" title="Search column scope" aria-label="Search column scope">
+              <option value="__ALL__">All Columns</option>
             </select>
-            <input id="filter-search-input" class="ctrl-input" type="search" placeholder="Cari nilai baris..." aria-label="Cari nilai baris" />
-            <button id="btn-filter-missing" class="ctrl-btn" type="button" aria-pressed="false" title="Tampilkan hanya baris yang memiliki nilai kosong">
-              Hanya Missing
+            <input id="filter-search-input" class="ctrl-input" type="search" placeholder="Search rows..." aria-label="Search rows" />
+            <button id="btn-filter-missing" class="ctrl-btn" type="button" aria-pressed="false" title="Show only rows containing missing values">
+              Missing Only
             </button>
-            <label class="ctrl-decimal" title="Presisi tampilan desimal (hanya visual)">
-              <span>Desimal:</span>
+            <label class="ctrl-decimal" title="Visual decimal display precision only">
+              <span>Decimals:</span>
               <select id="decimal-select" class="ctrl-select-sm">
                 <option value="auto" selected>Auto</option>
                 <option value="2">2</option>
@@ -161,16 +174,16 @@
                 <option value="4">4</option>
               </select>
             </label>
-            <button id="btn-reset-view" class="ctrl-btn subtle hidden" type="button">Reset Tampilan</button>
+            <button id="btn-reset-view" class="ctrl-btn subtle hidden" type="button">Reset View</button>
           </div>
         </div>
 
         <div id="filter-banner" class="filter-banner hidden">
           <span id="filter-banner-text"></span>
-          <button id="btn-banner-reset" class="link-btn" type="button">Kembalikan Tampilan Asli</button>
+          <button id="btn-banner-reset" class="link-btn" type="button">Restore Original View</button>
         </div>
 
-        <!-- Sub-Tab A: Virtual Scroll Data Grid -->
+        <!-- Sub-Tab A: Virtual Scroll Editable Data Grid -->
         <div id="datagrid-wrapper" class="datagrid-wrapper">
           <div id="grid-viewport" class="grid-viewport">
             <div id="grid-header" class="grid-header" role="row"></div>
@@ -178,23 +191,28 @@
               <div id="grid-rows" class="grid-rows"></div>
             </div>
           </div>
+          <div class="grid-hint-bar">
+            Double-click any cell to edit (Enter to save, Esc to cancel). Numeric columns enforce numeric input; leave blank for NA.
+          </div>
         </div>
 
-        <!-- Sub-Tab B: Variable Summary -->
+        <!-- Sub-Tab B: Variable Summary (Type, Measure, Value Labels, Edit/Delete) -->
         <div id="varsummary-wrapper" class="varsummary-wrapper hidden">
           <div class="varsummary-scroll">
             <table id="varsummary-table" class="varsummary-table">
               <thead>
                 <tr>
                   <th class="col-idx">#</th>
-                  <th>Nama Variabel</th>
-                  <th>Skala Pengukuran</th>
-                  <th>Tipe Data</th>
+                  <th>Variable Name</th>
+                  <th>Type</th>
+                  <th>Measure</th>
+                  <th>Value Labels</th>
                   <th class="num">Valid N</th>
                   <th class="num">Missing N (%)</th>
                   <th class="num">Unique</th>
                   <th class="num">Min</th>
                   <th class="num">Max</th>
+                  <th>Actions</th>
                 </tr>
               </thead>
               <tbody id="varsummary-tbody"></tbody>
@@ -203,21 +221,20 @@
         </div>
       </section>
 
-      <!-- 3. ANALYSIS VIEW (Kerangka Split-Pane untuk Tahap 2) -->
+      <!-- 3. ANALYSIS VIEW (JASP-Style Split Pane) -->
       <section id="view-analysis" class="workspace-pane hidden">
         <div class="analysis-split">
           <aside id="config-panel" class="config-panel">
             <div class="empty-analysis-hint">
-              <h3>Panel Konfigurasi Analisis</h3>
-              <p>Pilih metode analisis dari menu Ribbon di atas untuk mengatur variabel dan opsi estimasi.</p>
+              <h3>Analysis Configuration</h3>
+              <p>Select an analysis method from the top Ribbon to configure variables and estimation options.</p>
             </div>
           </aside>
-          <div id="split-resizer" class="split-resizer" title="Geser untuk mengubah lebar panel"></div>
+          <div id="split-resizer" class="split-resizer" title="Drag to resize panels"></div>
           <div id="results-panel" class="results-panel">
             <div class="empty-analysis-hint">
-              <h3>Panel Hasil Statistik</h3>
-              <p>Output tabel berstandar APA dan grafik vektor akan ditampilkan di sini setelah Anda menekan <strong>Run Analysis</strong>.</p>
-              <span class="stage-tag">Mesin Eksekusi &amp; Output Renderer siap diaktifkan pada Tahap 2</span>
+              <h3>Statistical Output</h3>
+              <p>APA-formatted tables and vector plots will appear here after clicking <strong>Run Analysis</strong>.</p>
             </div>
           </div>
         </div>
@@ -225,48 +242,140 @@
     </main>
   </div>
 
-  <!-- POPOVER UBAH SKALA VARIABEL -->
+  <!-- MEASURE POPOVER -->
   <div id="scale-popover" class="scale-popover hidden" role="menu">
-    <div class="popover-title">Skala Pengukuran</div>
+    <div class="popover-title">Measurement Level</div>
     <button class="scale-opt" data-measure="scale" type="button">
       <span class="measure-icon scale"></span>
-      <span>Scale (Interval / Rasio)</span>
+      <span>Scale (Interval / Ratio)</span>
     </button>
     <button class="scale-opt" data-measure="ordinal" type="button">
       <span class="measure-icon ordinal"></span>
-      <span>Ordinal (Peringkat)</span>
+      <span>Ordinal (Ranked)</span>
     </button>
     <button class="scale-opt" data-measure="nominal" type="button">
       <span class="measure-icon nominal"></span>
-      <span>Nominal (Kategori)</span>
+      <span>Nominal (Categorical)</span>
     </button>
   </div>
 
-  <!-- MODAL DATA LIBRARY -->
+  <!-- MODAL: DATA LIBRARY (PRESETS) -->
   <div id="modal-presets" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="modal-presets-title">
     <div class="modal-box">
       <div class="modal-header">
-        <h3 id="modal-presets-title">Data Library (Preset SAT)</h3>
-        <button class="modal-close" data-close-modal="modal-presets" type="button" aria-label="Tutup">&times;</button>
+        <h3 id="modal-presets-title">Data Library (SAT Presets)</h3>
+        <button class="modal-close" data-close-modal="modal-presets" type="button" aria-label="Close">&times;</button>
       </div>
       <div id="modal-preset-list" class="modal-body preset-list"></div>
     </div>
   </div>
 
-  <!-- MODAL PEMILIH SHEET EXCEL -->
+  <!-- MODAL: EXCEL SHEET PICKER -->
   <div id="modal-sheet-picker" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="modal-sheet-title">
     <div class="modal-box modal-sm">
       <div class="modal-header">
-        <h3 id="modal-sheet-title">Pilih Worksheet Excel</h3>
-        <button class="modal-close" id="btn-sheet-close" type="button" aria-label="Tutup">&times;</button>
+        <h3 id="modal-sheet-title">Select Excel Worksheet</h3>
+        <button class="modal-close" id="btn-sheet-close" type="button" aria-label="Close">&times;</button>
       </div>
       <div class="modal-body">
         <p id="sheet-picker-desc" class="modal-desc"></p>
         <div id="sheet-picker-list" class="sheet-list"></div>
       </div>
       <div class="modal-footer">
-        <button id="btn-sheet-cancel" class="ctrl-btn" type="button">Batal</button>
-        <button id="btn-sheet-confirm" class="btn-primary" type="button">Muat Sheet</button>
+        <button id="btn-sheet-cancel" class="ctrl-btn" type="button">Cancel</button>
+        <button id="btn-sheet-confirm" class="btn-primary" type="button">Load Sheet</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL: NEW BLANK DATASET -->
+  <div id="modal-new-data" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="modal-new-data-title">
+    <div class="modal-box modal-sm">
+      <div class="modal-header">
+        <h3 id="modal-new-data-title">Create New Blank Dataset</h3>
+        <button class="modal-close" data-close-modal="modal-new-data" type="button" aria-label="Close">&times;</button>
+      </div>
+      <div class="modal-body form-stack">
+        <label class="form-field">
+          <span>Dataset Name</span>
+          <input id="new-ds-name" class="form-control" type="text" value="Untitled_Dataset" />
+        </label>
+        <div class="form-row-2">
+          <label class="form-field">
+            <span>Initial Rows</span>
+            <input id="new-ds-rows" class="form-control" type="number" min="1" max="5000" value="20" />
+          </label>
+          <label class="form-field">
+            <span>Initial Variables</span>
+            <input id="new-ds-cols" class="form-control" type="number" min="1" max="100" value="5" />
+          </label>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button class="ctrl-btn" data-close-modal="modal-new-data" type="button">Cancel</button>
+        <button id="btn-confirm-new-data" class="btn-primary" type="button">Create Dataset</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL: ADD / EDIT VARIABLE -->
+  <div id="modal-variable" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="modal-variable-title">
+    <div class="modal-box modal-sm">
+      <div class="modal-header">
+        <h3 id="modal-variable-title">Add Variable</h3>
+        <button class="modal-close" data-close-modal="modal-variable" type="button" aria-label="Close">&times;</button>
+      </div>
+      <div class="modal-body form-stack">
+        <label class="form-field">
+          <span>Variable Name</span>
+          <input id="var-modal-name" class="form-control" type="text" placeholder="e.g., Gender_Code" />
+        </label>
+        <label class="form-field">
+          <span>Data Type</span>
+          <select id="var-modal-type" class="form-control">
+            <option value="number">Numeric</option>
+            <option value="string">String (Text)</option>
+          </select>
+        </label>
+        <label class="form-field">
+          <span>Measurement Level</span>
+          <select id="var-modal-measure" class="form-control">
+            <option value="scale">Scale (Interval / Ratio)</option>
+            <option value="ordinal">Ordinal</option>
+            <option value="nominal">Nominal</option>
+          </select>
+        </label>
+        <p id="var-modal-error" class="form-error hidden"></p>
+      </div>
+      <div class="modal-footer">
+        <button class="ctrl-btn" data-close-modal="modal-variable" type="button">Cancel</button>
+        <button id="btn-var-modal-save" class="btn-primary" type="button">Save Variable</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL: SPSS-STYLE VALUE LABELS EDITOR -->
+  <div id="modal-value-labels" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="modal-vl-title">
+    <div class="modal-box">
+      <div class="modal-header">
+        <h3 id="modal-vl-title">Value Labels</h3>
+        <button class="modal-close" data-close-modal="modal-value-labels" type="button" aria-label="Close">&times;</button>
+      </div>
+      <div class="modal-body form-stack">
+        <p id="vl-modal-desc" class="modal-desc"></p>
+        <div class="vl-add-row">
+          <input id="vl-input-value" class="form-control" type="text" placeholder="Value (e.g., 1)" />
+          <input id="vl-input-label" class="form-control" type="text" placeholder="Label (e.g., Male)" />
+          <button id="btn-vl-add" class="btn-primary" type="button">Add</button>
+        </div>
+        <p id="vl-modal-error" class="form-error hidden"></p>
+        <div id="vl-list-container" class="vl-list"></div>
+      </div>
+      <div class="modal-footer">
+        <button id="btn-vl-clear" class="ctrl-btn" type="button">Clear All</button>
+        <div style="flex:1;"></div>
+        <button class="ctrl-btn" data-close-modal="modal-value-labels" type="button">Cancel</button>
+        <button id="btn-vl-save" class="btn-primary" type="button">Save Labels</button>
       </div>
     </div>
   </div>
