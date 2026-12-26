@@ -105,7 +105,7 @@ Seluruh kategori Ribbon berstatus *disabled* sebelum dataset dimuat, kecuali kat
 | Kategori | Sub-Menu Analisis (ID Modul) | Path Target (`js/modules/...`) | Target Engine | Status |
 |---|---|---|---|---|
 | **Descriptives** | Descriptive Statistics (`descriptive-stats`) | `descriptives/descriptiveStats.js` | `js-sync` | `ready` |
-| | Normality Tests (`normality`) | `descriptives/normality.js` | `js-sync` | `planned` |
+| | Normality Tests (`normality`) | `descriptives/normality.js` | `js-sync` | `ready` |
 | | Validity Tests (`validity`) | `descriptives/validity.js` | `js-sync` | `planned` |
 | **Hypothesis** | Independent T-Test & Mann-Whitney (`independent-t-mw`) | `hypothesis/independentTMW.js` | `js-sync` | `planned` |
 | | Paired T-Test & Wilcoxon (`paired-t-wilcoxon`) | `hypothesis/pairedTWilcoxon.js` | `js-sync` | `planned` |
