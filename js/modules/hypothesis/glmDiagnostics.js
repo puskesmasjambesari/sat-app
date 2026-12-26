@@ -219,7 +219,8 @@ export function shapiroWilkTest(data) {
 // 3. LEVENE, BOX'S M, BARTLETT, HETEROSKEDASTICITY, ROBUST & NONPARAMETRIC
 // ============================================================================
 
-export function computeLeveneTest(values, cellKeys) {
+export function computeLeveneTest(values, cellKeys, options = {}) {
+  const { isResidual = false } = options;
   const n = values.length;
   const groups = new Map();
   for (let i = 0; i < n; i++) {
@@ -230,14 +231,10 @@ export function computeLeveneTest(values, cellKeys) {
   const kGroups = groups.size;
   if (kGroups < 2 || n <= kGroups) return null;
 
-  function runOneWay(useMedian) {
-    const devGroups = [];
+  function runOneWayOnDevs(devGroups) {
     let grandSum = 0;
-    for (const arr of groups.values()) {
-      const center = useMedian ? median(arr) : mean(arr);
-      const devs = arr.map(v => Math.abs(v - center));
+    for (const devs of devGroups) {
       for (let i = 0; i < devs.length; i++) grandSum += devs[i];
-      devGroups.push(devs);
     }
     const grandMean = grandSum / n;
     let ssBetween = 0, ssWithin = 0;
@@ -252,9 +249,31 @@ export function computeLeveneTest(values, cellKeys) {
     return { F, df1, df2, p: fPValue(F, df1, df2) };
   }
 
+  if (isResidual) {
+    // SPSS GLM specification for ANCOVA, WLS, reduced designs, or no-intercept:
+    // One-way ANOVA on absolute (weighted) model residuals |e_i| across factor cells.
+    const absGroups = [];
+    for (const arr of groups.values()) {
+      absGroups.push(arr.map(v => Math.abs(v)));
+    }
+    return {
+      basedOnMean: runOneWayOnDevs(absGroups),
+      basedOnMedian: null
+    };
+  }
+
+  const meanDevs = [];
+  const medianDevs = [];
+  for (const arr of groups.values()) {
+    const m = mean(arr);
+    const med = median(arr);
+    meanDevs.push(arr.map(v => Math.abs(v - m)));
+    medianDevs.push(arr.map(v => Math.abs(v - med)));
+  }
+
   return {
-    basedOnMean: runOneWay(false),
-    basedOnMedian: runOneWay(true)
+    basedOnMean: runOneWayOnDevs(meanDevs),
+    basedOnMedian: runOneWayOnDevs(medianDevs)
   };
 }
 
@@ -400,7 +419,6 @@ export function computeWhiteTest(X, isRedundant, includeIntercept, fitted, weigh
   for (let i = 0; i < n; i++) ssTot += Math.pow(u[i] - uMean, 2);
   if (ssTot <= EPS) return { chi2: 0, df: 1, p: 1, fallback: false };
 
-  // Gather non-redundant non-intercept predictors
   const predIndices = [];
   const startCol = includeIntercept ? 1 : 0;
   for (let c = startCol; c < X[0].length; c++) {
@@ -425,7 +443,6 @@ export function computeWhiteTest(X, isRedundant, includeIntercept, fitted, weigh
       Z[r] = row;
     }
   } else {
-    // Safeguard for very high-dimensional designs: special White form [1, yHat, yHat^2]
     fallback = true;
     Z = fitted.map(yh => [1, yh, yh * yh]);
   }
