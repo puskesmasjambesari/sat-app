@@ -1,5 +1,5 @@
 {
-  "version": "1.0",
+  "version": "1.2",
   "presets": [
     {
       "id": "general-cross-section",
@@ -7,8 +7,20 @@
       "file": "general_cross_section.csv",
       "rows": 60,
       "cols": 9,
-      "description": "Dataset campuran Scale, Ordinal, Nominal (2 & 3 grup), biner (0/1), serta 4 sel missing value untuk uji validasi.",
-      "tags": ["Descriptives", "T-Test / ANOVA", "OLS", "Logistic", "GLM", "Path"]
+      "description": "Mixed Scale, Ordinal, Nominal (2 & 3 groups), binary (0/1) variables with preconfigured Value Labels and 4 missing cells for testing.",
+      "tags": ["Descriptives", "T-Test / ANOVA", "OLS", "Logistic", "GLM", "Path"],
+      "defaultValueLabels": {
+        "Education_Level": {
+          "1": "High School",
+          "2": "Diploma",
+          "3": "Bachelor",
+          "4": "Postgraduate"
+        },
+        "Purchased": {
+          "0": "No",
+          "1": "Yes"
+        }
+      }
     }
   ]
 }
