@@ -1,7 +1,5 @@
 /**
- * OutputRendererUI — Mesin pencetak tunggal untuk seluruh Output JSON Schema SAT.
- * Merender tabel APA, matriks, grafik vektor SVG, dan pesan teknis (notice),
- * sekaligus menyambungkan tombol Copy / Export Word / Export Excel / SVG / PNG.
+ * OutputRendererUI — Unified APA Table, Matrix, SVG Chart, and Notice Renderer (SAT v1.2, 100% English).
  */
 import { eventBus, EVENTS } from "../core/eventBus.js";
 import { resultStore } from "../core/resultStore.js";
@@ -31,7 +29,7 @@ export class OutputRendererUI {
     });
 
     eventBus.on(EVENTS.ANALYSIS_STARTED, ({ moduleName, engine }) => {
-      this._runningMessage = `Menjalankan ${moduleName} (${engine})...`;
+      this._runningMessage = `Running ${moduleName} (${engine})...`;
       this.render();
     });
 
@@ -55,6 +53,7 @@ export class OutputRendererUI {
   }
 
   render() {
+    const prevScrollTop = this.elPanel.scrollTop;
     const instances = resultStore.getAll();
     const activeId = resultStore.getActiveId();
 
@@ -65,8 +64,8 @@ export class OutputRendererUI {
     if (instances.length === 0 && !this._runningMessage) {
       this.elPanel.innerHTML = `
         <div class="empty-analysis-hint">
-          <h3>Panel Hasil Statistik</h3>
-          <p>Pilih modul analisis dari Ribbon, masukkan variabel di panel kiri, lalu tekan <strong>Run Analysis</strong>. Output tabel APA dan grafik akan menumpuk rapi di sini.</p>
+          <h3>Statistical Output</h3>
+          <p>Select an analysis from the Ribbon, assign variables in the left panel, and click <strong>Run Analysis</strong>. APA-formatted tables and plots will stack here.</p>
         </div>
       `;
       return;
@@ -76,11 +75,11 @@ export class OutputRendererUI {
       instances.length > 0
         ? `
           <div class="results-topbar">
-            <span class="results-topbar-title">Hasil Analisis (${instances.length})</span>
+            <span class="results-topbar-title">Analysis Results (${instances.length})</span>
             <div class="results-topbar-actions">
-              <button id="btn-res-export-word-all" class="rc-btn" type="button">Export Semua Word (.doc)</button>
-              <button id="btn-res-export-xlsx-all" class="rc-btn" type="button">Export Semua Excel (.xlsx)</button>
-              <button id="btn-res-clear-all" class="rc-btn danger" type="button">Bersihkan Semua</button>
+              <button id="btn-res-export-word-all" class="rc-btn" type="button">Export All Word (.doc)</button>
+              <button id="btn-res-export-xlsx-all" class="rc-btn" type="button">Export All Excel (.xlsx)</button>
+              <button id="btn-res-clear-all" class="rc-btn danger" type="button">Clear All</button>
             </div>
           </div>
         `
@@ -118,8 +117,8 @@ export class OutputRendererUI {
             <button class="rc-btn" type="button" data-act-edit="${inst.instanceId}">Edit Config</button>
             <button class="rc-btn" type="button" data-act-word="${inst.instanceId}">Word</button>
             <button class="rc-btn" type="button" data-act-xlsx="${inst.instanceId}">Excel</button>
-            <button class="rc-btn" type="button" data-act-toggle="${inst.instanceId}">${inst.isCollapsed ? "Buka" : "Lipat"}</button>
-            <button class="rc-btn danger" type="button" data-act-delete="${inst.instanceId}">Hapus</button>
+            <button class="rc-btn" type="button" data-act-toggle="${inst.instanceId}">${inst.isCollapsed ? "Expand" : "Collapse"}</button>
+            <button class="rc-btn danger" type="button" data-act-delete="${inst.instanceId}">Delete</button>
           </div>
         </header>
         <div class="result-card-body ${inst.isCollapsed ? "collapsed" : ""}">
@@ -130,18 +129,11 @@ export class OutputRendererUI {
   }
 
   _renderBlock(instanceId, block, blockIdx) {
-    if (block.type === "table") {
-      return this._renderTableBlock(instanceId, block, blockIdx);
-    }
-    if (block.type === "matrix") {
-      return this._renderMatrixBlock(instanceId, block, blockIdx);
-    }
-    if (block.type === "chart") {
-      return this._renderChartBlock(instanceId, block, blockIdx);
-    }
+    if (block.type === "table") return this._renderTableBlock(instanceId, block, blockIdx);
+    if (block.type === "matrix") return this._renderMatrixBlock(instanceId, block, blockIdx);
+    if (block.type === "chart") return this._renderChartBlock(instanceId, block, blockIdx);
     if (block.type === "notice") {
-      const level = block.level || "info";
-      return `<div class="apa-notice ${level}">${this._esc(block.message)}</div>`;
+      return `<div class="apa-notice ${block.level || "info"}">${this._esc(block.message)}</div>`;
     }
     return "";
   }
