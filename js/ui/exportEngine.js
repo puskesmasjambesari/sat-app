@@ -1,18 +1,11 @@
 /**
- * ExportEngine — Mesin ekspor terpusat untuk seluruh output SAT.
- * Fitur sesuai SPEC.md v1.0 Bagian 10:
- * - Format sel terpusat (pvalue < .001, presisi desimal, teks)
- * - Copy Table (Rich HTML APA untuk MS Word + TSV untuk Excel)
- * - Export Word (.doc) dengan gaya tabel APA & konversi grafik SVG -> PNG otomatis
- * - Export Excel (.xlsx) menggunakan SheetJS lokal secara Lazy Load (angka numerik asli)
- * - Export Grafik (SVG vektor & PNG resolusi tinggi 3x)
+ * ExportEngine — Centralized Export Pipeline for SAT (v1.2, 100% English).
+ * Supports APA Rich HTML + TSV Clipboard Copy, Word (.doc), Excel (.xlsx via lazy SheetJS),
+ * and high-resolution SVG/PNG chart downloads.
  */
 import { loadSheetJS } from "../core/dataStore.js";
 import { eventBus, EVENTS } from "../core/eventBus.js";
 
-/**
- * Pemformat nilai tunggal yang dipakai bersama oleh OutputRenderer dan ExportEngine.
- */
 export function formatCellValue(value, colSpec = {}) {
   if (value === null || value === undefined || value === "") return "—";
 
@@ -53,9 +46,6 @@ function escapeHtml(str) {
     .replace(/"/g, "&quot;");
 }
 
-/**
- * Mengonversi blok table atau matrix menjadi HTML tabel APA mandiri (inline CSS untuk MS Word).
- */
 export function buildApaTableHtml(block) {
   const titleHtml = block.title
     ? `<p style="font-family:Calibri,Arial,sans-serif;font-size:11pt;font-style:italic;font-weight:bold;margin:0 0 4pt 0;color:#000;">${escapeHtml(block.title)}</p>`
@@ -137,9 +127,6 @@ export function buildApaTableHtml(block) {
   `;
 }
 
-/**
- * Mengonversi blok table atau matrix menjadi TSV (Tab-Separated Values) untuk tempel langsung ke Excel.
- */
 function buildBlockTSV(block) {
   const lines = [];
   if (block.type === "table") {
@@ -164,9 +151,6 @@ function buildBlockTSV(block) {
   return lines.join("\n");
 }
 
-/**
- * Menyalin satu blok tabel/matriks dalam format ganda (Rich HTML APA + Plain TSV).
- */
 export async function copyBlockToClipboard(block) {
   const html = buildApaTableHtml(block);
   const tsv = buildBlockTSV(block);
@@ -190,27 +174,24 @@ export async function copyBlockToClipboard(block) {
     }
     eventBus.emit(EVENTS.TOAST, {
       type: "success",
-      message: `Tabel "${block.title || "Output"}" disalin (format APA untuk Word & TSV untuk Excel).`
+      message: `Table "${block.title || "Output"}" copied (APA HTML for Word & TSV for Excel).`
     });
   } catch (err) {
-    console.error("[ExportEngine] Copy gagal:", err);
+    console.error("[ExportEngine] Copy failed:", err);
     eventBus.emit(EVENTS.TOAST, {
       type: "error",
-      message: "Gagal menyalin ke clipboard. Pastikan izin clipboard browser aktif."
+      message: "Failed to copy to clipboard. Check browser clipboard permissions."
     });
   }
 }
 
-/**
- * Mengonversi string SVG menjadi data URL PNG resolusi tinggi via offscreen Canvas.
- */
 export function svgToPngDataUrl(svgString, scale = 2.5) {
   return new Promise((resolve, reject) => {
     const parser = new DOMParser();
     const doc = parser.parseFromString(svgString, "image/svg+xml");
     const svgEl = doc.querySelector("svg");
     if (!svgEl) {
-      reject(new Error("Elemen SVG tidak valid."));
+      reject(new Error("Invalid SVG element."));
       return;
     }
 
@@ -253,7 +234,7 @@ export function svgToPngDataUrl(svgString, scale = 2.5) {
     };
     img.onerror = () => {
       URL.revokeObjectURL(url);
-      reject(new Error("Gagal merender SVG ke PNG."));
+      reject(new Error("Failed to render SVG to PNG."));
     };
     img.src = url;
   });
@@ -270,12 +251,9 @@ function triggerDownload(blob, filename) {
   URL.revokeObjectURL(url);
 }
 
-/**
- * Mengekspor satu atau seluruh Analysis Instances ke dokumen Word (.doc) bergaya APA.
- */
 export async function exportInstancesToWord(instances, filename = "SAT_Output.doc") {
   if (!instances || instances.length === 0) {
-    eventBus.emit(EVENTS.TOAST, { type: "info", message: "Belum ada hasil analisis untuk diekspor." });
+    eventBus.emit(EVENTS.TOAST, { type: "info", message: "No analysis results available to export." });
     return;
   }
 
@@ -299,7 +277,7 @@ export async function exportInstancesToWord(instances, filename = "SAT_Output.do
             `<div style="margin-bottom:14pt;">${title}<img src="${dataUrl}" width="${displayW}" style="display:block;border:1px solid #ddd;" /></div>`
           );
         } catch (_) {
-          // Lewati jika gagal konversi grafik
+          // Skip chart if conversion fails
         }
       } else if (block.type === "notice") {
         blockHtmls.push(
@@ -337,12 +315,9 @@ export async function exportInstancesToWord(instances, filename = "SAT_Output.do
 
   const blob = new Blob(["\ufeff", docHtml], { type: "application/msword;charset=utf-8" });
   triggerDownload(blob, filename);
-  eventBus.emit(EVENTS.TOAST, { type: "success", message: `Dokumen Word "${filename}" berhasil diunduh.` });
+  eventBus.emit(EVENTS.TOAST, { type: "success", message: `Word document "${filename}" downloaded.` });
 }
 
-/**
- * Membuat nama worksheet Excel yang valid (maks 31 karakter, bebas karakter terlarang, unik).
- */
 function makeUniqueSheetName(rawTitle, usedNames) {
   let clean = String(rawTitle || "Output")
     .replace(/[:\\/?*[\]]/g, " ")
@@ -361,12 +336,9 @@ function makeUniqueSheetName(rawTitle, usedNames) {
   return candidate;
 }
 
-/**
- * Mengekspor satu atau seluruh Analysis Instances ke Excel (.xlsx) dengan tipe angka numerik asli.
- */
 export async function exportInstancesToExcel(instances, filename = "SAT_Output.xlsx") {
   if (!instances || instances.length === 0) {
-    eventBus.emit(EVENTS.TOAST, { type: "info", message: "Belum ada hasil analisis untuk diekspor." });
+    eventBus.emit(EVENTS.TOAST, { type: "info", message: "No analysis results available to export." });
     return;
   }
 
@@ -426,7 +398,7 @@ export async function exportInstancesToExcel(instances, filename = "SAT_Output.x
     }
 
     if (sheetCount === 0) {
-      eventBus.emit(EVENTS.TOAST, { type: "info", message: "Tidak ada blok tabel untuk diekspor ke Excel." });
+      eventBus.emit(EVENTS.TOAST, { type: "info", message: "No table blocks found to export to Excel." });
       return;
     }
 
@@ -435,10 +407,10 @@ export async function exportInstancesToExcel(instances, filename = "SAT_Output.x
       type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
     });
     triggerDownload(blob, filename);
-    eventBus.emit(EVENTS.TOAST, { type: "success", message: `File Excel "${filename}" berhasil diunduh.` });
+    eventBus.emit(EVENTS.TOAST, { type: "success", message: `Excel workbook "${filename}" downloaded.` });
   } catch (err) {
-    console.error("[ExportEngine] Export Excel gagal:", err);
-    eventBus.emit(EVENTS.TOAST, { type: "error", message: err.message || "Gagal mengekspor ke Excel." });
+    console.error("[ExportEngine] Excel export failed:", err);
+    eventBus.emit(EVENTS.TOAST, { type: "error", message: err.message || "Failed to export to Excel." });
   }
 }
 
@@ -457,6 +429,6 @@ export async function downloadChartPNG(svgString, filename = "SAT_Chart.png") {
     a.click();
     a.remove();
   } catch (err) {
-    eventBus.emit(EVENTS.TOAST, { type: "error", message: err.message || "Gagal mengunduh PNG." });
+    eventBus.emit(EVENTS.TOAST, { type: "error", message: err.message || "Failed to download PNG." });
   }
 }
