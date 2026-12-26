@@ -10,7 +10,7 @@ export const RIBBON_CATEGORIES = [
     icon: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="12" width="4" height="9"/><rect x="10" y="7" width="4" height="14"/><rect x="17" y="3" width="4" height="18"/></svg>`,
     modules: [
       { id: "descriptive-stats", name: "Descriptive Statistics", engine: "js-sync", status: "ready", path: "../modules/descriptives/descriptiveStats.js" },
-      { id: "normality", name: "Normality Tests", engine: "js-sync", status: "planned", path: "../modules/descriptives/normality.js" },
+      { id: "normality", name: "Normality Tests", engine: "js-sync", status: "ready", path: "../modules/descriptives/normality.js" },
       { id: "validity", name: "Validity Tests", engine: "js-sync", status: "planned", path: "../modules/descriptives/validity.js" }
     ]
   },
