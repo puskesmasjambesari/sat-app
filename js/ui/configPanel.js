@@ -1,7 +1,8 @@
 /**
  * ConfigPanelUI — Dynamic JASP-Style Left Panel (SAT v1.2, 100% English).
  * Preserves scroll position across interactions, syncs automatically when variables
- * are added/renamed/deleted in DataView, and supports dataset-free utility modules.
+ * are added/renamed/deleted in DataView, supports dataset-free utility modules,
+ * and supports modular customPanel mounts (e.g., Repeated Measures / SEM).
  */
 import { eventBus, EVENTS } from "../core/eventBus.js";
 import { dataStore } from "../core/dataStore.js";
@@ -132,7 +133,12 @@ export class ConfigPanelUI {
         options[item.id] = item.default;
       }
     }
-    return { slots, options };
+
+    const cfg = { slots, options };
+    if (typeof modDef.getDefaultCustomConfig === "function") {
+      cfg.custom = modDef.getDefaultCustomConfig(dataStore.getVariables());
+    }
+    return cfg;
   }
 
   _renameVariableInSlots(oldName, newName) {
@@ -142,6 +148,9 @@ export class ConfigPanelUI {
       } else if (val === oldName) {
         this._config.slots[slotId] = newName;
       }
+    }
+    if (typeof this._activeModule?.onVariableRenamed === "function") {
+      this._activeModule.onVariableRenamed(this._config, oldName, newName);
     }
   }
 
@@ -175,6 +184,9 @@ export class ConfigPanelUI {
         }
       }
     }
+    if (typeof this._activeModule.onDataMutated === "function") {
+      this._activeModule.onDataMutated(this._config, dataStore.getVariables());
+    }
   }
 
   _renderEmpty() {
@@ -200,10 +212,13 @@ export class ConfigPanelUI {
       ? this.elPanel.querySelector("#cfg-pool-list")?.scrollTop || 0
       : 0;
 
-    const hasSlots = Array.isArray(mod.slots) && mod.slots.length > 0;
+    const isCustomPanel = Boolean(mod.meta?.customPanel && typeof mod.renderCustomPanel === "function");
+    const hasSlots = !isCustomPanel && Array.isArray(mod.slots) && mod.slots.length > 0;
     let varLayoutHtml = "";
 
-    if (hasSlots) {
+    if (isCustomPanel) {
+      varLayoutHtml = `<div id="cfg-custom-mount"></div>`;
+    } else if (hasSlots) {
       const allVars = dataStore.getVariables();
       const assigned = this._getAssignedVarSet();
       const poolVars = allVars.filter((v) => {
@@ -249,9 +264,11 @@ export class ConfigPanelUI {
       ? `<span class="engine-tag" style="color:var(--brand-primary);border-color:var(--brand-primary);">Edit Mode</span>`
       : `<span class="engine-tag">${this._esc(mod.meta.engine || "js-sync")}</span>`;
 
-    const subtitleText = hasSlots
-      ? "Select variables and click → (or double-click) to assign them to slots."
-      : "Configure parameters below and click Run Analysis.";
+    const subtitleText = isCustomPanel
+      ? (mod.meta.subtitle || "Define within-subjects structure, assign variables, and click Run Analysis.")
+      : hasSlots
+        ? "Select variables and click → (or double-click) to assign them to slots."
+        : "Configure parameters below and click Run Analysis.";
 
     const optionsHtml = (mod.options || [])
       .map((grp) => this._renderOptionGroup(grp))
@@ -272,7 +289,7 @@ export class ConfigPanelUI {
           <h3 class="cfg-title">${this._esc(mod.meta.name)}</h3>
           ${editBanner}
         </div>
-        <p class="cfg-subtitle">${subtitleText}</p>
+        <p class="cfg-subtitle">${this._esc(subtitleText)}</p>
       </div>
 
       <div class="cfg-scroll">
@@ -295,6 +312,19 @@ export class ConfigPanelUI {
     `;
 
     this._bindPanelEvents();
+
+    if (isCustomPanel) {
+      const mountEl = this.elPanel.querySelector("#cfg-custom-mount");
+      if (mountEl) {
+        mod.renderCustomPanel(mountEl, {
+          config: this._config,
+          variables: dataStore.getVariables(),
+          rerender: () => this._renderPanel(true),
+          clearErrors: () => { this._validationErrors = []; },
+          toast: (type, message) => eventBus.emit(EVENTS.TOAST, { type, message })
+        });
+      }
+    }
 
     const nextCfgScroll = this.elPanel.querySelector(".cfg-scroll");
     if (nextCfgScroll) nextCfgScroll.scrollTop = prevCfgScroll;
@@ -626,16 +656,18 @@ export class ConfigPanelUI {
     if (!this._activeModule) return;
 
     const errors = [];
-    for (const slot of this._activeModule.slots || []) {
-      const val = this._config.slots[slot.id];
-      if (slot.required) {
-        if (slot.multiple) {
-          const minItems = slot.minItems || 1;
-          if (!Array.isArray(val) || val.length < minItems) {
-            errors.push(`Slot "${slot.label}" requires at least ${minItems} variable(s).`);
+    if (!this._activeModule.meta?.customPanel) {
+      for (const slot of this._activeModule.slots || []) {
+        const val = this._config.slots[slot.id];
+        if (slot.required) {
+          if (slot.multiple) {
+            const minItems = slot.minItems || 1;
+            if (!Array.isArray(val) || val.length < minItems) {
+              errors.push(`Slot "${slot.label}" requires at least ${minItems} variable(s).`);
+            }
+          } else if (!val) {
+            errors.push(`Slot "${slot.label}" is required.`);
           }
-        } else if (!val) {
-          errors.push(`Slot "${slot.label}" is required.`);
         }
       }
     }
