@@ -947,6 +947,15 @@ function extractUniqueGroups(col) {
 /* ============================================================================
  * SAT MODULE DEFINITION
  * ========================================================================== */
+function normalizeSlotArray(slotVal) {
+  if (Array.isArray(slotVal)) {
+    return slotVal.filter((v) => typeof v === "string" && v.trim() !== "");
+  }
+  if (typeof slotVal === "string" && slotVal.trim() !== "") {
+    return [slotVal];
+  }
+  return [];
+}
 
 export default {
   meta: {
@@ -1061,8 +1070,8 @@ export default {
   validate(dataContext, config) {
     const errors = [];
     const warnings = [];
-    const depVars = config.slots?.dependent || [];
-    const grpVars = config.slots?.grouping || [];
+    const depVars = normalizeSlotArray(config.slots?.dependent);
+    const grpVars = normalizeSlotArray(config.slots?.grouping);
     const opts = config.options || {};
 
     if (depVars.length < 1) errors.push("Select at least one numeric Dependent Variable.");
@@ -1120,8 +1129,9 @@ export default {
   },
 
   async run(dataContext, config) {
-    const depVars = config.slots.dependent;
-    const groupVar = config.slots.grouping[0];
+    const depVars = normalizeSlotArray(config.slots?.dependent);
+    const grpVars = normalizeSlotArray(config.slots?.grouping);
+    const groupVar = grpVars[0];
     const opts = config.options || {};
 
     const alternative = opts.alternative || "two-sided";
