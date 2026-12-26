@@ -714,3 +714,114 @@
     transform: rotate(360deg);
   }
 }
+
+/* ================= ALIGNED BOTTOM FOOTER & CTA BANNER (v1.2) ================= */
+.cfg-footer {
+  height: 55px;
+  min-height: 55px;
+  padding: 0 14px;
+}
+
+.results-column {
+  flex: 1 1 auto;
+  height: 100%;
+  min-height: 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  background: var(--bg-app);
+}
+
+.results-cta-banner {
+  height: 55px;
+  min-height: 55px;
+  flex-shrink: 0;
+  padding: 0 16px;
+  background: var(--bg-surface);
+  border-top: 1px solid var(--border-color);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  overflow: hidden;
+}
+
+.cta-banner-text {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1;
+}
+
+.cta-banner-badge {
+  flex-shrink: 0;
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--brand-primary);
+  background: var(--brand-primary-soft);
+  border: 1px solid #bfdbfe;
+  padding: 3px 8px;
+  border-radius: 999px;
+  white-space: nowrap;
+}
+
+.cta-banner-apps {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.cta-banner-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.cta-btn-web,
+.cta-btn-wa {
+  height: 34px;
+  padding: 0 12px;
+  border-radius: var(--radius-sm);
+  font-size: 12px;
+  font-weight: 600;
+  text-decoration: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+  transition: background 0.15s ease, border-color 0.15s ease;
+}
+
+.cta-btn-web {
+  background: var(--bg-subtle);
+  color: var(--brand-dark);
+  border: 1px solid var(--border-strong);
+}
+
+.cta-btn-web:hover {
+  background: var(--brand-primary-soft);
+  border-color: var(--brand-primary);
+  color: var(--brand-primary);
+}
+
+.cta-btn-wa {
+  background: #16a34a;
+  color: #ffffff;
+  border: 1px solid #15803d;
+}
+
+.cta-btn-wa:hover {
+  background: #15803d;
+}
+
+@media (max-width: 1120px) {
+  .cta-banner-apps {
+    display: none;
+  }
+}
