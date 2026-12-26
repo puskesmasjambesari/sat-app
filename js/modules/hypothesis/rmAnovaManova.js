@@ -1,9 +1,13 @@
 /**
  * js/modules/hypothesis/rmAnovaManova.js
- * Repeated Measures General Linear Model:
- * RM-ANOVA, RM-MANOVA, RM-ANCOVA & RM-MANCOVA (with WLS, Intercept/No-Intercept,
- * Mauchly's Sphericity, GG/HF/LB Corrections, Polynomial Contrasts, Observed Power,
- * Robust SE HC0-HC4, EMMeans, Pairwise Post-Hoc, and Friedman Non-Parametric Test).
+ * Repeated Measures General Linear Model (v1.1 — Exact IBM SPSS & JASP Parity):
+ * - RM-ANOVA, RM-MANOVA, RM-ANCOVA & RM-MANCOVA (WLS, Intercept/No-Intercept, Type I/II/III SS)
+ * - Doubly Multivariate & Averaged Multivariate Within-Subjects Tests
+ * - Mauchly's Sphericity & GG / HF / LB Corrections (SPSS consolidated Measure layout)
+ * - 6 SPSS Within-Subjects Contrasts (Polynomial, Difference, Helmert, Repeated, Simple First/Last)
+ * - Exact Between-Subjects Scaling (1/sqrt(K) Univariate, 1/K Average Multi-Measure)
+ * - Full EMMeans (Grand, Main, 2-Way Between, Mixed Between×Within, 2-Way Within, 3-Way B1×B2×W1)
+ * - Pairwise Within-Subjects & Between-Subjects Post-Hoc, Robust SE HC0-HC4, Friedman + Conover
  */
 
 import { trace } from "../../core/math/linalg.js";
@@ -48,6 +52,7 @@ import {
   buildDoublyMultivariateM,
   congruenceTransform,
   extractMeasureBlock,
+  computeAveragedMultivariateSSCP,
   quadForm,
   computeMauchlyAndEpsilons,
   computeFriedmanTest
@@ -61,10 +66,6 @@ import {
   renderRMCustomPanel
 } from "./rmPanel.js";
 
-/**
- * Helper: builds length-K averaging weight vector for a within-subjects cell subset.
- * cellIndexPredicate(i1, i2) returns true if cell belongs to target marginal level.
- */
 function buildWithinMeanWeights(wsFactors, cellPredicate) {
   const weights = [];
   if (wsFactors.length === 1) {
@@ -85,15 +86,24 @@ function buildWithinMeanWeights(wsFactors, cellPredicate) {
   return sum > 0 ? weights.map(w => w / sum) : weights;
 }
 
+const CONTRAST_LABELS_MAP = {
+  polynomial: "Polynomial (SPSS default)",
+  difference: "Difference (Reverse Helmert)",
+  helmert: "Helmert",
+  repeated: "Repeated (Adjacent levels)",
+  simple_last: "Simple (vs. Last level)",
+  simple_first: "Simple (vs. First level)"
+};
+
 export default {
   meta: {
     id: "rm-anova-manova",
     name: "Repeated Measures ANOVA & MANOVA",
-    subtitle: "Define within-subjects factors/measures, map cells, and run RM-ANOVA, RM-MANOVA, RM-ANCOVA, or RM-MANCOVA.",
+    subtitle: "Define within-subjects factor(s) & measure(s), assign cells, and run RM-ANOVA, RM-MANOVA, RM-ANCOVA, or RM-MANCOVA.",
     category: "hypothesis",
     engine: "js-sync",
     requiresData: true,
-    version: "1.0.0",
+    version: "1.1.0",
     customPanel: true
   },
 
@@ -141,7 +151,22 @@ export default {
         { id: "descriptives", type: "checkbox", label: "Descriptive statistics", default: true },
         { id: "effectSizePartialEta", type: "checkbox", label: "Partial η² (Partial Eta Squared)", default: true },
         { id: "observedPower", type: "checkbox", label: "Observed power", default: false },
-        { id: "withinContrasts", type: "checkbox", label: "Within-subjects contrasts (Polynomial)", default: false },
+        { id: "withinContrasts", type: "checkbox", label: "Within-subjects contrasts", default: false },
+        {
+          id: "withinContrastType",
+          type: "select",
+          label: "Contrast type",
+          default: "polynomial",
+          dependsOn: "withinContrasts",
+          options: [
+            { value: "polynomial", label: "Polynomial (Default)" },
+            { value: "difference", label: "Difference (Reverse Helmert)" },
+            { value: "helmert", label: "Helmert" },
+            { value: "repeated", label: "Repeated" },
+            { value: "simple_last", label: "Simple (Last)" },
+            { value: "simple_first", label: "Simple (First)" }
+          ]
+        },
         { id: "emmeans", type: "checkbox", label: "Estimated Marginal Means (EMMeans)", default: false },
         { id: "parameterEstimates", type: "checkbox", label: "Parameter estimates (SPSS coding)", default: false },
         { id: "robustSE", type: "checkbox", label: "Parameter estimates with robust SE", default: false },
@@ -373,6 +398,7 @@ export default {
     const ssType = String(opts.ssType || "3");
     const ssLabel = ssType === "3" ? "Type III" : (ssType === "2" ? "Type II" : "Type I");
     const includeBetweenInteractions = opts.includeBetweenInteractions !== false;
+    const contrastType = String(opts.withinContrastType || "polynomial");
     const ciLevel = Math.min(99.9, Math.max(50, Number(opts.ciLevel ?? 95)));
     const alpha = 1 - ciLevel / 100;
     const ciTag = `${ciLevel}% CI`;
@@ -419,7 +445,6 @@ export default {
     const nExcludedTotal = mat.nExcluded + nonPosExcluded;
     const wSum = weights ? weights.reduce((a, b) => a + b, 0) : n;
 
-    // Ymat: N x (nMeasures * K)
     const Ymat = Array.from({ length: n }, (_, r) =>
       Array.from({ length: cellEnd }, (_, c) => Number(rows[r][c]))
     );
@@ -451,7 +476,6 @@ export default {
       ? Array.from({ length: n }, (_, r) => betweenColData.map(col => col[r]).join("||"))
       : Array.from({ length: n }, () => "__ALL__");
 
-    // Between-Subjects Design Matrix & Multi-Response Fit
     const design = buildDesignMatrix({
       n,
       covVars,
@@ -464,7 +488,7 @@ export default {
     });
     const fullFit = fitMultivariateQR(design.X, Ymat, sqrtW);
 
-    const wsStruct = buildWithinStructure(wsFactors);
+    const wsStruct = buildWithinStructure(wsFactors, contrastType);
     const K = wsStruct.K;
 
     const subtitleParts = [`${ssLabel} Sum of Squares`, includeIntercept ? "With Intercept" : "No Intercept"];
@@ -573,7 +597,7 @@ export default {
         return { m: wm, sd: cnt > 1 ? Math.sqrt(Math.max(0, wss / (cnt - 1))) : null, n: cnt };
       };
 
-      const descCols = [{ key: "dv", label: "Repeated Variable", align: "left", format: "text" }];
+      const descCols = [{ key: "dv", label: "Dependent Variable", align: "left", format: "text" }];
       betweenMeta.forEach((fm, idx) => {
         descCols.push({ key: `bf_${idx}`, label: fm.name, align: "left", format: "text" });
       });
@@ -587,7 +611,7 @@ export default {
       const descRows = [];
       for (let cIdx = 0; cIdx < cellVars.length; cIdx++) {
         const yv = yCols[cIdx];
-        const dvLabel = `${cellVars[cIdx]} [${descriptors[cIdx].shortLabel}]`;
+        const dvLabel = cellVars[cIdx];
         if (hasBetween) {
           const cellMap = new Map();
           for (let r = 0; r < n; r++) {
@@ -665,7 +689,7 @@ export default {
         title: "Pearson Correlations (Covariates vs. Repeated Measures)",
         columns: [
           { key: "cov", label: "Covariate", align: "left", format: "text" },
-          { key: "dv", label: "Repeated Variable", align: "left", format: "text" },
+          { key: "dv", label: "Dependent Variable", align: "left", format: "text" },
           { key: "r", label: "Pearson's r", align: "right", format: "number", decimals: 3 },
           { key: "t", label: "t", align: "right", format: "number", decimals: 3 },
           { key: "df", label: "df", align: "right", format: "integer" },
@@ -740,7 +764,7 @@ export default {
           type: "table",
           title: "Levene's Test of Equality of Error Variances",
           columns: [
-            { key: "dv", label: "Repeated Variable", align: "left", format: "text" },
+            { key: "dv", label: "Dependent Variable", align: "left", format: "text" },
             { key: "basis", label: "Basis", align: "left", format: "text" },
             { key: "f", label: "F", align: "right", format: "number", decimals: 3 },
             { key: "df1", label: "df1", align: "right", format: "integer" },
@@ -751,7 +775,7 @@ export default {
           footnotes: [
             isFullBetweenUnweightedNoCov
               ? "Note. Tests the null hypothesis that the error variance of each repeated variable is equal across groups."
-              : "Note. Computed via one-way ANOVA on absolute model residuals across between-subjects design cells."
+              : "Note. Computed via one-way ANOVA on absolute model residuals across between-subjects design cells (SPSS GLM specification)."
           ]
         });
       }
@@ -768,7 +792,7 @@ export default {
         type: "table",
         title: "Test of Normality of Residuals (Shapiro-Wilk)",
         columns: [
-          { key: "dv", label: "Repeated Variable", align: "left", format: "text" },
+          { key: "dv", label: "Dependent Variable", align: "left", format: "text" },
           { key: "w", label: "W", align: "right", format: "number", decimals: 3 },
           { key: "n", label: "N", align: "right", format: "integer" },
           { key: "p", label: "p", align: "right", format: "pvalue", decimals: 3 }
@@ -788,32 +812,15 @@ export default {
     const termHyps = computeTermHypotheses(fullFit.Xw, fullFit.Yw, design.terms, fullFit, ssType);
 
     // ------------------------------------------------------------------------
-    // 6. MULTIVARIATE TESTS (BETWEEN-SUBJECTS FOR RM-MANOVA + WITHIN-SUBJECTS)
+    // 6. MULTIVARIATE TESTS (CONSOLIDATED SPSS FORMAT: BETWEEN + DOUBLY WITHIN)
     // ------------------------------------------------------------------------
-    const buildMVarBlock = (id, title, rowsData, extraNote) => {
-      const cols = [
-        { key: "effect", label: "Effect", align: "left", format: "text" },
-        { key: "stat", label: "Test", align: "left", format: "text" },
-        { key: "value", label: "Value", align: "right", format: "number", decimals: 3 },
-        { key: "f", label: "F", align: "right", format: "number", decimals: 3 },
-        { key: "df1", label: "Hypothesis df", align: "right", format: "number", decimals: 3 },
-        { key: "df2", label: "Error df", align: "right", format: "number", decimals: 3 },
-        { key: "p", label: "p", align: "right", format: "pvalue", decimals: 3 }
-      ];
-      if (opts.effectSizePartialEta) cols.push({ key: "etaP", label: "Partial η²", align: "right", format: "number", decimals: 3 });
-      if (opts.observedPower) cols.push({ key: "power", label: "Observed Power", align: "right", format: "number", decimals: 3 });
+    const mvarRows = [];
 
-      const notes = [extraNote];
-      if (opts.observedPower) notes.push(`Observed power computed using alpha = ${alpha.toFixed(3)}.`);
-
-      blocks.push({ id, type: "table", title, columns: cols, rows: rowsData, footnotes: notes });
-    };
-
-    // 6a. Between-Subjects Multivariate Tests (only when Multiple Measures: RM-MANOVA / RM-MANCOVA)
+    // 6a. Between-Subjects Multivariate (only for RM-MANOVA / RM-MANCOVA)
     if (isMultivariate) {
       const M_bet = buildDoublyMultivariateM(wsStruct.betweenM, nMeasures);
       const E_bet = congruenceTransform(M_bet, fullFit.E);
-      const betMRows = [];
+      let firstBet = true;
 
       for (const h of termHyps) {
         if (h.df <= 0) continue;
@@ -822,6 +829,7 @@ export default {
         if (!mStats) continue;
         mStats.forEach((st, idx) => {
           const row = {
+            section: firstBet ? "Between Subjects" : "",
             effect: idx === 0 ? h.term.name : "",
             stat: st.stat,
             value: st.value,
@@ -832,22 +840,14 @@ export default {
           };
           if (opts.effectSizePartialEta) row.etaP = st.etaP;
           if (opts.observedPower) row.power = st.power;
-          betMRows.push(row);
+          mvarRows.push(row);
+          firstBet = false;
         });
-      }
-
-      if (betMRows.length > 0) {
-        buildMVarBlock(
-          "tbl_rm_mvar_between",
-          "Multivariate Tests (Between-Subjects)",
-          betMRows,
-          `Note. Doubly multivariate between-subjects tests across ${nMeasures} measures (${ssLabel} SSCP).`
-        );
       }
     }
 
-    // 6b. Within-Subjects Multivariate Tests (Standard SPSS GLM Repeated Measures)
-    const wsMRows = [];
+    // 6b. Within-Subjects Doubly Multivariate
+    let firstWs = true;
     for (const wEff of wsStruct.effects) {
       const M_dm = buildDoublyMultivariateM(wEff.M, nMeasures);
       const E_w = congruenceTransform(M_dm, fullFit.E);
@@ -868,39 +868,59 @@ export default {
             df2: Number.isFinite(st.df2) ? st.df2 : null,
             p: Number.isFinite(st.p) ? st.p : null
           };
+          if (isMultivariate) row.section = firstWs ? "Within Subjects" : "";
           if (opts.effectSizePartialEta) row.etaP = st.etaP;
           if (opts.observedPower) row.power = st.power;
-          wsMRows.push(row);
+          mvarRows.push(row);
+          firstWs = false;
         });
       }
     }
 
-    if (wsMRows.length > 0) {
-      buildMVarBlock(
-        "tbl_rm_mvar_within",
-        isMultivariate ? "Multivariate Tests (Within-Subjects — Doubly Multivariate)" : "Multivariate Tests (Within-Subjects)",
-        wsMRows,
-        `Note. Exact multivariate tests (Pillai's Trace, Wilks' Lambda, Hotelling's Trace, Roy's Largest Root) using ${ssLabel} SSCP matrices.`
+    if (mvarRows.length > 0) {
+      const mCols = [];
+      if (isMultivariate) mCols.push({ key: "section", label: "Design Part", align: "left", format: "text" });
+      mCols.push(
+        { key: "effect", label: "Effect", align: "left", format: "text" },
+        { key: "stat", label: "Test", align: "left", format: "text" },
+        { key: "value", label: "Value", align: "right", format: "number", decimals: 3 },
+        { key: "f", label: "F", align: "right", format: "number", decimals: 3 },
+        { key: "df1", label: "Hypothesis df", align: "right", format: "number", decimals: 3 },
+        { key: "df2", label: "Error df", align: "right", format: "number", decimals: 3 },
+        { key: "p", label: "p", align: "right", format: "pvalue", decimals: 3 }
       );
+      if (opts.effectSizePartialEta) mCols.push({ key: "etaP", label: "Partial η²", align: "right", format: "number", decimals: 3 });
+      if (opts.observedPower) mCols.push({ key: "power", label: "Observed Power", align: "right", format: "number", decimals: 3 });
+
+      const mNotes = [`Note. Computed using ${ssLabel} SSCP hypothesis matrices. Roy's Largest Root F represents an upper bound on F.`];
+      if (opts.observedPower) mNotes.push(`Observed power computed using alpha = ${alpha.toFixed(3)}.`);
+
+      blocks.push({
+        id: "tbl_rm_multivariate",
+        type: "table",
+        title: "Multivariate Tests",
+        columns: mCols,
+        rows: mvarRows,
+        footnotes: mNotes
+      });
     }
 
     // ------------------------------------------------------------------------
-    // 7. MAUCHLY'S TEST OF SPHERICITY (PER MEASURE × WITHIN EFFECT)
+    // 7. MAUCHLY'S TEST OF SPHERICITY (CONSOLIDATED BY EFFECT × MEASURE)
     // ------------------------------------------------------------------------
     const sphericityCache = Array.from({ length: nMeasures }, () => ({}));
     const mauchlyRows = [];
 
-    for (let mIdx = 0; mIdx < nMeasures; mIdx++) {
-      const mName = measures[mIdx].name || `Measure_${mIdx + 1}`;
-      const E_m = extractMeasureBlock(fullFit.E, mIdx, K);
-
-      for (const wEff of wsStruct.effects) {
+    for (const wEff of wsStruct.effects) {
+      for (let mIdx = 0; mIdx < nMeasures; mIdx++) {
+        const mName = measures[mIdx].name || `Measure_${mIdx + 1}`;
+        const E_m = extractMeasureBlock(fullFit.E, mIdx, K);
         const S_E = congruenceTransform(wEff.M, E_m);
         const sp = computeMauchlyAndEpsilons(S_E, fullFit.dfError, wSum);
         sphericityCache[mIdx][wEff.id] = { ...sp, S_E };
 
         const row = {
-          effect: wEff.name,
+          effect: mIdx === 0 ? wEff.name : "",
           w: sp.W,
           chi2: sp.chi2,
           df: sp.df,
@@ -915,10 +935,9 @@ export default {
     }
 
     if (opts.sphericityTests) {
-      const mCols = [];
+      const mCols = [{ key: "effect", label: "Within-Subjects Effect", align: "left", format: "text" }];
       if (isMultivariate) mCols.push({ key: "measure", label: "Measure", align: "left", format: "text" });
       mCols.push(
-        { key: "effect", label: "Within-Subjects Effect", align: "left", format: "text" },
         { key: "w", label: "Mauchly's W", align: "right", format: "number", decimals: 3 },
         { key: "chi2", label: "Approx. χ²", align: "right", format: "number", decimals: 3 },
         { key: "df", label: "df", align: "right", format: "integer" },
@@ -935,36 +954,96 @@ export default {
         columns: mCols,
         rows: mauchlyRows,
         footnotes: [
-          "Note. When a within-subjects effect has only 2 levels (df = 1), sphericity is assumed by definition (W = 1.000, df = 0). Huynh-Feldt ε follows the IBM SPSS GLM formula."
+          "Note. When a within-subjects effect has 2 levels (df = 1), sphericity is assumed by definition (W = 1.000, df = 0). Huynh-Feldt ε follows the IBM SPSS GLM formula."
         ]
       });
     }
 
     // ------------------------------------------------------------------------
-    // 8. TESTS OF WITHIN-SUBJECTS EFFECTS (ALL 4 SPHERICITY CORRECTIONS)
+    // 8. TESTS OF WITHIN-SUBJECTS EFFECTS — AVERAGED MULTIVARIATE (RM-MANOVA)
     // ------------------------------------------------------------------------
-    for (let mIdx = 0; mIdx < nMeasures; mIdx++) {
-      const mName = measures[mIdx].name || `Measure_${mIdx + 1}`;
-      const wsRows = [];
-
+    if (isMultivariate) {
+      const avgMRows = [];
       for (const wEff of wsStruct.effects) {
-        const sp = sphericityCache[mIdx][wEff.id];
-        const ssErr = Math.max(0, trace(sp.S_E));
         const dW = wEff.df;
-
-        const corrections = [
-          { name: "Sphericity Assumed", eps: 1.0 },
-          { name: "Greenhouse-Geisser", eps: sp.epsGG },
-          { name: "Huynh-Feldt", eps: sp.epsHF },
-          { name: "Lower-bound", eps: sp.epsLB }
-        ];
+        const E_avg = computeAveragedMultivariateSSCP(fullFit.E, wEff.M, nMeasures, K);
 
         for (const h of termHyps) {
           if (h.df <= 0) continue;
+          const effLabel = h.term.type === "intercept" ? wEff.name : `${wEff.name} * ${h.term.name}`;
+          const H_avg = computeAveragedMultivariateSSCP(h.H, wEff.M, nMeasures, K);
+          const mStats = computeMultivariateTests(H_avg, E_avg, h.df * dW, fullFit.dfError * dW, alpha);
+          if (!mStats) continue;
+          mStats.forEach((st, idx) => {
+            const row = {
+              effect: idx === 0 ? effLabel : "",
+              stat: st.stat,
+              value: st.value,
+              f: Number.isFinite(st.f) ? st.f : null,
+              df1: st.df1,
+              df2: Number.isFinite(st.df2) ? st.df2 : null,
+              p: Number.isFinite(st.p) ? st.p : null
+            };
+            if (opts.effectSizePartialEta) row.etaP = st.etaP;
+            if (opts.observedPower) row.power = st.power;
+            avgMRows.push(row);
+          });
+        }
+      }
+
+      if (avgMRows.length > 0) {
+        const avgCols = [
+          { key: "effect", label: "Within-Subjects Effect", align: "left", format: "text" },
+          { key: "stat", label: "Test", align: "left", format: "text" },
+          { key: "value", label: "Value", align: "right", format: "number", decimals: 3 },
+          { key: "f", label: "F", align: "right", format: "number", decimals: 3 },
+          { key: "df1", label: "Hypothesis df", align: "right", format: "number", decimals: 3 },
+          { key: "df2", label: "Error df", align: "right", format: "number", decimals: 3 },
+          { key: "p", label: "p", align: "right", format: "pvalue", decimals: 3 }
+        ];
+        if (opts.effectSizePartialEta) avgCols.push({ key: "etaP", label: "Partial η²", align: "right", format: "number", decimals: 3 });
+        if (opts.observedPower) avgCols.push({ key: "power", label: "Observed Power", align: "right", format: "number", decimals: 3 });
+
+        const avgNotes = [`Note. Averaged multivariate tests (assuming sphericity across repeated levels) using ${ssLabel} SSCP matrices (SPSS GLM specification).`];
+        if (opts.observedPower) avgNotes.push(`Observed power computed using alpha = ${alpha.toFixed(3)}.`);
+
+        blocks.push({
+          id: "tbl_rm_within_mvar_avg",
+          type: "table",
+          title: "Tests of Within-Subjects Effects — Multivariate (Averaged)",
+          columns: avgCols,
+          rows: avgMRows,
+          footnotes: avgNotes
+        });
+      }
+    }
+
+    // ------------------------------------------------------------------------
+    // 9. TESTS OF WITHIN-SUBJECTS EFFECTS — UNIVARIATE (CONSOLIDATED BY SOURCE × MEASURE)
+    // ------------------------------------------------------------------------
+    const wsUniRows = [];
+    for (const wEff of wsStruct.effects) {
+      const dW = wEff.df;
+
+      for (const h of termHyps) {
+        if (h.df <= 0) continue;
+        const srcName = h.term.type === "intercept" ? wEff.name : `${wEff.name} * ${h.term.name}`;
+        let firstSrc = true;
+
+        for (let mIdx = 0; mIdx < nMeasures; mIdx++) {
+          const mName = measures[mIdx].name || `Measure_${mIdx + 1}`;
+          const sp = sphericityCache[mIdx][wEff.id];
+          const ssErr = Math.max(0, trace(sp.S_E));
           const H_m = extractMeasureBlock(h.H, mIdx, K);
           const S_H = congruenceTransform(wEff.M, H_m);
           const ssH = Math.max(0, trace(S_H));
-          const srcName = h.term.type === "intercept" ? wEff.name : `${wEff.name} * ${h.term.name}`;
+
+          const corrections = [
+            { name: "Sphericity Assumed", eps: 1.0 },
+            { name: "Greenhouse-Geisser", eps: sp.epsGG },
+            { name: "Huynh-Feldt", eps: sp.epsHF },
+            { name: "Lower-bound", eps: sp.epsLB }
+          ];
 
           corrections.forEach((corr, cIdx) => {
             const df1 = h.df * dW * corr.eps;
@@ -974,7 +1053,7 @@ export default {
             const fVal = (ms1 !== null && ms2 !== null && ms2 > EPS) ? ms1 / ms2 : null;
             const pVal = fVal !== null ? fPValue(fVal, df1, df2) : null;
             const row = {
-              source: cIdx === 0 ? srcName : "",
+              source: firstSrc ? srcName : "",
               corr: corr.name,
               ss: ssH,
               df: df1,
@@ -982,18 +1061,32 @@ export default {
               f: fVal,
               p: pVal
             };
+            if (isMultivariate) row.measure = cIdx === 0 ? mName : "";
             if (opts.effectSizePartialEta) row.etaP = (ssH + ssErr) > EPS ? ssH / (ssH + ssErr) : 0;
             if (opts.observedPower) row.power = computeObservedPower(fVal, df1, df2, alpha);
-            wsRows.push(row);
+            wsUniRows.push(row);
+            firstSrc = false;
           });
         }
+      }
 
-        // Error row for this within-effect
+      // Error(wEff) rows grouped by Measure
+      let firstErr = true;
+      for (let mIdx = 0; mIdx < nMeasures; mIdx++) {
+        const mName = measures[mIdx].name || `Measure_${mIdx + 1}`;
+        const sp = sphericityCache[mIdx][wEff.id];
+        const ssErr = Math.max(0, trace(sp.S_E));
+        const corrections = [
+          { name: "Sphericity Assumed", eps: 1.0 },
+          { name: "Greenhouse-Geisser", eps: sp.epsGG },
+          { name: "Huynh-Feldt", eps: sp.epsHF },
+          { name: "Lower-bound", eps: sp.epsLB }
+        ];
         corrections.forEach((corr, cIdx) => {
           const df2 = fullFit.dfError * dW * corr.eps;
           const ms2 = df2 > EPS ? ssErr / df2 : null;
           const row = {
-            source: cIdx === 0 ? `Error (${wEff.name})` : "",
+            source: firstErr ? `Error (${wEff.name})` : "",
             corr: corr.name,
             ss: ssErr,
             df: df2,
@@ -1001,57 +1094,61 @@ export default {
             f: null,
             p: null
           };
+          if (isMultivariate) row.measure = cIdx === 0 ? mName : "";
           if (opts.effectSizePartialEta) row.etaP = null;
           if (opts.observedPower) row.power = null;
-          wsRows.push(row);
+          wsUniRows.push(row);
+          firstErr = false;
         });
       }
-
-      const wsCols = [
-        { key: "source", label: "Source", align: "left", format: "text" },
-        { key: "corr", label: "Sphericity Correction", align: "left", format: "text" },
-        { key: "ss", label: `${ssLabel} Sum of Squares`, align: "right", format: "number", decimals: 3 },
-        { key: "df", label: "df", align: "right", format: "number", decimals: 3 },
-        { key: "ms", label: "Mean Square", align: "right", format: "number", decimals: 3 },
-        { key: "f", label: "F", align: "right", format: "number", decimals: 3 },
-        { key: "p", label: "p", align: "right", format: "pvalue", decimals: 3 }
-      ];
-      if (opts.effectSizePartialEta) wsCols.push({ key: "etaP", label: "Partial η²", align: "right", format: "number", decimals: 3 });
-      if (opts.observedPower) wsCols.push({ key: "power", label: "Observed Power", align: "right", format: "number", decimals: 3 });
-
-      const wsNotes = [`Note. Univariate within-subjects tests computed using ${ssLabel} Sum of Squares.`];
-      if (opts.observedPower) wsNotes.push(`Observed power computed using alpha = ${alpha.toFixed(3)}.`);
-
-      blocks.push({
-        id: `tbl_rm_within_${mIdx}`,
-        type: "table",
-        title: isMultivariate ? `Tests of Within-Subjects Effects — ${mName}` : "Tests of Within-Subjects Effects",
-        columns: wsCols,
-        rows: wsRows,
-        footnotes: wsNotes
-      });
     }
 
+    const wsCols = [{ key: "source", label: "Source", align: "left", format: "text" }];
+    if (isMultivariate) wsCols.push({ key: "measure", label: "Measure", align: "left", format: "text" });
+    wsCols.push(
+      { key: "corr", label: "Sphericity Correction", align: "left", format: "text" },
+      { key: "ss", label: `${ssLabel} Sum of Squares`, align: "right", format: "number", decimals: 3 },
+      { key: "df", label: "df", align: "right", format: "number", decimals: 3 },
+      { key: "ms", label: "Mean Square", align: "right", format: "number", decimals: 3 },
+      { key: "f", label: "F", align: "right", format: "number", decimals: 3 },
+      { key: "p", label: "p", align: "right", format: "pvalue", decimals: 3 }
+    );
+    if (opts.effectSizePartialEta) wsCols.push({ key: "etaP", label: "Partial η²", align: "right", format: "number", decimals: 3 });
+    if (opts.observedPower) wsCols.push({ key: "power", label: "Observed Power", align: "right", format: "number", decimals: 3 });
+
+    const wsNotes = [`Note. Univariate within-subjects tests computed using ${ssLabel} Sum of Squares.`];
+    if (opts.observedPower) wsNotes.push(`Observed power computed using alpha = ${alpha.toFixed(3)}.`);
+
+    blocks.push({
+      id: "tbl_rm_within_univariate",
+      type: "table",
+      title: isMultivariate ? "Tests of Within-Subjects Effects — Univariate Tests" : "Tests of Within-Subjects Effects",
+      columns: wsCols,
+      rows: wsUniRows,
+      footnotes: wsNotes
+    });
+
     // ------------------------------------------------------------------------
-    // 9. TESTS OF WITHIN-SUBJECTS CONTRASTS (POLYNOMIAL: LINEAR, QUADRATIC...)
+    // 10. TESTS OF WITHIN-SUBJECTS CONTRASTS (6 SPSS CONTRAST TYPES)
     // ------------------------------------------------------------------------
     if (opts.withinContrasts) {
-      for (let mIdx = 0; mIdx < nMeasures; mIdx++) {
-        const mName = measures[mIdx].name || `Measure_${mIdx + 1}`;
-        const E_m = extractMeasureBlock(fullFit.E, mIdx, K);
-        const cRows = [];
+      const cRows = [];
+      for (const wEff of wsStruct.effects) {
+        const dW = wEff.df;
+        const M_c = wEff.M_contrast;
 
-        for (const wEff of wsStruct.effects) {
-          const dW = wEff.df;
-          const M_w = wEff.M;
+        for (const h of termHyps) {
+          if (h.df <= 0) continue;
+          const srcName = h.term.type === "intercept" ? wEff.name : `${wEff.name} * ${h.term.name}`;
+          let firstSrc = true;
 
-          for (const h of termHyps) {
-            if (h.df <= 0) continue;
+          for (let mIdx = 0; mIdx < nMeasures; mIdx++) {
+            const mName = measures[mIdx].name || `Measure_${mIdx + 1}`;
             const H_m = extractMeasureBlock(h.H, mIdx, K);
-            const srcName = h.term.type === "intercept" ? wEff.name : `${wEff.name} * ${h.term.name}`;
+            const E_m = extractMeasureBlock(fullFit.E, mIdx, K);
 
             for (let colIdx = 0; colIdx < dW; colIdx++) {
-              const mVec = M_w.map(row => row[colIdx]);
+              const mVec = M_c.map(row => row[colIdx]);
               const ssH = Math.max(0, quadForm(mVec, H_m));
               const ssE = Math.max(0, quadForm(mVec, E_m));
               const msH = ssH / h.df;
@@ -1059,7 +1156,7 @@ export default {
               const fVal = msE > EPS ? msH / msE : null;
               const pVal = fVal !== null ? fPValue(fVal, h.df, fullFit.dfError) : null;
               const row = {
-                source: colIdx === 0 ? srcName : "",
+                source: firstSrc ? srcName : "",
                 contrast: wEff.contrastLabels[colIdx],
                 ss: ssH,
                 df: h.df,
@@ -1067,18 +1164,25 @@ export default {
                 f: fVal,
                 p: pVal
               };
+              if (isMultivariate) row.measure = colIdx === 0 ? mName : "";
               if (opts.effectSizePartialEta) row.etaP = (ssH + ssE) > EPS ? ssH / (ssH + ssE) : 0;
               if (opts.observedPower) row.power = computeObservedPower(fVal, h.df, fullFit.dfError, alpha);
               cRows.push(row);
+              firstSrc = false;
             }
           }
+        }
 
-          // Error rows per polynomial contrast
+        // Error rows per contrast
+        let firstErr = true;
+        for (let mIdx = 0; mIdx < nMeasures; mIdx++) {
+          const mName = measures[mIdx].name || `Measure_${mIdx + 1}`;
+          const E_m = extractMeasureBlock(fullFit.E, mIdx, K);
           for (let colIdx = 0; colIdx < dW; colIdx++) {
-            const mVec = M_w.map(row => row[colIdx]);
+            const mVec = M_c.map(row => row[colIdx]);
             const ssE = Math.max(0, quadForm(mVec, E_m));
             const row = {
-              source: colIdx === 0 ? `Error (${wEff.name})` : "",
+              source: firstErr ? `Error (${wEff.name})` : "",
               contrast: wEff.contrastLabels[colIdx],
               ss: ssE,
               df: fullFit.dfError,
@@ -1086,90 +1190,112 @@ export default {
               f: null,
               p: null
             };
+            if (isMultivariate) row.measure = colIdx === 0 ? mName : "";
             if (opts.effectSizePartialEta) row.etaP = null;
             if (opts.observedPower) row.power = null;
             cRows.push(row);
+            firstErr = false;
           }
         }
-
-        const cCols = [
-          { key: "source", label: "Source", align: "left", format: "text" },
-          { key: "contrast", label: "Polynomial Contrast", align: "left", format: "text" },
-          { key: "ss", label: `${ssLabel} Sum of Squares`, align: "right", format: "number", decimals: 3 },
-          { key: "df", label: "df", align: "right", format: "integer" },
-          { key: "ms", label: "Mean Square", align: "right", format: "number", decimals: 3 },
-          { key: "f", label: "F", align: "right", format: "number", decimals: 3 },
-          { key: "p", label: "p", align: "right", format: "pvalue", decimals: 3 }
-        ];
-        if (opts.effectSizePartialEta) cCols.push({ key: "etaP", label: "Partial η²", align: "right", format: "number", decimals: 3 });
-        if (opts.observedPower) cCols.push({ key: "power", label: "Observed Power", align: "right", format: "number", decimals: 3 });
-
-        blocks.push({
-          id: `tbl_rm_contrasts_${mIdx}`,
-          type: "table",
-          title: isMultivariate ? `Tests of Within-Subjects Contrasts — ${mName}` : "Tests of Within-Subjects Contrasts",
-          columns: cCols,
-          rows: cRows,
-          footnotes: ["Note. Orthogonal polynomial contrasts assuming equally spaced levels (SPSS default)."]
-        });
-      }
-    }
-
-    // ------------------------------------------------------------------------
-    // 10. TESTS OF BETWEEN-SUBJECTS EFFECTS (TRANSFORMED VARIABLE: AVERAGE)
-    // ------------------------------------------------------------------------
-    const m0Vec = wsStruct.betweenM.map(row => row[0]); // 1/sqrt(K) * ones
-    for (let mIdx = 0; mIdx < nMeasures; mIdx++) {
-      const mName = measures[mIdx].name || `Measure_${mIdx + 1}`;
-      const E_m = extractMeasureBlock(fullFit.E, mIdx, K);
-      const ssErr = Math.max(0, quadForm(m0Vec, E_m));
-      const msErr = ssErr / fullFit.dfError;
-      const bRows = [];
-
-      for (const h of termHyps) {
-        if (h.df <= 0) continue;
-        const H_m = extractMeasureBlock(h.H, mIdx, K);
-        const ssH = Math.max(0, quadForm(m0Vec, H_m));
-        const msH = ssH / h.df;
-        const fVal = msErr > EPS ? msH / msErr : null;
-        const pVal = fVal !== null ? fPValue(fVal, h.df, fullFit.dfError) : null;
-        const row = { source: h.term.name, ss: ssH, df: h.df, ms: msH, f: fVal, p: pVal };
-        if (opts.effectSizePartialEta) row.etaP = (ssH + ssErr) > EPS ? ssH / (ssH + ssErr) : 0;
-        if (opts.observedPower) row.power = computeObservedPower(fVal, h.df, fullFit.dfError, alpha);
-        bRows.push(row);
       }
 
-      const errRow = { source: "Error", ss: ssErr, df: fullFit.dfError, ms: msErr, f: null, p: null };
-      if (opts.effectSizePartialEta) errRow.etaP = null;
-      if (opts.observedPower) errRow.power = null;
-      bRows.push(errRow);
-
-      const bCols = [
-        { key: "source", label: "Source", align: "left", format: "text" },
+      const cCols = [{ key: "source", label: "Source", align: "left", format: "text" }];
+      if (isMultivariate) cCols.push({ key: "measure", label: "Measure", align: "left", format: "text" });
+      cCols.push(
+        { key: "contrast", label: "Contrast", align: "left", format: "text" },
         { key: "ss", label: `${ssLabel} Sum of Squares`, align: "right", format: "number", decimals: 3 },
         { key: "df", label: "df", align: "right", format: "integer" },
         { key: "ms", label: "Mean Square", align: "right", format: "number", decimals: 3 },
         { key: "f", label: "F", align: "right", format: "number", decimals: 3 },
         { key: "p", label: "p", align: "right", format: "pvalue", decimals: 3 }
-      ];
-      if (opts.effectSizePartialEta) bCols.push({ key: "etaP", label: "Partial η²", align: "right", format: "number", decimals: 3 });
-      if (opts.observedPower) bCols.push({ key: "power", label: "Observed Power", align: "right", format: "number", decimals: 3 });
+      );
+      if (opts.effectSizePartialEta) cCols.push({ key: "etaP", label: "Partial η²", align: "right", format: "number", decimals: 3 });
+      if (opts.observedPower) cCols.push({ key: "power", label: "Observed Power", align: "right", format: "number", decimals: 3 });
 
-      const bNotes = ["Note. Transformed Variable: Average (scaled by 1/√K, matching IBM SPSS GLM Repeated Measures)."];
-      if (opts.observedPower) bNotes.push(`Observed power computed using alpha = ${alpha.toFixed(3)}.`);
+      const cNotes = [`Note. Within-subjects contrast specification: ${CONTRAST_LABELS_MAP[contrastType] || contrastType}.`];
+      if (opts.observedPower) cNotes.push(`Observed power computed using alpha = ${alpha.toFixed(3)}.`);
 
       blocks.push({
-        id: `tbl_rm_between_${mIdx}`,
+        id: "tbl_rm_contrasts",
         type: "table",
-        title: isMultivariate ? `Tests of Between-Subjects Effects — ${mName}` : "Tests of Between-Subjects Effects",
-        columns: bCols,
-        rows: bRows,
-        footnotes: bNotes
+        title: "Tests of Within-Subjects Contrasts",
+        columns: cCols,
+        rows: cRows,
+        footnotes: cNotes
       });
     }
 
     // ------------------------------------------------------------------------
-    // 11. PARAMETER ESTIMATES (STANDARD & ROBUST HC0-HC4)
+    // 11. TESTS OF BETWEEN-SUBJECTS EFFECTS (EXACT SPSS AVERAGE SCALING)
+    // ------------------------------------------------------------------------
+    // IBM SPSS GLM Repeated Measures exact specification:
+    // - Single Measure (RM-ANOVA/ANCOVA): m0 = 1/sqrt(K) * ones (SS_Between + SS_Within = SS_Total)
+    // - Multiple Measures (RM-MANOVA/MANCOVA): a = 1/K * ones (true averaged measure per DV)
+    const aAll = new Array(K).fill(1 / K);
+    const betTransformVec = isMultivariate ? aAll : wsStruct.betweenM.map(row => row[0]);
+
+    const bRows = [];
+    for (const h of termHyps) {
+      if (h.df <= 0) continue;
+      for (let mIdx = 0; mIdx < nMeasures; mIdx++) {
+        const mName = measures[mIdx].name || `Measure_${mIdx + 1}`;
+        const H_m = extractMeasureBlock(h.H, mIdx, K);
+        const E_m = extractMeasureBlock(fullFit.E, mIdx, K);
+        const ssH = Math.max(0, quadForm(betTransformVec, H_m));
+        const ssErr = Math.max(0, quadForm(betTransformVec, E_m));
+        const msH = ssH / h.df;
+        const msErr = ssErr / fullFit.dfError;
+        const fVal = msErr > EPS ? msH / msErr : null;
+        const pVal = fVal !== null ? fPValue(fVal, h.df, fullFit.dfError) : null;
+        const row = { source: mIdx === 0 ? h.term.name : "", ss: ssH, df: h.df, ms: msH, f: fVal, p: pVal };
+        if (isMultivariate) row.measure = mName;
+        if (opts.effectSizePartialEta) row.etaP = (ssH + ssErr) > EPS ? ssH / (ssH + ssErr) : 0;
+        if (opts.observedPower) row.power = computeObservedPower(fVal, h.df, fullFit.dfError, alpha);
+        bRows.push(row);
+      }
+    }
+
+    for (let mIdx = 0; mIdx < nMeasures; mIdx++) {
+      const mName = measures[mIdx].name || `Measure_${mIdx + 1}`;
+      const E_m = extractMeasureBlock(fullFit.E, mIdx, K);
+      const ssErr = Math.max(0, quadForm(betTransformVec, E_m));
+      const row = { source: mIdx === 0 ? "Error" : "", ss: ssErr, df: fullFit.dfError, ms: ssErr / fullFit.dfError, f: null, p: null };
+      if (isMultivariate) row.measure = mName;
+      if (opts.effectSizePartialEta) row.etaP = null;
+      if (opts.observedPower) row.power = null;
+      bRows.push(row);
+    }
+
+    const bCols = [{ key: "source", label: "Source", align: "left", format: "text" }];
+    if (isMultivariate) bCols.push({ key: "measure", label: "Measure", align: "left", format: "text" });
+    bCols.push(
+      { key: "ss", label: `${ssLabel} Sum of Squares`, align: "right", format: "number", decimals: 3 },
+      { key: "df", label: "df", align: "right", format: "integer" },
+      { key: "ms", label: "Mean Square", align: "right", format: "number", decimals: 3 },
+      { key: "f", label: "F", align: "right", format: "number", decimals: 3 },
+      { key: "p", label: "p", align: "right", format: "pvalue", decimals: 3 }
+    );
+    if (opts.effectSizePartialEta) bCols.push({ key: "etaP", label: "Partial η²", align: "right", format: "number", decimals: 3 });
+    if (opts.observedPower) bCols.push({ key: "power", label: "Observed Power", align: "right", format: "number", decimals: 3 });
+
+    const bNotes = [
+      isMultivariate
+        ? "Note. Transformed Variable: Average (1/K mean across repeated levels per measure, matching IBM SPSS GLM Repeated Measures)."
+        : "Note. Transformed Variable: Average (1/√K orthonormal scaling, matching IBM SPSS Univariate Repeated Measures)."
+    ];
+    if (opts.observedPower) bNotes.push(`Observed power computed using alpha = ${alpha.toFixed(3)}.`);
+
+    blocks.push({
+      id: "tbl_rm_between",
+      type: "table",
+      title: "Tests of Between-Subjects Effects",
+      columns: bCols,
+      rows: bRows,
+      footnotes: bNotes
+    });
+
+    // ------------------------------------------------------------------------
+    // 12. PARAMETER ESTIMATES (STANDARD & ROBUST HC0-HC4)
     // ------------------------------------------------------------------------
     const tCrit = studentTQuantile(1 - alpha / 2, fullFit.dfError);
 
@@ -1222,7 +1348,7 @@ export default {
         }
 
         const pCols = [
-          { key: "dv", label: "Repeated Variable", align: "left", format: "text" },
+          { key: "dv", label: "Dependent Variable", align: "left", format: "text" },
           { key: "param", label: "Parameter", align: "left", format: "text" },
           { key: "b", label: "B", align: "right", format: "number", decimals: 3 },
           { key: "se", label: "SE", align: "right", format: "number", decimals: 3 },
@@ -1277,7 +1403,7 @@ export default {
         }
 
         const rCols = [
-          { key: "dv", label: "Repeated Variable", align: "left", format: "text" },
+          { key: "dv", label: "Dependent Variable", align: "left", format: "text" },
           { key: "param", label: "Parameter", align: "left", format: "text" },
           { key: "b", label: "B", align: "right", format: "number", decimals: 3 },
           { key: "se", label: `Robust SE (${hcMethod})`, align: "right", format: "number", decimals: 3 },
@@ -1304,12 +1430,11 @@ export default {
     }
 
     // ------------------------------------------------------------------------
-    // 12. ESTIMATED MARGINAL MEANS (GRAND, WITHIN, BETWEEN, & MIXED CELLS)
+    // 13. ESTIMATED MARGINAL MEANS (CONSOLIDATED SPSS FORMAT, FULL INTERACTIONS)
     // ------------------------------------------------------------------------
     const pCols = design.X[0].length;
     const xGrand = buildEMMVector(betweenMeta, covMeans, design.terms, pCols, new Map(), includeIntercept);
     const xGrandQuad = quadForm(xGrand, fullFit.gInvXtX);
-    const aAll = new Array(K).fill(1 / K);
 
     const evalRMContrast = (mIdx, xVec, aVec) => {
       const offset = mIdx * K;
@@ -1332,116 +1457,233 @@ export default {
         ? `Note. Covariates evaluated at: ${covVars.map((cv, i) => `${cv} = ${covMeans[i].toFixed(3)}`).join(", ")}.`
         : "Note. Unweighted Estimated Marginal Means from the fitted Repeated Measures GLM.";
 
+      // 13a. Grand Mean & Main Effects (Within + Between)
+      const emMainRows = [];
       for (let mIdx = 0; mIdx < nMeasures; mIdx++) {
         const mName = measures[mIdx].name || `Measure_${mIdx + 1}`;
-        const emRows = [];
+        let firstM = true;
 
-        // Grand Mean
         const gm = evalRMContrast(mIdx, xGrand, aAll);
-        emRows.push({ factor: "Grand Mean", level: "—", mean: gm.mean, se: gm.se, ciLo: gm.ciLo, ciHi: gm.ciHi });
+        const gmRow = { factor: "Grand Mean", level: "—", mean: gm.mean, se: gm.se, ciLo: gm.ciLo, ciHi: gm.ciHi };
+        if (isMultivariate) gmRow.measure = firstM ? mName : "";
+        emMainRows.push(gmRow);
+        firstM = false;
 
-        // Each Within-Subjects Factor
         wsFactors.forEach((wf, wfIdx) => {
           wf.levels.forEach((lvlLabel, lIdx) => {
             const aVec = buildWithinMeanWeights(wsFactors, (i1, i2) => (wfIdx === 0 ? i1 === lIdx : i2 === lIdx));
             const res = evalRMContrast(mIdx, xGrand, aVec);
-            emRows.push({ factor: lIdx === 0 ? wf.name : "", level: lvlLabel, mean: res.mean, se: res.se, ciLo: res.ciLo, ciHi: res.ciHi });
+            const row = { factor: lIdx === 0 ? wf.name : "", level: lvlLabel, mean: res.mean, se: res.se, ciLo: res.ciLo, ciHi: res.ciHi };
+            if (isMultivariate) row.measure = "";
+            emMainRows.push(row);
           });
         });
 
-        // Each Between-Subjects Factor
         betweenMeta.forEach((bf, bfIdx) => {
           bf.levels.forEach((lvl, lIdx) => {
             const xVec = buildEMMVector(betweenMeta, covMeans, design.terms, pCols, new Map([[bfIdx, lvl.key]]), includeIntercept);
             const res = evalRMContrast(mIdx, xVec, aAll);
-            emRows.push({ factor: lIdx === 0 ? bf.name : "", level: lvl.label, mean: res.mean, se: res.se, ciLo: res.ciLo, ciHi: res.ciHi });
+            const row = { factor: lIdx === 0 ? bf.name : "", level: lvl.label, mean: res.mean, se: res.se, ciLo: res.ciLo, ciHi: res.ciHi };
+            if (isMultivariate) row.measure = "";
+            emMainRows.push(row);
           });
         });
+      }
 
-        blocks.push({
-          id: `tbl_rm_emmeans_${mIdx}`,
-          type: "table",
-          title: isMultivariate ? `Estimated Marginal Means — ${mName}` : "Estimated Marginal Means",
-          columns: [
-            { key: "factor", label: "Factor", align: "left", format: "text" },
-            { key: "level", label: "Level", align: "left", format: "text" },
-            { key: "mean", label: "Marginal Mean", align: "right", format: "number", decimals: 3 },
-            { key: "se", label: "SE", align: "right", format: "number", decimals: 3 },
-            { key: "ciLo", label: `${ciTag} Lower`, align: "right", format: "number", decimals: 3 },
-            { key: "ciHi", label: `${ciTag} Upper`, align: "right", format: "number", decimals: 3 }
-          ],
-          rows: emRows,
-          footnotes: [covNote]
-        });
+      const emMainCols = [];
+      if (isMultivariate) emMainCols.push({ key: "measure", label: "Measure", align: "left", format: "text" });
+      emMainCols.push(
+        { key: "factor", label: "Factor", align: "left", format: "text" },
+        { key: "level", label: "Level", align: "left", format: "text" },
+        { key: "mean", label: "Marginal Mean", align: "right", format: "number", decimals: 3 },
+        { key: "se", label: "SE", align: "right", format: "number", decimals: 3 },
+        { key: "ciLo", label: `${ciTag} Lower`, align: "right", format: "number", decimals: 3 },
+        { key: "ciHi", label: `${ciTag} Upper`, align: "right", format: "number", decimals: 3 }
+      );
 
-        // Within1 * Between1 interaction EMMeans (if mixed design)
-        if (hasBetween) {
-          const wf0 = wsFactors[0];
-          const bf0 = betweenMeta[0];
-          const mixRows = [];
-          bf0.levels.forEach(bLvl => {
-            const xVec = buildEMMVector(betweenMeta, covMeans, design.terms, pCols, new Map([[0, bLvl.key]]), includeIntercept);
-            wf0.levels.forEach((wLvl, wIdx) => {
-              const aVec = buildWithinMeanWeights(wsFactors, (i1) => i1 === wIdx);
-              const res = evalRMContrast(mIdx, xVec, aVec);
-              mixRows.push({
-                bLvl: wIdx === 0 ? bLvl.label : "",
-                wLvl,
-                mean: res.mean,
-                se: res.se,
-                ciLo: res.ciLo,
-                ciHi: res.ciHi
-              });
-            });
-          });
-          blocks.push({
-            id: `tbl_rm_emmeans_mix_${mIdx}`,
-            type: "table",
-            title: `Estimated Marginal Means: ${bf0.name} * ${wf0.name}${isMultivariate ? ` — ${mName}` : ""}`,
-            columns: [
-              { key: "bLvl", label: bf0.name, align: "left", format: "text" },
-              { key: "wLvl", label: wf0.name, align: "left", format: "text" },
+      blocks.push({
+        id: "tbl_rm_emmeans_main",
+        type: "table",
+        title: "Estimated Marginal Means — Grand Mean & Main Effects",
+        columns: emMainCols,
+        rows: emMainRows,
+        footnotes: [covNote]
+      });
+
+      // 13b. 2-Way Between-Subjects Interactions (e.g., Fixed_Factor_1 * Fixed_Factor_2)
+      if (includeBetweenInteractions && betweenMeta.length >= 2) {
+        for (let bA = 0; bA < betweenMeta.length; bA++) {
+          for (let bB = bA + 1; bB < betweenMeta.length; bB++) {
+            const infoA = betweenMeta[bA], infoB = betweenMeta[bB];
+            const bbRows = [];
+            for (let mIdx = 0; mIdx < nMeasures; mIdx++) {
+              const mName = measures[mIdx].name || `Measure_${mIdx + 1}`;
+              let firstM = true;
+              for (const lA of infoA.levels) {
+                infoB.levels.forEach((lB, jIdx) => {
+                  const xVec = buildEMMVector(betweenMeta, covMeans, design.terms, pCols, new Map([[bA, lA.key], [bB, lB.key]]), includeIntercept);
+                  const res = evalRMContrast(mIdx, xVec, aAll);
+                  const row = { lA: jIdx === 0 ? lA.label : "", lB: lB.label, mean: res.mean, se: res.se, ciLo: res.ciLo, ciHi: res.ciHi };
+                  if (isMultivariate) row.measure = firstM ? mName : "";
+                  bbRows.push(row);
+                  firstM = false;
+                });
+              }
+            }
+            const bbCols = [];
+            if (isMultivariate) bbCols.push({ key: "measure", label: "Measure", align: "left", format: "text" });
+            bbCols.push(
+              { key: "lA", label: infoA.name, align: "left", format: "text" },
+              { key: "lB", label: infoB.name, align: "left", format: "text" },
               { key: "mean", label: "Marginal Mean", align: "right", format: "number", decimals: 3 },
               { key: "se", label: "SE", align: "right", format: "number", decimals: 3 },
               { key: "ciLo", label: `${ciTag} Lower`, align: "right", format: "number", decimals: 3 },
               { key: "ciHi", label: `${ciTag} Upper`, align: "right", format: "number", decimals: 3 }
-            ],
-            rows: mixRows,
-            footnotes: [covNote]
-          });
+            );
+            blocks.push({
+              id: `tbl_rm_emmeans_bb_${bA}_${bB}`,
+              type: "table",
+              title: `Estimated Marginal Means: ${infoA.name} * ${infoB.name}`,
+              columns: bbCols,
+              rows: bbRows,
+              footnotes: [covNote]
+            });
+          }
         }
+      }
 
-        // Within1 * Within2 interaction EMMeans (if 2 within factors)
-        if (wsFactors.length === 2) {
-          const wf0 = wsFactors[0], wf1 = wsFactors[1];
-          const wwRows = [];
+      // 13c. Mixed Between × Within 2-Way Interactions (for every Between × every Within)
+      if (hasBetween) {
+        for (let bfIdx = 0; bfIdx < betweenMeta.length; bfIdx++) {
+          const bf = betweenMeta[bfIdx];
+          for (let wfIdx = 0; wfIdx < wsFactors.length; wfIdx++) {
+            const wf = wsFactors[wfIdx];
+            const mixRows = [];
+            for (let mIdx = 0; mIdx < nMeasures; mIdx++) {
+              const mName = measures[mIdx].name || `Measure_${mIdx + 1}`;
+              let firstM = true;
+              for (const bLvl of bf.levels) {
+                const xVec = buildEMMVector(betweenMeta, covMeans, design.terms, pCols, new Map([[bfIdx, bLvl.key]]), includeIntercept);
+                wf.levels.forEach((wLvl, wIdx) => {
+                  const aVec = buildWithinMeanWeights(wsFactors, (i1, i2) => (wfIdx === 0 ? i1 === wIdx : i2 === wIdx));
+                  const res = evalRMContrast(mIdx, xVec, aVec);
+                  const row = { bLvl: wIdx === 0 ? bLvl.label : "", wLvl, mean: res.mean, se: res.se, ciLo: res.ciLo, ciHi: res.ciHi };
+                  if (isMultivariate) row.measure = firstM ? mName : "";
+                  mixRows.push(row);
+                  firstM = false;
+                });
+              }
+            }
+            const mixCols = [];
+            if (isMultivariate) mixCols.push({ key: "measure", label: "Measure", align: "left", format: "text" });
+            mixCols.push(
+              { key: "bLvl", label: bf.name, align: "left", format: "text" },
+              { key: "wLvl", label: wf.name, align: "left", format: "text" },
+              { key: "mean", label: "Marginal Mean", align: "right", format: "number", decimals: 3 },
+              { key: "se", label: "SE", align: "right", format: "number", decimals: 3 },
+              { key: "ciLo", label: `${ciTag} Lower`, align: "right", format: "number", decimals: 3 },
+              { key: "ciHi", label: `${ciTag} Upper`, align: "right", format: "number", decimals: 3 }
+            );
+            blocks.push({
+              id: `tbl_rm_emmeans_bw_${bfIdx}_${wfIdx}`,
+              type: "table",
+              title: `Estimated Marginal Means: ${bf.name} * ${wf.name}`,
+              columns: mixCols,
+              rows: mixRows,
+              footnotes: [covNote]
+            });
+          }
+        }
+      }
+
+      // 13d. Within1 × Within2 Interaction (if 2 within factors)
+      if (wsFactors.length === 2) {
+        const wf0 = wsFactors[0], wf1 = wsFactors[1];
+        const wwRows = [];
+        for (let mIdx = 0; mIdx < nMeasures; mIdx++) {
+          const mName = measures[mIdx].name || `Measure_${mIdx + 1}`;
+          let firstM = true;
           wf0.levels.forEach((l1, i1) => {
             wf1.levels.forEach((l2, i2) => {
               const aVec = buildWithinMeanWeights(wsFactors, (r1, r2) => r1 === i1 && r2 === i2);
               const res = evalRMContrast(mIdx, xGrand, aVec);
-              wwRows.push({
-                l1: i2 === 0 ? l1 : "",
-                l2,
-                mean: res.mean,
-                se: res.se,
-                ciLo: res.ciLo,
-                ciHi: res.ciHi
-              });
+              const row = { l1: i2 === 0 ? l1 : "", l2, mean: res.mean, se: res.se, ciLo: res.ciLo, ciHi: res.ciHi };
+              if (isMultivariate) row.measure = firstM ? mName : "";
+              wwRows.push(row);
+              firstM = false;
             });
           });
+        }
+        const wwCols = [];
+        if (isMultivariate) wwCols.push({ key: "measure", label: "Measure", align: "left", format: "text" });
+        wwCols.push(
+          { key: "l1", label: wf0.name, align: "left", format: "text" },
+          { key: "l2", label: wf1.name, align: "left", format: "text" },
+          { key: "mean", label: "Marginal Mean", align: "right", format: "number", decimals: 3 },
+          { key: "se", label: "SE", align: "right", format: "number", decimals: 3 },
+          { key: "ciLo", label: `${ciTag} Lower`, align: "right", format: "number", decimals: 3 },
+          { key: "ciHi", label: `${ciTag} Upper`, align: "right", format: "number", decimals: 3 }
+        );
+        blocks.push({
+          id: "tbl_rm_emmeans_ww",
+          type: "table",
+          title: `Estimated Marginal Means: ${wf0.name} * ${wf1.name}`,
+          columns: wwCols,
+          rows: wwRows,
+          footnotes: [covNote]
+        });
+      }
+
+      // 13e. 3-Way Interaction Between1 × Between2 × Within1 (matching SPSS Table 8)
+      if (includeBetweenInteractions && betweenMeta.length >= 2) {
+        const bf0 = betweenMeta[0], bf1 = betweenMeta[1], wf0 = wsFactors[0];
+        const cellCount = bf0.levels.length * bf1.levels.length * wf0.levels.length;
+        if (cellCount <= 80) {
+          const triRows = [];
+          for (let mIdx = 0; mIdx < nMeasures; mIdx++) {
+            const mName = measures[mIdx].name || `Measure_${mIdx + 1}`;
+            let firstM = true;
+            for (const l0 of bf0.levels) {
+              let firstL0 = true;
+              for (const l1 of bf1.levels) {
+                const xVec = buildEMMVector(betweenMeta, covMeans, design.terms, pCols, new Map([[0, l0.key], [1, l1.key]]), includeIntercept);
+                wf0.levels.forEach((wLvl, wIdx) => {
+                  const aVec = buildWithinMeanWeights(wsFactors, (i1) => i1 === wIdx);
+                  const res = evalRMContrast(mIdx, xVec, aVec);
+                  const row = {
+                    l0: firstL0 ? l0.label : "",
+                    l1: wIdx === 0 ? l1.label : "",
+                    wLvl,
+                    mean: res.mean,
+                    se: res.se,
+                    ciLo: res.ciLo,
+                    ciHi: res.ciHi
+                  };
+                  if (isMultivariate) row.measure = firstM ? mName : "";
+                  triRows.push(row);
+                  firstM = false;
+                  firstL0 = false;
+                });
+              }
+            }
+          }
+          const triCols = [];
+          if (isMultivariate) triCols.push({ key: "measure", label: "Measure", align: "left", format: "text" });
+          triCols.push(
+            { key: "l0", label: bf0.name, align: "left", format: "text" },
+            { key: "l1", label: bf1.name, align: "left", format: "text" },
+            { key: "wLvl", label: wf0.name, align: "left", format: "text" },
+            { key: "mean", label: "Marginal Mean", align: "right", format: "number", decimals: 3 },
+            { key: "se", label: "SE", align: "right", format: "number", decimals: 3 },
+            { key: "ciLo", label: `${ciTag} Lower`, align: "right", format: "number", decimals: 3 },
+            { key: "ciHi", label: `${ciTag} Upper`, align: "right", format: "number", decimals: 3 }
+          );
           blocks.push({
-            id: `tbl_rm_emmeans_ww_${mIdx}`,
+            id: "tbl_rm_emmeans_3way",
             type: "table",
-            title: `Estimated Marginal Means: ${wf0.name} * ${wf1.name}${isMultivariate ? ` — ${mName}` : ""}`,
-            columns: [
-              { key: "l1", label: wf0.name, align: "left", format: "text" },
-              { key: "l2", label: wf1.name, align: "left", format: "text" },
-              { key: "mean", label: "Marginal Mean", align: "right", format: "number", decimals: 3 },
-              { key: "se", label: "SE", align: "right", format: "number", decimals: 3 },
-              { key: "ciLo", label: `${ciTag} Lower`, align: "right", format: "number", decimals: 3 },
-              { key: "ciHi", label: `${ciTag} Upper`, align: "right", format: "number", decimals: 3 }
-            ],
-            rows: wwRows,
+            title: `Estimated Marginal Means: ${bf0.name} * ${bf1.name} * ${wf0.name}`,
+            columns: triCols,
+            rows: triRows,
             footnotes: [covNote]
           });
         }
@@ -1449,34 +1691,35 @@ export default {
     }
 
     // ------------------------------------------------------------------------
-    // 13. WITHIN-SUBJECTS PAIRWISE COMPARISONS (SPSS /EMMEANS COMPARE)
+    // 14. WITHIN-SUBJECTS PAIRWISE COMPARISONS (CONSOLIDATED BY MEASURE)
     // ------------------------------------------------------------------------
     if (opts.runWithinPostHoc) {
       const adjMode = String(opts.withinAdjust || "bonferroni");
       const adjLabel = adjMode === "bonferroni" ? "Bonferroni" : (adjMode === "sidak" ? "Šidák" : (adjMode === "holm" ? "Holm" : "LSD (Unadjusted)"));
 
-      for (let mIdx = 0; mIdx < nMeasures; mIdx++) {
-        const mName = measures[mIdx].name || `Measure_${mIdx + 1}`;
-        const E_m = extractMeasureBlock(fullFit.E, mIdx, K);
-        const offset = mIdx * K;
+      for (let wfIdx = 0; wfIdx < wsFactors.length; wfIdx++) {
+        const wf = wsFactors[wfIdx];
+        const k = wf.levels.length;
+        const nPairs = (k * (k - 1)) / 2;
 
-        for (let wfIdx = 0; wfIdx < wsFactors.length; wfIdx++) {
-          const wf = wsFactors[wfIdx];
-          const k = wf.levels.length;
-          const nPairs = (k * (k - 1)) / 2;
+        const aList = wf.levels.map((_, lIdx) =>
+          buildWithinMeanWeights(wsFactors, (i1, i2) => (wfIdx === 0 ? i1 === lIdx : i2 === lIdx))
+        );
 
-          const aList = wf.levels.map((_, lIdx) =>
-            buildWithinMeanWeights(wsFactors, (i1, i2) => (wfIdx === 0 ? i1 === lIdx : i2 === lIdx))
-          );
+        let ciMult = tCrit;
+        if (adjMode === "bonferroni") ciMult = studentTQuantile(1 - alpha / (2 * nPairs), fullFit.dfError);
+        else if (adjMode === "sidak") {
+          const aSid = 1 - Math.pow(1 - alpha, 1 / nPairs);
+          ciMult = studentTQuantile(1 - aSid / 2, fullFit.dfError);
+        }
 
-          let ciMult = tCrit;
-          if (adjMode === "bonferroni") ciMult = studentTQuantile(1 - alpha / (2 * nPairs), fullFit.dfError);
-          else if (adjMode === "sidak") {
-            const aSid = 1 - Math.pow(1 - alpha, 1 / nPairs);
-            ciMult = studentTQuantile(1 - aSid / 2, fullFit.dfError);
-          }
-
+        const allPairRows = [];
+        for (let mIdx = 0; mIdx < nMeasures; mIdx++) {
+          const mName = measures[mIdx].name || `Measure_${mIdx + 1}`;
+          const E_m = extractMeasureBlock(fullFit.E, mIdx, K);
+          const offset = mIdx * K;
           const pairs = [];
+
           for (let i = 0; i < k; i++) {
             for (let j = i + 1; j < k; j++) {
               const cVec = aList[i].map((v, idx) => v - aList[j][idx]);
@@ -1517,32 +1760,41 @@ export default {
             }
           }
 
-          blocks.push({
-            id: `tbl_rm_wph_${mIdx}_${wfIdx}`,
-            type: "table",
-            title: `Pairwise Comparisons (Within-Subjects) — ${wf.name}${isMultivariate ? ` (${mName})` : ""}`,
-            columns: [
-              { key: "lvlI", label: "(I) Level", align: "left", format: "text" },
-              { key: "lvlJ", label: "(J) Level", align: "left", format: "text" },
-              { key: "diff", label: "Mean Diff. (I-J)", align: "right", format: "number", decimals: 3 },
-              { key: "se", label: "SE", align: "right", format: "number", decimals: 3 },
-              { key: "t", label: "t", align: "right", format: "number", decimals: 3 },
-              { key: "df", label: "df", align: "right", format: "integer" },
-              { key: "pAdj", label: "p", align: "right", format: "pvalue", decimals: 3 },
-              { key: "ciLo", label: `${ciTag} Lower`, align: "right", format: "number", decimals: 3 },
-              { key: "ciHi", label: `${ciTag} Upper`, align: "right", format: "number", decimals: 3 }
-            ],
-            rows: pairs,
-            footnotes: [
-              `Note. Adjustment for multiple comparisons: ${adjLabel}. Based on Estimated Marginal Means (Error df = ${fullFit.dfError}).`
-            ]
+          pairs.forEach((pr, idx) => {
+            if (isMultivariate) pr.measure = idx === 0 ? mName : "";
+            allPairRows.push(pr);
           });
         }
+
+        const wphCols = [];
+        if (isMultivariate) wphCols.push({ key: "measure", label: "Measure", align: "left", format: "text" });
+        wphCols.push(
+          { key: "lvlI", label: "(I) Level", align: "left", format: "text" },
+          { key: "lvlJ", label: "(J) Level", align: "left", format: "text" },
+          { key: "diff", label: "Mean Diff. (I-J)", align: "right", format: "number", decimals: 3 },
+          { key: "se", label: "SE", align: "right", format: "number", decimals: 3 },
+          { key: "t", label: "t", align: "right", format: "number", decimals: 3 },
+          { key: "df", label: "df", align: "right", format: "integer" },
+          { key: "pAdj", label: "p", align: "right", format: "pvalue", decimals: 3 },
+          { key: "ciLo", label: `${ciTag} Lower`, align: "right", format: "number", decimals: 3 },
+          { key: "ciHi", label: `${ciTag} Upper`, align: "right", format: "number", decimals: 3 }
+        );
+
+        blocks.push({
+          id: `tbl_rm_wph_${wfIdx}`,
+          type: "table",
+          title: `Pairwise Comparisons (Within-Subjects) — ${wf.name}`,
+          columns: wphCols,
+          rows: allPairRows,
+          footnotes: [
+            `Note. Adjustment for multiple comparisons: ${adjLabel}. Based on Estimated Marginal Means (Error df = ${fullFit.dfError}).`
+          ]
+        });
       }
     }
 
     // ------------------------------------------------------------------------
-    // 14. BETWEEN-SUBJECTS POST-HOC COMPARISONS (ON AVERAGED MEASURE)
+    // 15. BETWEEN-SUBJECTS POST-HOC COMPARISONS (CONSOLIDATED BY MEASURE)
     // ------------------------------------------------------------------------
     if (opts.runBetweenPostHoc && hasBetween) {
       const selectedMethods = [];
@@ -1558,34 +1810,38 @@ export default {
         const useObservedBasis = (opts.betweenBasis !== "emmeans") && !hasCovariates;
         const dfError = fullFit.dfError;
 
-        for (let mIdx = 0; mIdx < nMeasures; mIdx++) {
-          const mName = measures[mIdx].name || `Measure_${mIdx + 1}`;
-          const E_m = extractMeasureBlock(fullFit.E, mIdx, K);
-          const msAvgError = quadForm(aAll, E_m) / dfError;
-          const offset = mIdx * K;
+        for (let f = 0; f < betweenMeta.length; f++) {
+          const info = betweenMeta[f];
+          const k = info.levels.length;
+          const nPairs = (k * (k - 1)) / 2;
 
-          // Subject-level averaged response yAvg[r] = mean across K cells of measure mIdx
-          const yAvg = Array.from({ length: n }, (_, r) => {
-            let s = 0;
-            for (let k = 0; k < K; k++) s += Ymat[r][offset + k];
-            return s / K;
-          });
+          const xVectors = info.levels.map(lv =>
+            buildEMMVector(betweenMeta, covMeans, design.terms, pCols, new Map([[f, lv.key]]), includeIntercept)
+          );
+          const qCritTukey = opts.bphTukey ? studentizedRangeQuantile(1 - alpha, k, dfError) : null;
+          const tCritBonf = opts.bphBonferroni ? studentTQuantile(1 - alpha / (2 * nPairs), dfError) : null;
+          const aSid = 1 - Math.pow(1 - alpha, 1 / nPairs);
+          const tCritSidak = opts.bphSidak ? studentTQuantile(1 - aSid / 2, dfError) : null;
+          const multScheffe = opts.bphScheffe ? Math.sqrt((k - 1) * fQuantile(1 - alpha, k - 1, dfError)) : null;
 
-          // Average B vector across K columns for EMM contrasts
-          const bAvg = Array.from({ length: pCols }, (_, j) => {
-            let s = 0;
-            for (let k = 0; k < K; k++) s += fullFit.B[j][offset + k];
-            return s / K;
-          });
+          const mcRows = [];
+          for (let mIdx = 0; mIdx < nMeasures; mIdx++) {
+            const mName = measures[mIdx].name || `Measure_${mIdx + 1}`;
+            const E_m = extractMeasureBlock(fullFit.E, mIdx, K);
+            const msAvgError = quadForm(aAll, E_m) / dfError;
+            const offset = mIdx * K;
 
-          for (let f = 0; f < betweenMeta.length; f++) {
-            const info = betweenMeta[f];
-            const k = info.levels.length;
-            const nPairs = (k * (k - 1)) / 2;
+            const yAvg = Array.from({ length: n }, (_, r) => {
+              let s = 0;
+              for (let kk = 0; kk < K; kk++) s += Ymat[r][offset + kk];
+              return s / K;
+            });
+            const bAvg = Array.from({ length: pCols }, (_, j) => {
+              let s = 0;
+              for (let kk = 0; kk < K; kk++) s += fullFit.B[j][offset + kk];
+              return s / K;
+            });
 
-            const xVectors = info.levels.map(lv =>
-              buildEMMVector(betweenMeta, covMeans, design.terms, pCols, new Map([[f, lv.key]]), includeIntercept)
-            );
             const rawGroups = info.levels.map(lv => {
               const vals = [];
               let wTot = 0, wyTot = 0;
@@ -1599,12 +1855,6 @@ export default {
               }
               return { vals, wTot, wMean: wTot > EPS ? wyTot / wTot : NaN };
             });
-
-            const qCritTukey = opts.bphTukey ? studentizedRangeQuantile(1 - alpha, k, dfError) : null;
-            const tCritBonf = opts.bphBonferroni ? studentTQuantile(1 - alpha / (2 * nPairs), dfError) : null;
-            const aSid = 1 - Math.pow(1 - alpha, 1 / nPairs);
-            const tCritSidak = opts.bphSidak ? studentTQuantile(1 - aSid / 2, dfError) : null;
-            const multScheffe = opts.bphScheffe ? Math.sqrt((k - 1) * fQuantile(1 - alpha, k - 1, dfError)) : null;
 
             const basePairs = [];
             for (let i = 0; i < k; i++) {
@@ -1667,67 +1917,79 @@ export default {
               }
             }
 
-            const mcRows = [];
+            let firstM = true;
             for (const method of selectedMethods) {
               basePairs.forEach((pr, idx) => {
                 const mLabel = idx === 0 ? method : "";
+                let row = null;
                 if (method === "Tukey HSD") {
                   const m = (qCritTukey / Math.SQRT2) * pr.se;
-                  mcRows.push({ method: mLabel, lvlI: pr.lvlI, lvlJ: pr.lvlJ, diff: pr.diff, se: pr.se, stat: pr.q, df: dfError, p: pr.pTukey, ciLo: pr.diff - m, ciHi: pr.diff + m });
+                  row = { method: mLabel, lvlI: pr.lvlI, lvlJ: pr.lvlJ, diff: pr.diff, se: pr.se, stat: pr.q, df: dfError, p: pr.pTukey, ciLo: pr.diff - m, ciHi: pr.diff + m };
                 } else if (method === "Bonferroni") {
                   const m = tCritBonf * pr.se;
-                  mcRows.push({ method: mLabel, lvlI: pr.lvlI, lvlJ: pr.lvlJ, diff: pr.diff, se: pr.se, stat: pr.t, df: dfError, p: pr.pBonf, ciLo: pr.diff - m, ciHi: pr.diff + m });
+                  row = { method: mLabel, lvlI: pr.lvlI, lvlJ: pr.lvlJ, diff: pr.diff, se: pr.se, stat: pr.t, df: dfError, p: pr.pBonf, ciLo: pr.diff - m, ciHi: pr.diff + m };
                 } else if (method === "Šidák") {
                   const m = tCritSidak * pr.se;
-                  mcRows.push({ method: mLabel, lvlI: pr.lvlI, lvlJ: pr.lvlJ, diff: pr.diff, se: pr.se, stat: pr.t, df: dfError, p: pr.pSidak, ciLo: pr.diff - m, ciHi: pr.diff + m });
+                  row = { method: mLabel, lvlI: pr.lvlI, lvlJ: pr.lvlJ, diff: pr.diff, se: pr.se, stat: pr.t, df: dfError, p: pr.pSidak, ciLo: pr.diff - m, ciHi: pr.diff + m };
                 } else if (method === "Holm") {
                   const m = tCrit * pr.se;
-                  mcRows.push({ method: mLabel, lvlI: pr.lvlI, lvlJ: pr.lvlJ, diff: pr.diff, se: pr.se, stat: pr.t, df: dfError, p: pr.pHolm, ciLo: pr.diff - m, ciHi: pr.diff + m });
+                  row = { method: mLabel, lvlI: pr.lvlI, lvlJ: pr.lvlJ, diff: pr.diff, se: pr.se, stat: pr.t, df: dfError, p: pr.pHolm, ciLo: pr.diff - m, ciHi: pr.diff + m };
                 } else if (method === "Scheffé") {
                   const m = multScheffe * pr.se;
-                  mcRows.push({ method: mLabel, lvlI: pr.lvlI, lvlJ: pr.lvlJ, diff: pr.diff, se: pr.se, stat: pr.fScheffe, df: dfError, p: pr.pScheffe, ciLo: pr.diff - m, ciHi: pr.diff + m });
+                  row = { method: mLabel, lvlI: pr.lvlI, lvlJ: pr.lvlJ, diff: pr.diff, se: pr.se, stat: pr.fScheffe, df: dfError, p: pr.pScheffe, ciLo: pr.diff - m, ciHi: pr.diff + m };
                 } else if (method === "Fisher's LSD") {
                   const m = tCrit * pr.se;
-                  mcRows.push({ method: mLabel, lvlI: pr.lvlI, lvlJ: pr.lvlJ, diff: pr.diff, se: pr.se, stat: pr.t, df: dfError, p: pr.pLsd, ciLo: pr.diff - m, ciHi: pr.diff + m });
+                  row = { method: mLabel, lvlI: pr.lvlI, lvlJ: pr.lvlJ, diff: pr.diff, se: pr.se, stat: pr.t, df: dfError, p: pr.pLsd, ciLo: pr.diff - m, ciHi: pr.diff + m };
                 } else if (method === "Games-Howell") {
-                  mcRows.push({
+                  row = {
                     method: mLabel, lvlI: pr.lvlI, lvlJ: pr.lvlJ,
                     diff: pr.gh?.diff ?? null, se: pr.gh?.se ?? null,
                     stat: pr.gh?.q ?? null, df: pr.gh?.df ?? null, p: pr.gh?.p ?? null,
                     ciLo: pr.gh?.ciLo ?? null, ciHi: pr.gh?.ciHi ?? null
-                  });
+                  };
+                }
+                if (row) {
+                  if (isMultivariate) row.measure = firstM ? mName : "";
+                  mcRows.push(row);
+                  firstM = false;
                 }
               });
             }
-
-            blocks.push({
-              id: `tbl_rm_bph_${mIdx}_${f}`,
-              type: "table",
-              title: `Post-Hoc Comparisons (Between-Subjects) — ${info.name}${isMultivariate ? ` (${mName})` : ""}`,
-              columns: [
-                { key: "method", label: "Method", align: "left", format: "text" },
-                { key: "lvlI", label: "(I) Level", align: "left", format: "text" },
-                { key: "lvlJ", label: "(J) Level", align: "left", format: "text" },
-                { key: "diff", label: "Mean Diff. (I-J)", align: "right", format: "number", decimals: 3 },
-                { key: "se", label: "SE", align: "right", format: "number", decimals: 3 },
-                { key: "stat", label: "Statistic", align: "right", format: "number", decimals: 3 },
-                { key: "df", label: "df", align: "right", format: "number", decimals: 3 },
-                { key: "p", label: "p", align: "right", format: "pvalue", decimals: 3 },
-                { key: "ciLo", label: `${ciTag} Lower`, align: "right", format: "number", decimals: 3 },
-                { key: "ciHi", label: `${ciTag} Upper`, align: "right", format: "number", decimals: 3 }
-              ],
-              rows: mcRows,
-              footnotes: [
-                `Note. Computed on the average across repeated measures (Error MSE = ${msAvgError.toFixed(3)}, df = ${dfError}).`
-              ]
-            });
           }
+
+          const bphCols = [];
+          if (isMultivariate) bphCols.push({ key: "measure", label: "Measure", align: "left", format: "text" });
+          bphCols.push(
+            { key: "method", label: "Method", align: "left", format: "text" },
+            { key: "lvlI", label: "(I) Level", align: "left", format: "text" },
+            { key: "lvlJ", label: "(J) Level", align: "left", format: "text" },
+            { key: "diff", label: "Mean Diff. (I-J)", align: "right", format: "number", decimals: 3 },
+            { key: "se", label: "SE", align: "right", format: "number", decimals: 3 },
+            { key: "stat", label: "Statistic", align: "right", format: "number", decimals: 3 },
+            { key: "df", label: "df", align: "right", format: "number", decimals: 3 },
+            { key: "p", label: "p", align: "right", format: "pvalue", decimals: 3 },
+            { key: "ciLo", label: `${ciTag} Lower`, align: "right", format: "number", decimals: 3 },
+            { key: "ciHi", label: `${ciTag} Upper`, align: "right", format: "number", decimals: 3 }
+          );
+
+          blocks.push({
+            id: `tbl_rm_bph_${f}`,
+            type: "table",
+            title: `Post-Hoc Comparisons (Between-Subjects) — ${info.name}`,
+            columns: bphCols,
+            rows: mcRows,
+            footnotes: [
+              useObservedBasis
+                ? `Note. Computed on the average across repeated measures using ${wlsVar ? "WLS-weighted" : "observed"} group means (Error df = ${dfError}).`
+                : `Note. Computed on Estimated Marginal Means averaged across repeated measures (Error df = ${dfError}).`
+            ]
+          });
         }
       }
     }
 
     // ------------------------------------------------------------------------
-    // 15. NON-PARAMETRIC ALTERNATIVE: FRIEDMAN TEST + CONOVER POST-HOC
+    // 16. NON-PARAMETRIC ALTERNATIVE: FRIEDMAN TEST + CONOVER POST-HOC
     // ------------------------------------------------------------------------
     if (opts.friedmanTest) {
       if (wsFactors.length === 1 && !hasCovariates && !wlsVar) {
@@ -1769,7 +2031,6 @@ export default {
         }
 
         if (friedRows.length > 0) {
-          // Insert Friedman summary table right before Conover tables
           const insertPos = blocks.length - friedRows.length;
           blocks.splice(insertPos, 0, {
             id: "tbl_rm_friedman",
@@ -1797,7 +2058,7 @@ export default {
     }
 
     // ------------------------------------------------------------------------
-    // 16. PLOTS (MARGINAL MEANS PROFILE PLOT & RESIDUAL Q-Q PLOT)
+    // 17. PLOTS (MARGINAL MEANS PROFILE PLOT & RESIDUAL Q-Q PLOT)
     // ------------------------------------------------------------------------
     for (let mIdx = 0; mIdx < nMeasures; mIdx++) {
       const mName = measures[mIdx].name || `Measure_${mIdx + 1}`;
@@ -1853,7 +2114,6 @@ export default {
       }
 
       if (opts.plotQQ) {
-        // Standardized residuals pooled across all K repeated cells for this measure
         const offset = mIdx * K;
         const stdResAll = [];
         for (let k = 0; k < K; k++) {
