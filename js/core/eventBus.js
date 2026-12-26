@@ -1,5 +1,5 @@
 /**
- * EventBus — Sistem Pub/Sub ringan untuk komunikasi antar lapisan SAT.
+ * EventBus — Lightweight Pub/Sub messaging layer for SAT.
  */
 class EventBus {
   constructor() {
@@ -31,7 +31,7 @@ class EventBus {
       try {
         handler(payload);
       } catch (err) {
-        console.error(`[EventBus] Error pada handler "${eventName}":`, err);
+        console.error(`[EventBus] Handler error for "${eventName}":`, err);
       }
     }
   }
@@ -42,6 +42,7 @@ export const eventBus = new EventBus();
 export const EVENTS = Object.freeze({
   DATA_LOADED: "DATA_LOADED",
   DATA_CLOSED: "DATA_CLOSED",
+  DATA_MUTATED: "DATA_MUTATED",
   VARIABLE_MEASURE_CHANGED: "VARIABLE_MEASURE_CHANGED",
   VIEW_CHANGED: "VIEW_CHANGED",
   MODULE_SELECTED: "MODULE_SELECTED",
