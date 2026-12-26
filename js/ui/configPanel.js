@@ -386,7 +386,7 @@ export class ConfigPanelUI {
         }
 
         if (item.type === "select") {
-          const opts = (item.choices || [])
+          const opts = (item.choices || item.options || [])
             .map(
               (c) =>
                 `<option value="${this._esc(c.value)}" ${String(val) === String(c.value) ? "selected" : ""}>${this._esc(c.label)}</option>`
@@ -401,7 +401,7 @@ export class ConfigPanelUI {
         }
 
         if (item.type === "radio") {
-          const radios = (item.choices || [])
+          const radios = (item.choices || item.options || [])
             .map(
               (c) => `
                 <label class="opt-check-label">
