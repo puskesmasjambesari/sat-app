@@ -54,7 +54,7 @@ export default {
     category: "hypothesis",
     engine: "js-sync",
     requiresData: true,
-    version: "2.1.0",
+    version: "2.2.0",
     customPanel: false
   },
 
@@ -241,7 +241,6 @@ export default {
     const fixEnd = yEnd + fixVars.length;
     const covEnd = fixEnd + covVars.length;
 
-    // Filter non-positive WLS weights if WLS is active
     let validRows = mat.rows;
     let nonPosWeights = 0;
     if (wlsVar) {
@@ -490,9 +489,30 @@ export default {
     }
 
     // ------------------------------------------------------------------------
-    // 2. DESCRIPTIVE STATISTICS
+    // 2. DESCRIPTIVE STATISTICS (Supports SPSS /REGWGT Weighted Mean & SD)
     // ------------------------------------------------------------------------
     if (opts.descriptives) {
+      const calcMeanSD = (indices, yv) => {
+        const cnt = indices.length;
+        if (cnt === 0) return { m: null, sd: null, n: 0 };
+        if (!weights) {
+          const vals = indices.map(i => yv[i]);
+          return { m: mean(vals), sd: cnt > 1 ? sampleSD(vals) : null, n: cnt };
+        }
+        let sw = 0, swy = 0;
+        for (const i of indices) {
+          sw += weights[i];
+          swy += weights[i] * yv[i];
+        }
+        const wm = sw > EPS ? swy / sw : NaN;
+        let wss = 0;
+        for (const i of indices) {
+          const d = yv[i] - wm;
+          wss += weights[i] * d * d;
+        }
+        return { m: wm, sd: cnt > 1 ? Math.sqrt(Math.max(0, wss / (cnt - 1))) : null, n: cnt };
+      };
+
       const descCols = [{ key: "dv", label: "Dependent Variable", align: "left", format: "text" }];
       for (let f = 0; f < factorsMeta.length; f++) {
         descCols.push({ key: `f_${f}`, label: factorsMeta[f].name, align: "left", format: "text" });
@@ -503,6 +523,7 @@ export default {
         { key: "n", label: "N", align: "right", format: "integer" }
       );
 
+      const allIdx = Array.from({ length: n }, (_, i) => i);
       const descRows = [];
       for (let yIdx = 0; yIdx < yVars.length; yIdx++) {
         const yv = yCols[yIdx];
@@ -519,27 +540,30 @@ export default {
                 const idx = fm.levels.findIndex(lv => lv.key === factorColData[f][r]);
                 return String(idx).padStart(4, "0");
               }).join("_");
-              cellMap.set(k, { labels, orderKey, vals: [] });
+              cellMap.set(k, { labels, orderKey, indices: [] });
             }
-            cellMap.get(k).vals.push(yv[r]);
+            cellMap.get(k).indices.push(r);
           }
           const sortedCells = Array.from(cellMap.values()).sort((a, b) => a.orderKey.localeCompare(b.orderKey));
           sortedCells.forEach((cell, idx) => {
+            const st = calcMeanSD(cell.indices, yv);
             const row = { dv: idx === 0 ? yVars[yIdx] : "" };
             cell.labels.forEach((lbl, f) => { row[`f_${f}`] = lbl; });
-            row.mean = mean(cell.vals);
-            row.sd = cell.vals.length > 1 ? sampleSD(cell.vals) : null;
-            row.n = cell.vals.length;
+            row.mean = st.m;
+            row.sd = st.sd;
+            row.n = st.n;
             descRows.push(row);
           });
+          const totSt = calcMeanSD(allIdx, yv);
           const totRow = { dv: "" };
           factorsMeta.forEach((_, f) => { totRow[`f_${f}`] = f === 0 ? "Total" : ""; });
-          totRow.mean = mean(yv);
-          totRow.sd = sampleSD(yv);
-          totRow.n = n;
+          totRow.mean = totSt.m;
+          totRow.sd = totSt.sd;
+          totRow.n = totSt.n;
           descRows.push(totRow);
         } else {
-          descRows.push({ dv: yVars[yIdx], mean: mean(yv), sd: sampleSD(yv), n });
+          const st = calcMeanSD(allIdx, yv);
+          descRows.push({ dv: yVars[yIdx], mean: st.m, sd: st.sd, n: st.n });
         }
       }
 
@@ -549,7 +573,9 @@ export default {
         title: "Descriptive Statistics",
         columns: descCols,
         rows: descRows,
-        footnotes: wlsVar ? ["Note. Descriptive statistics reflect unweighted sample observations."] : []
+        footnotes: wlsVar
+          ? [`Note. Weighted Least Squares descriptive statistics weighted by "${wlsVar}" (SPSS GLM specification).`]
+          : []
       });
     }
 
@@ -652,12 +678,15 @@ export default {
         }
       }
 
+      const isFullFactorialUnweightedNoCov =
+        !hasCovariates && !wlsVar && includeIntercept && (factorsMeta.length === 1 || includeInteractions);
+
       const levRows = [];
       for (let yIdx = 0; yIdx < yVars.length; yIdx++) {
-        const targetVec = (hasCovariates || wlsVar)
-          ? fullFit.weightedResiduals.map(row => row[yIdx])
-          : yCols[yIdx];
-        const lev = computeLeveneTest(targetVec, cellKeys);
+        const lev = isFullFactorialUnweightedNoCov
+          ? computeLeveneTest(yCols[yIdx], cellKeys, { isResidual: false })
+          : computeLeveneTest(fullFit.weightedResiduals.map(row => row[yIdx]), cellKeys, { isResidual: true });
+
         if (lev) {
           levRows.push({
             dv: yVars[yIdx],
@@ -667,14 +696,16 @@ export default {
             df2: lev.basedOnMean.df2,
             p: lev.basedOnMean.p
           });
-          levRows.push({
-            dv: "",
-            basis: "Based on Median",
-            f: lev.basedOnMedian.F,
-            df1: lev.basedOnMedian.df1,
-            df2: lev.basedOnMedian.df2,
-            p: lev.basedOnMedian.p
-          });
+          if (lev.basedOnMedian) {
+            levRows.push({
+              dv: "",
+              basis: "Based on Median",
+              f: lev.basedOnMedian.F,
+              df1: lev.basedOnMedian.df1,
+              df2: lev.basedOnMedian.df2,
+              p: lev.basedOnMedian.p
+            });
+          }
         }
       }
       if (levRows.length > 0) {
@@ -692,9 +723,9 @@ export default {
           ],
           rows: levRows,
           footnotes: [
-            (hasCovariates || wlsVar)
-              ? "Note. Computed on model residuals across factor design cells (SPSS GLM specification)."
-              : "Note. Tests the null hypothesis that the error variance of the dependent variable is equal across factor cells."
+            isFullFactorialUnweightedNoCov
+              ? "Note. Tests the null hypothesis that the error variance of the dependent variable is equal across factor cells."
+              : "Note. Computed via one-way ANOVA on absolute model residuals across factor design cells (SPSS GLM specification)."
           ]
         });
       }
@@ -756,7 +787,7 @@ export default {
       }
     }
 
-    // Bartlett's Test of Sphericity & Residual Correlation Matrix (fixed: type="table", no trailing blank col)
+    // Bartlett's Test of Sphericity & Residual Correlation Matrix
     if (opts.bartlettSphericity && isMultivariate) {
       const bart = computeBartlettSphericity(fullFit.E, fullFit.dfError);
       if (bart) {
@@ -1137,7 +1168,7 @@ export default {
 
       const refLabelsToAppend = [];
       for (let f = 0; f < factorsMeta.length; f++) {
-        if (!includeIntercept && f === 0) continue; // full indicator, no dropped reference
+        if (!includeIntercept && f === 0) continue;
         const fInfo = factorsMeta[f];
         refLabelsToAppend.push(`${fInfo.name} [${fInfo.levels[fInfo.levels.length - 1].label}] (Ref.)`);
       }
@@ -1178,15 +1209,19 @@ export default {
           ];
           if (opts.observedPower) pCols.push({ key: "power", label: "Observed Power", align: "right", format: "number", decimals: 3 });
 
+          const pNotes = [];
+          if (refLabelsToAppend.length > 0) {
+            pNotes.push("Note. Reference (indicator) coding with the last factor level set to zero (redundant), matching SPSS GLM Parameter Estimates.");
+          }
+          if (opts.observedPower) pNotes.push(`Observed power computed using alpha = ${alpha.toFixed(3)}.`);
+
           blocks.push({
             id: `tbl_params_${yIdx}`,
             type: "table",
             title: isMultivariate ? `Parameter Estimates — ${yName}` : `Parameter Estimates (${yName})`,
             columns: pCols,
             rows: pRows,
-            footnotes: refLabelsToAppend.length > 0
-              ? ["Note. Reference (indicator) coding with the last factor level set to zero (redundant), matching SPSS GLM Parameter Estimates."]
-              : []
+            footnotes: pNotes
           });
         }
       }
@@ -1199,21 +1234,36 @@ export default {
 
           for (let c = 0; c < refDesign.colNames.length; c++) {
             if (refFit.isRedundant[c] || seArr[c] === null) {
-              rRows.push({ param: refDesign.colNames[c], b: 0, se: null, t: null, p: null, ciLo: null, ciHi: null, etaP: null });
+              rRows.push({ param: refDesign.colNames[c], b: 0, se: null, t: null, p: null, ciLo: null, ciHi: null, etaP: null, power: null });
             } else {
               const b = refFit.B[c][yIdx];
               const se = seArr[c];
               const tVal = se > EPS ? b / se : null;
               const pVal = tVal !== null ? studentTPValueTwoTailed(tVal, refFit.dfError) : null;
               const etaP = tVal !== null ? (tVal * tVal) / (tVal * tVal + refFit.dfError) : null;
-              rRows.push({ param: refDesign.colNames[c], b, se, t: tVal, p: pVal, ciLo: b - tCrit * se, ciHi: b + tCrit * se, etaP });
+              const row = { param: refDesign.colNames[c], b, se, t: tVal, p: pVal, ciLo: b - tCrit * se, ciHi: b + tCrit * se, etaP };
+              if (opts.observedPower) row.power = tVal !== null ? computeObservedPower(tVal * tVal, 1, refFit.dfError, alpha) : null;
+              rRows.push(row);
             }
           }
           for (const lbl of refLabelsToAppend) {
-            rRows.push({ param: lbl, b: 0, se: null, t: null, p: null, ciLo: null, ciHi: null, etaP: null });
+            rRows.push({ param: lbl, b: 0, se: null, t: null, p: null, ciLo: null, ciHi: null, etaP: null, power: null });
           }
 
+          const rCols = [
+            { key: "param", label: "Parameter", align: "left", format: "text" },
+            { key: "b", label: "B", align: "right", format: "number", decimals: 3 },
+            { key: "se", label: `Robust SE (${hcMethod})`, align: "right", format: "number", decimals: 3 },
+            { key: "t", label: "t", align: "right", format: "number", decimals: 3 },
+            { key: "p", label: "p", align: "right", format: "pvalue", decimals: 3 },
+            { key: "ciLo", label: `${ciTag} Lower`, align: "right", format: "number", decimals: 3 },
+            { key: "ciHi", label: `${ciTag} Upper`, align: "right", format: "number", decimals: 3 },
+            { key: "etaP", label: "Partial η²", align: "right", format: "number", decimals: 3 }
+          ];
+          if (opts.observedPower) rCols.push({ key: "power", label: "Observed Power", align: "right", format: "number", decimals: 3 });
+
           const rNotes = [`Note. Robust standard errors computed using ${hcMethod} heteroskedasticity-consistent covariance matrix estimator (df = ${refFit.dfError}).`];
+          if (opts.observedPower) rNotes.push(`Observed power computed using alpha = ${alpha.toFixed(3)}.`);
           if (leverageClamped) {
             rNotes.push("One or more observations have leverage h_ii ≈ 1; their variance weights were set to 0 for numerical stability.");
           }
@@ -1224,16 +1274,7 @@ export default {
             title: isMultivariate
               ? `Parameter Estimates with Robust Standard Errors (${hcMethod}) — ${yName}`
               : `Parameter Estimates with Robust Standard Errors (${hcMethod} — ${yName})`,
-            columns: [
-              { key: "param", label: "Parameter", align: "left", format: "text" },
-              { key: "b", label: "B", align: "right", format: "number", decimals: 3 },
-              { key: "se", label: `Robust SE (${hcMethod})`, align: "right", format: "number", decimals: 3 },
-              { key: "t", label: "t", align: "right", format: "number", decimals: 3 },
-              { key: "p", label: "p", align: "right", format: "pvalue", decimals: 3 },
-              { key: "ciLo", label: `${ciTag} Lower`, align: "right", format: "number", decimals: 3 },
-              { key: "ciHi", label: `${ciTag} Upper`, align: "right", format: "number", decimals: 3 },
-              { key: "etaP", label: "Partial η²", align: "right", format: "number", decimals: 3 }
-            ],
+            columns: rCols,
             rows: rRows,
             footnotes: rNotes
           });
@@ -1242,9 +1283,9 @@ export default {
     }
 
     // ------------------------------------------------------------------------
-    // 10. ESTIMATED MARGINAL MEANS (EMMEANS)
+    // 10. ESTIMATED MARGINAL MEANS (EMMEANS — INCLUDES GRAND MEAN WITHOUT FACTORS)
     // ------------------------------------------------------------------------
-    if (opts.emmeans && hasFactors) {
+    if (opts.emmeans) {
       const pCols = design.X[0].length;
       for (let yIdx = 0; yIdx < yVars.length; yIdx++) {
         const yName = yVars[yIdx];
@@ -1336,7 +1377,6 @@ export default {
               return arr;
             });
 
-            // Critical multipliers for confidence intervals
             const qCritTukey = opts.phTukey ? studentizedRangeQuantile(1 - alpha, k, dfError) : null;
             const tCritBonf = opts.phBonferroni ? studentTQuantile(1 - alpha / (2 * nPairs), dfError) : null;
             const multScheffe = opts.phScheffe ? Math.sqrt((k - 1) * fQuantile(1 - alpha, k - 1, dfError)) : null;
@@ -1366,7 +1406,6 @@ export default {
                 const fScheffe = (tStat * tStat) / (k - 1);
                 const pLsd = studentTPValueTwoTailed(Math.abs(tStat), dfError);
 
-                // Games-Howell quantities (unequal variance Welch-Satterthwaite)
                 let gh = null;
                 if (opts.phGamesHowell && rawGroups[i].length >= 2 && rawGroups[j].length >= 2) {
                   const gA = rawGroups[i], gB = rawGroups[j];
@@ -1405,7 +1444,6 @@ export default {
               }
             }
 
-            // Holm step-down adjustment
             if (opts.phHolm) {
               const order = basePairs.map((p, idx) => ({ idx, p: p.pLsd })).sort((a, b) => a.p - b.p);
               let runningMax = 0;
@@ -1416,7 +1454,6 @@ export default {
               }
             }
 
-            // Assemble unified SPSS-style Multiple Comparisons table per factor
             const mcRows = [];
             for (const method of selectedMethods) {
               basePairs.forEach((pr, idx) => {
