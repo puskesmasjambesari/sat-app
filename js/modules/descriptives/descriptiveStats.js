@@ -1,12 +1,9 @@
 /**
- * Descriptive Statistics — Modul uji coba pertama SAT (100% Vanilla JS, js-sync).
- * Mematuhi SPEC.md v1.0: murni komputasi statistik & Output JSON Schema tanpa teks kesimpulan.
+ * Descriptive Statistics — Built-in Module (SAT v1.2, 100% English + Value Labels).
+ * Uses dataContext.formatValueLabel() automatically for Split By and Frequency Tables.
  */
 import { studentTQuantile } from "../../core/math/distributions.js";
 
-/**
- * Kuantil R Type 7 (identik dengan JASP dan R default quantile()).
- */
 function quantileType7(sorted, p) {
   const n = sorted.length;
   if (n === 0) return null;
@@ -33,9 +30,6 @@ function computeMode(values) {
   return maxFreq > 1 ? modeVal : null;
 }
 
-/**
- * Menghitung statistik deskriptif standar (Mean, SD sampel, Skewness G1, Kurtosis G2, CI Mean).
- */
 function summarizeNumeric(values, totalN, ciLevel = 95) {
   const valid = values.filter((v) => typeof v === "number" && Number.isFinite(v));
   const n = valid.length;
@@ -74,7 +68,6 @@ function summarizeNumeric(values, totalN, ciLevel = 95) {
     ciUpper = mean + tCrit * seMean;
   }
 
-  // Adjusted Fisher-Pearson Skewness (G1) & Excess Kurtosis (G2) — selaras dengan SPSS & JASP
   let skewness = null;
   if (n > 2 && sd > 0) {
     const s3 = sd * sd * sd;
@@ -117,9 +110,6 @@ function summarizeNumeric(values, totalN, ciLevel = 95) {
   };
 }
 
-/**
- * Membangun grafik histogram vektor SVG bersih (tanpa pustaka eksternal).
- */
 function buildHistogramSVG(varName, values) {
   const valid = values.filter((v) => typeof v === "number" && Number.isFinite(v));
   if (valid.length < 2) return null;
@@ -128,7 +118,6 @@ function buildHistogramSVG(varName, values) {
   const maxVal = Math.max(...valid);
   if (minVal === maxVal) return null;
 
-  // Aturan Sturges untuk jumlah bin
   const k = Math.max(5, Math.min(20, Math.ceil(Math.log2(valid.length) + 1)));
   const binWidth = (maxVal - minVal) / k;
   const counts = new Array(k).fill(0);
@@ -159,7 +148,6 @@ function buildHistogramSVG(varName, values) {
     })
     .join("");
 
-  // Grid & label sumbu Y (5 garis)
   const yTicks = [];
   for (let i = 0; i <= 4; i++) {
     const val = Math.round((maxCount * i) / 4);
@@ -170,7 +158,6 @@ function buildHistogramSVG(varName, values) {
     );
   }
 
-  // Label sumbu X (5 titik)
   const xTicks = [];
   for (let i = 0; i <= 4; i++) {
     const val = minVal + ((maxVal - minVal) * i) / 4;
@@ -200,7 +187,7 @@ export default {
     name: "Descriptive Statistics",
     category: "descriptives",
     engine: "js-sync",
-    version: "1.0.0",
+    version: "1.2.0",
     customPanel: false
   },
 
@@ -240,7 +227,7 @@ export default {
         { id: "variance", type: "checkbox", label: "Variance", default: false },
         { id: "minMax", type: "checkbox", label: "Minimum & Maximum", default: true },
         { id: "range", type: "checkbox", label: "Range", default: false },
-        { id: "iqr", type: "checkbox", label: "IQR (Q3 - Q1)", default: false },
+        { id: "iqr", type: "checkbox", label: "IQR (Q3 − Q1)", default: false },
         { id: "seMean", type: "checkbox", label: "Std. Error of Mean", default: false },
         { id: "ciMean", type: "checkbox", label: "Confidence Interval of Mean", default: false },
         { id: "ciLevel", type: "number", label: "Interval (%)", default: 95, min: 50, max: 99.9, step: 1, dependsOn: "ciMean" }
@@ -269,11 +256,11 @@ export default {
     const errors = [];
     const vars = config.slots?.variables || [];
     if (vars.length === 0) {
-      errors.push("Pilih minimal 1 variabel pada slot Variables.");
+      errors.push("Select at least 1 variable in the Variables slot.");
     }
     const ciLevel = Number(config.options?.ciLevel ?? 95);
     if (config.options?.ciMean && (!Number.isFinite(ciLevel) || ciLevel < 50 || ciLevel >= 100)) {
-      errors.push("Confidence Interval (%) harus berada di antara 50 dan 99.9.");
+      errors.push("Confidence Interval (%) must be between 50 and 99.9.");
     }
     return { valid: errors.length === 0, errors, warnings: [] };
   },
@@ -285,28 +272,47 @@ export default {
     const totalRows = dataContext.meta.rowCount;
     const blocks = [];
 
-    // Kelompokkan indeks observasi berdasarkan Split By (jika diisi)
+    // Group rows by raw code (preserves natural/numeric ordering), display formatted Value Label
     const groups = [];
     if (splitVar) {
       const splitCol = dataContext.getColumn(splitVar);
       const groupMap = new Map();
+      const missingIndices = [];
+
       for (let i = 0; i < totalRows; i++) {
-        const key = splitCol[i] === null ? "(Missing)" : String(splitCol[i]);
-        if (!groupMap.has(key)) groupMap.set(key, []);
-        groupMap.get(key).push(i);
+        const raw = splitCol[i];
+        if (raw === null || raw === undefined) {
+          missingIndices.push(i);
+        } else {
+          const rawKey = String(raw);
+          if (!groupMap.has(rawKey)) {
+            groupMap.set(rawKey, {
+              rawKey,
+              label: dataContext.formatValueLabel(splitVar, raw),
+              indices: []
+            });
+          }
+          groupMap.get(rawKey).indices.push(i);
+        }
       }
-      const sortedKeys = Array.from(groupMap.keys()).sort((a, b) =>
-        a.localeCompare(b, undefined, { numeric: true })
+
+      const sortedEntries = Array.from(groupMap.values()).sort((a, b) =>
+        a.rawKey.localeCompare(b.rawKey, undefined, { numeric: true })
       );
-      for (const k of sortedKeys) {
-        groups.push({ label: k, indices: groupMap.get(k) });
+      for (const entry of sortedEntries) {
+        groups.push({ label: entry.label, indices: entry.indices });
+      }
+      if (missingIndices.length > 0) {
+        groups.push({ label: "(Missing)", indices: missingIndices });
       }
     } else {
-      const allIdx = Array.from({ length: totalRows }, (_, i) => i);
-      groups.push({ label: null, indices: allIdx });
+      groups.push({
+        label: null,
+        indices: Array.from({ length: totalRows }, (_, i) => i)
+      });
     }
 
-    // 1. Tabel Statistik Deskriptif Utama (untuk variabel numerik / scale / ordinal numerik)
+    // 1. Main Descriptive Statistics Table (numeric variables)
     const numericVars = selectedVars.filter(
       (name) => dataContext.getVariableMeta(name)?.dataType === "number"
     );
@@ -372,12 +378,12 @@ export default {
         columns,
         rows,
         footnotes: [
-          "Note. Kuantil menggunakan metode Type 7; Skewness (G₁) dan Excess Kurtosis (G₂) menggunakan koreksi bias sampel."
+          "Note. Quantiles follow Type 7 (R/JASP default); Skewness (G₁) and Excess Kurtosis (G₂) apply sample bias correction."
         ]
       });
     }
 
-    // 2. Tabel Frekuensi untuk variabel Nominal / Ordinal
+    // 2. Frequency Tables (Nominal / Ordinal — displays SPSS-style Value Labels)
     if (opts.freqNominal) {
       const catVars = selectedVars.filter((name) => {
         const m = dataContext.getVariableMeta(name)?.measure;
@@ -391,29 +397,36 @@ export default {
         let missingTotal = 0;
 
         for (let i = 0; i < totalRows; i++) {
-          const val = col[i];
-          if (val === null || val === undefined) {
+          const raw = col[i];
+          if (raw === null || raw === undefined) {
             missingTotal++;
           } else {
-            const key = String(val);
-            counts.set(key, (counts.get(key) || 0) + 1);
+            const rawKey = String(raw);
+            if (!counts.has(rawKey)) {
+              counts.set(rawKey, {
+                rawKey,
+                displayLabel: dataContext.formatValueLabel(varName, raw),
+                freq: 0
+              });
+            }
+            counts.get(rawKey).freq++;
             validTotal++;
           }
         }
 
-        const levels = Array.from(counts.keys()).sort((a, b) =>
-          a.localeCompare(b, undefined, { numeric: true })
+        const levels = Array.from(counts.values()).sort((a, b) =>
+          a.rawKey.localeCompare(b.rawKey, undefined, { numeric: true })
         );
 
         const freqRows = [];
         let cumPct = 0;
-        for (const lvl of levels) {
-          const f = counts.get(lvl);
+        for (const entry of levels) {
+          const f = entry.freq;
           const pct = (f / totalRows) * 100;
           const validPct = validTotal > 0 ? (f / validTotal) * 100 : 0;
           cumPct += validPct;
           freqRows.push({
-            level: lvl,
+            level: entry.displayLabel,
             freq: f,
             pct,
             validPct,
@@ -456,7 +469,7 @@ export default {
       }
     }
 
-    // 3. Histogram SVG (opsional)
+    // 3. Distribution Plots (SVG Histogram)
     if (opts.histogram && numericVars.length > 0) {
       for (const varName of numericVars) {
         const col = dataContext.getColumn(varName);
@@ -479,7 +492,7 @@ export default {
         id: "ntc_empty",
         type: "notice",
         level: "warning",
-        message: "Tidak ada tabel yang dihasilkan. Aktifkan opsi Frequency tables untuk variabel teks/nominal."
+        message: "No tables were generated. Enable Frequency tables for string/nominal variables."
       });
     }
 
