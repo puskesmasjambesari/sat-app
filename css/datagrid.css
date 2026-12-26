@@ -12,11 +12,12 @@
 }
 
 .toolbar-left,
-.toolbar-right {
+.toolbar-right,
+.toolbar-edit-group {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 8px;
+  gap: 7px;
 }
 
 .subtab-group {
@@ -50,8 +51,8 @@
   color: var(--text-secondary);
   display: flex;
   align-items: center;
-  gap: 10px;
-  padding-left: 6px;
+  gap: 8px;
+  padding-left: 4px;
 }
 
 .summary-chip {
@@ -78,7 +79,7 @@
 }
 
 .ctrl-input {
-  width: 175px;
+  width: 165px;
 }
 
 .ctrl-input:focus,
@@ -113,10 +114,16 @@
 }
 
 .ctrl-btn.active {
+  background: var(--brand-primary-soft);
+  border-color: var(--brand-primary);
+  color: var(--brand-primary);
+  font-weight: 600;
+}
+
+#btn-filter-missing.active {
   background: var(--color-warning-bg);
   border-color: var(--color-warning-border);
   color: var(--color-warning-text);
-  font-weight: 600;
 }
 
 .ctrl-btn.subtle {
@@ -124,7 +131,7 @@
   color: var(--brand-primary);
 }
 
-/* Filter Banner (Penanda Visual-Only) */
+/* Filter Banner (Visual-Only Indicator) */
 .filter-banner {
   background: var(--color-warning-bg);
   border-bottom: 1px solid var(--color-warning-border);
@@ -148,7 +155,7 @@
   cursor: pointer;
 }
 
-/* ================= VIRTUAL SCROLL GRID ================= */
+/* ================= VIRTUAL SCROLL EDITABLE GRID ================= */
 .datagrid-wrapper {
   flex: 1;
   min-height: 0;
@@ -162,6 +169,15 @@
   flex: 1;
   overflow: auto;
   position: relative;
+}
+
+.grid-hint-bar {
+  padding: 5px 12px;
+  font-size: 11px;
+  color: var(--text-muted);
+  background: var(--bg-subtle);
+  border-top: 1px solid var(--border-color);
+  flex-shrink: 0;
 }
 
 .grid-header {
@@ -196,8 +212,8 @@
   left: 0;
   z-index: 18;
   justify-content: center;
-  width: 56px;
-  min-width: 56px;
+  width: 68px;
+  min-width: 68px;
   background: #e2e8f0;
   color: var(--text-muted);
 }
@@ -284,6 +300,7 @@
   overflow: hidden;
   text-overflow: ellipsis;
   flex-shrink: 0;
+  cursor: cell;
 }
 
 .grid-cell.num {
@@ -292,18 +309,67 @@
   font-variant-numeric: tabular-nums;
 }
 
+.grid-cell.has-label {
+  justify-content: flex-start;
+  font-family: var(--font-sans);
+  color: var(--brand-dark);
+}
+
+.grid-cell.editing {
+  padding: 0;
+  background: #ffffff;
+  box-shadow: inset 0 0 0 2px var(--brand-primary);
+}
+
+.cell-inline-input {
+  width: 100%;
+  height: 100%;
+  border: none;
+  outline: none;
+  padding: 0 7px;
+  font-size: 12.5px;
+  font-family: var(--font-mono);
+  color: var(--text-primary);
+  background: #ffffff;
+}
+
 .grid-cell.row-num-col {
   position: sticky;
   left: 0;
   z-index: 5;
-  width: 56px;
-  min-width: 56px;
-  justify-content: center;
+  width: 68px;
+  min-width: 68px;
+  justify-content: space-between;
+  padding: 0 6px 0 8px;
   background: #f1f5f9;
   color: var(--text-muted);
   font-family: var(--font-mono);
   font-size: 11.5px;
   border-right: 1px solid var(--border-color);
+  cursor: default;
+}
+
+.row-del-btn {
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 13px;
+  line-height: 1;
+  padding: 2px 4px;
+  border-radius: 3px;
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity 0.12s ease;
+}
+
+.grid-row:hover .row-del-btn,
+.row-del-btn:focus {
+  opacity: 1;
+}
+
+.row-del-btn:hover {
+  background: var(--color-danger-bg);
+  color: var(--color-danger);
 }
 
 .grid-cell.is-missing {
@@ -337,7 +403,7 @@
 
 .varsummary-table {
   width: 100%;
-  max-width: 1100px;
+  max-width: 1280px;
   border-collapse: collapse;
   font-size: 12.5px;
 }
@@ -347,6 +413,7 @@
   padding: 8px 10px;
   border-bottom: 1px solid var(--border-color);
   text-align: left;
+  white-space: nowrap;
 }
 
 .varsummary-table th {
@@ -378,6 +445,138 @@
   background: var(--bg-surface);
 }
 
+.vl-trigger-btn {
+  height: 26px;
+  padding: 0 9px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  background: var(--bg-subtle);
+  color: var(--text-primary);
+  font-size: 11.5px;
+  cursor: pointer;
+  max-width: 210px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.vl-trigger-btn:hover {
+  border-color: var(--brand-primary);
+  background: var(--brand-primary-soft);
+}
+
+.vl-trigger-btn.defined {
+  border-color: var(--brand-primary);
+  color: var(--brand-primary);
+  background: var(--brand-primary-soft);
+  font-weight: 500;
+}
+
+.var-actions-cell {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+
+/* ================= MODAL FORMS & VALUE LABELS ================= */
+.form-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.form-row-2 {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+}
+
+.form-field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--brand-dark);
+}
+
+.form-control {
+  height: 32px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  padding: 0 10px;
+  font-size: 12.5px;
+  color: var(--text-primary);
+  background: var(--bg-surface);
+}
+
+.form-control:focus {
+  outline: none;
+  border-color: var(--brand-primary);
+}
+
+.form-error {
+  margin: 0;
+  font-size: 12px;
+  color: var(--color-danger);
+  background: var(--color-danger-bg);
+  border: 1px solid #fecaca;
+  border-radius: var(--radius-sm);
+  padding: 7px 10px;
+}
+
+.vl-add-row {
+  display: grid;
+  grid-template-columns: 0.8fr 1.4fr auto;
+  gap: 8px;
+}
+
+.vl-list {
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-sm);
+  background: var(--bg-subtle);
+  max-height: 240px;
+  overflow-y: auto;
+  padding: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.vl-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 6px 10px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-sm);
+  font-size: 12.5px;
+}
+
+.vl-pair {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.vl-code {
+  font-family: var(--font-mono);
+  font-weight: 600;
+  color: var(--brand-primary);
+  background: var(--brand-primary-soft);
+  padding: 2px 7px;
+  border-radius: 3px;
+}
+
+.vl-empty {
+  text-align: center;
+  padding: 16px 10px;
+  color: var(--text-muted);
+  font-size: 12px;
+}
+
 /* ================= SCALE ICONS & POPOVER ================= */
 .measure-icon {
   display: inline-block;
@@ -403,7 +602,7 @@
 
 .scale-popover {
   position: fixed;
-  width: 200px;
+  width: 210px;
   background: var(--bg-surface);
   border: 1px solid var(--border-color);
   border-radius: var(--radius-md);
