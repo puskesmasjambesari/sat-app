@@ -3,9 +3,11 @@
  * General Linear Model: ANOVA, MANOVA, ANCOVA & MANCOVA
  * Supports WLS Weight, Intercept/No-Intercept, Type I/II/III SS,
  * Exact Observed Power, HC0-HC4 Robust SE, Heteroskedasticity Tests,
+ * Planned Factor Contrasts (K Matrix + Omnibus Univariate/Multivariate),
  * EMMeans (Grand, Main, & 2-Way Interactions), and SPSS/JASP Post-Hoc.
  */
 
+import { transpose, matMul } from "../../core/math/linalg.js";
 import {
   studentTPValueTwoTailed,
   studentTQuantile,
@@ -20,6 +22,8 @@ import {
   sampleVariance,
   sortUniqueValues,
   fitMultivariateQR,
+  choleskyDecomp,
+  invertLowerTriangular,
   computeObservedPower,
   computeMultivariateTests,
   buildDesignMatrix,
@@ -49,6 +53,118 @@ import {
   buildResidPredPlotSVG
 } from "./glmPlots.js";
 
+const FACTOR_CONTRAST_TITLES = {
+  polynomial: "Polynomial",
+  deviation_last: "Deviation (Last ref.)",
+  deviation_first: "Deviation (First ref.)",
+  simple_last: "Simple (Last ref.)",
+  simple_first: "Simple (First ref.)",
+  difference: "Difference (Reverse Helmert)",
+  helmert: "Helmert",
+  repeated: "Repeated (Adjacent)"
+};
+
+/**
+ * Builds (k - 1) x k SPSS GLM contrast matrix C and human-readable labels for a Fixed Factor.
+ */
+function buildFactorContrastMatrix(levelsMeta, contrastType) {
+  const k = levelsMeta.length;
+  const lbls = levelsMeta.map(lv => lv.label);
+  const rows = [];
+  const labels = [];
+
+  if (contrastType === "polynomial") {
+    const meanT = (k + 1) / 2;
+    const t = Array.from({ length: k }, (_, i) => (i + 1) - meanT);
+    const basis = [new Array(k).fill(1 / Math.sqrt(k))];
+    for (let deg = 1; deg < k; deg++) {
+      const v = t.map(x => Math.pow(x, deg));
+      for (let pass = 0; pass < 2; pass++) {
+        for (const q of basis) {
+          let dot = 0;
+          for (let i = 0; i < k; i++) dot += q[i] * v[i];
+          for (let i = 0; i < k; i++) v[i] -= dot * q[i];
+        }
+      }
+      let normSq = 0;
+      for (let i = 0; i < k; i++) normSq += v[i] * v[i];
+      const norm = Math.sqrt(Math.max(EPS, normSq));
+      for (let i = 0; i < k; i++) v[i] /= norm;
+      if (v[k - 1] < 0) {
+        for (let i = 0; i < k; i++) v[i] = -v[i];
+      }
+      basis.push(v);
+      rows.push(v);
+      labels.push(deg === 1 ? "Linear" : (deg === 2 ? "Quadratic" : (deg === 3 ? "Cubic" : `Order ${deg}`)));
+    }
+  } else if (contrastType === "deviation_last") {
+    for (let j = 0; j < k - 1; j++) {
+      const v = new Array(k).fill(-1 / k);
+      v[j] += 1;
+      rows.push(v);
+      labels.push(`${lbls[j]} vs. Mean`);
+    }
+  } else if (contrastType === "deviation_first") {
+    for (let j = 1; j < k; j++) {
+      const v = new Array(k).fill(-1 / k);
+      v[j] += 1;
+      rows.push(v);
+      labels.push(`${lbls[j]} vs. Mean`);
+    }
+  } else if (contrastType === "simple_last") {
+    for (let j = 0; j < k - 1; j++) {
+      const v = new Array(k).fill(0);
+      v[j] = 1;
+      v[k - 1] = -1;
+      rows.push(v);
+      labels.push(`${lbls[j]} vs. ${lbls[k - 1]}`);
+    }
+  } else if (contrastType === "simple_first") {
+    for (let j = 1; j < k; j++) {
+      const v = new Array(k).fill(0);
+      v[j] = 1;
+      v[0] = -1;
+      rows.push(v);
+      labels.push(`${lbls[j]} vs. ${lbls[0]}`);
+    }
+  } else if (contrastType === "difference") {
+    for (let j = 1; j < k; j++) {
+      const v = new Array(k).fill(0);
+      for (let i = 0; i < j; i++) v[i] = -1 / j;
+      v[j] = 1;
+      rows.push(v);
+      labels.push(j === 1 ? `${lbls[1]} vs. ${lbls[0]}` : `${lbls[j]} vs. Previous`);
+    }
+  } else if (contrastType === "helmert") {
+    for (let j = 0; j < k - 1; j++) {
+      const v = new Array(k).fill(0);
+      v[j] = 1;
+      const rem = k - 1 - j;
+      for (let i = j + 1; i < k; i++) v[i] = -1 / rem;
+      rows.push(v);
+      labels.push(j === k - 2 ? `${lbls[j]} vs. ${lbls[k - 1]}` : `${lbls[j]} vs. Later`);
+    }
+  } else {
+    // Repeated (adjacent levels)
+    for (let j = 0; j < k - 1; j++) {
+      const v = new Array(k).fill(0);
+      v[j] = 1;
+      v[j + 1] = -1;
+      rows.push(v);
+      labels.push(`${lbls[j]} vs. ${lbls[j + 1]}`);
+    }
+  }
+
+  return { C: rows, labels };
+}
+
+function invertSPD(A) {
+  const L = choleskyDecomp(A);
+  if (!L) return null;
+  const Linv = invertLowerTriangular(L);
+  return matMul(transpose(Linv), Linv);
+}
+
 export default {
   meta: {
     id: "anova-manova",
@@ -56,7 +172,7 @@ export default {
     category: "hypothesis",
     engine: "js-sync",
     requiresData: true,
-    version: "2.3.0",
+    version: "2.4.0",
     customPanel: false
   },
 
@@ -134,6 +250,24 @@ export default {
         { id: "effectSizeEta", type: "checkbox", label: "η² (Eta Squared)", default: false },
         { id: "effectSizeOmega", type: "checkbox", label: "ω² (Omega Squared)", default: false },
         { id: "observedPower", type: "checkbox", label: "Observed power", default: false },
+        { id: "factorContrasts", type: "checkbox", label: "Factor contrasts (Planned / K Matrix)", default: false },
+        {
+          id: "factorContrastType",
+          type: "select",
+          label: "Contrast type",
+          default: "polynomial",
+          dependsOn: "factorContrasts",
+          options: [
+            { value: "polynomial", label: "Polynomial" },
+            { value: "deviation_last", label: "Deviation (Last ref.)" },
+            { value: "deviation_first", label: "Deviation (First ref.)" },
+            { value: "simple_last", label: "Simple (Last ref.)" },
+            { value: "simple_first", label: "Simple (First ref.)" },
+            { value: "difference", label: "Difference (Reverse Helmert)" },
+            { value: "helmert", label: "Helmert" },
+            { value: "repeated", label: "Repeated (Adjacent)" }
+          ]
+        },
         { id: "emmeans", type: "checkbox", label: "Estimated Marginal Means (EMMeans)", default: false },
         { id: "parameterEstimates", type: "checkbox", label: "Parameter estimates (SPSS coding)", default: false },
         { id: "robustSE", type: "checkbox", label: "Parameter estimates with robust SE", default: false },
@@ -186,8 +320,8 @@ export default {
           default: "observed",
           dependsOn: "runPostHoc",
           options: [
-            { value: "observed", label: "Observed / WLS means (SPSS default; EMMeans if ANCOVA)" },
-            { value: "emmeans", label: "Estimated Marginal Means (JASP / Covariate-adjusted)" }
+            { value: "observed", label: "Observed / WLS means (SPSS)" },
+            { value: "emmeans", label: "Estimated Marginal Means (JASP)" }
           ]
         },
         { id: "phTukey", type: "checkbox", label: "Tukey HSD", default: true, dependsOn: "runPostHoc" },
@@ -696,7 +830,6 @@ export default {
         }
       }
 
-      // Full-factorial unweighted designs without covariates span exact cell means (even without intercept)
       const isFullFactorialUnweightedNoCov =
         !hasCovariates && !wlsVar && (factorsMeta.length === 1 || includeInteractions);
 
@@ -1304,10 +1437,199 @@ export default {
     }
 
     // ------------------------------------------------------------------------
-    // 10. ESTIMATED MARGINAL MEANS (GRAND, MAIN FACTORS, & 2-WAY INTERACTIONS)
+    // 10. PLANNED FACTOR CONTRASTS (SPSS K MATRIX + OMNIBUS TESTS)
+    // ------------------------------------------------------------------------
+    const pCols = design.X[0].length;
+    if (opts.factorContrasts) {
+      if (hasFactors) {
+        const cType = String(opts.factorContrastType || "polynomial");
+        const cTitle = FACTOR_CONTRAST_TITLES[cType] || cType;
+        const dfError = fullFit.dfError;
+
+        for (let f = 0; f < factorsMeta.length; f++) {
+          const fInfo = factorsMeta[f];
+          const k = fInfo.levels.length;
+          const dfContrast = k - 1;
+          const { C, labels: cLabels } = buildFactorContrastMatrix(fInfo.levels, cType);
+
+          // X_emm: k x pCols
+          const X_emm = fInfo.levels.map(lv =>
+            buildEMMVector(factorsMeta, covMeans, design.terms, pCols, new Map([[f, lv.key]]), includeIntercept)
+          );
+
+          // L = C * X_emm ((k-1) x pCols), K_est = L * B ((k-1) x m), V = L * gInvXtX * L^T ((k-1) x (k-1))
+          const Lmat = matMul(C, X_emm);
+          const K_est = matMul(Lmat, fullFit.B);
+          const Vmat = matMul(matMul(Lmat, fullFit.gInvXtX), transpose(Lmat));
+
+          // 10a. Contrast Results (K Matrix) table
+          const kRows = [];
+          for (let yIdx = 0; yIdx < yVars.length; yIdx++) {
+            const msError = fullFit.E[yIdx][yIdx] / dfError;
+            for (let r = 0; r < dfContrast; r++) {
+              const est = K_est[r][yIdx];
+              const se = Math.sqrt(Math.max(0, msError * Vmat[r][r]));
+              const tVal = se > EPS ? est / se : null;
+              const pVal = tVal !== null ? studentTPValueTwoTailed(Math.abs(tVal), dfError) : null;
+              const row = {
+                contrast: cLabels[r],
+                est,
+                se,
+                t: tVal,
+                df: dfError,
+                p: pVal,
+                ciLo: est - tCrit * se,
+                ciHi: est + tCrit * se
+              };
+              if (isMultivariate) row.dv = r === 0 ? yVars[yIdx] : "";
+              kRows.push(row);
+            }
+          }
+
+          const kCols = [];
+          if (isMultivariate) kCols.push({ key: "dv", label: "Dependent Variable", align: "left", format: "text" });
+          kCols.push(
+            { key: "contrast", label: "Contrast", align: "left", format: "text" },
+            { key: "est", label: "Contrast Estimate", align: "right", format: "number", decimals: 3 },
+            { key: "se", label: "SE", align: "right", format: "number", decimals: 3 },
+            { key: "t", label: "t", align: "right", format: "number", decimals: 3 },
+            { key: "df", label: "df", align: "right", format: "integer" },
+            { key: "p", label: "p", align: "right", format: "pvalue", decimals: 3 },
+            { key: "ciLo", label: `${ciTag} Lower`, align: "right", format: "number", decimals: 3 },
+            { key: "ciHi", label: `${ciTag} Upper`, align: "right", format: "number", decimals: 3 }
+          );
+
+          blocks.push({
+            id: `tbl_contrast_k_${f}`,
+            type: "table",
+            title: `Contrast Results (K Matrix) — ${fInfo.name} (${cTitle})`,
+            columns: kCols,
+            rows: kRows,
+            footnotes: [
+              `Note. Hypothesized value = 0. Computed on Estimated Marginal Means (SPSS GLM /CONTRAST specification, Error df = ${dfError}).`
+            ]
+          });
+
+          // 10b. Omnibus Contrast Hypothesis SSCP: H_L = K_est^T * V^{-1} * K_est
+          const Vinv = invertSPD(Vmat);
+          if (Vinv) {
+            const H_L = matMul(matMul(transpose(K_est), Vinv), K_est);
+            for (let a = 0; a < yVars.length; a++) {
+              if (H_L[a][a] < 0 && H_L[a][a] > -1e-9) H_L[a][a] = 0;
+              for (let b = a + 1; b < yVars.length; b++) {
+                const avg = 0.5 * (H_L[a][b] + H_L[b][a]);
+                H_L[a][b] = avg;
+                H_L[b][a] = avg;
+              }
+            }
+
+            // Multivariate Omnibus Contrast Test (MANOVA / MANCOVA)
+            if (isMultivariate) {
+              const mStats = computeMultivariateTests(H_L, fullFit.E, dfContrast, dfError, alpha);
+              if (mStats) {
+                const cmRows = mStats.map(st => {
+                  const row = {
+                    stat: st.stat,
+                    value: st.value,
+                    f: Number.isFinite(st.f) ? st.f : null,
+                    df1: st.df1,
+                    df2: Number.isFinite(st.df2) ? st.df2 : null,
+                    p: Number.isFinite(st.p) ? st.p : null
+                  };
+                  if (opts.effectSizePartialEta) row.etaP = st.etaP;
+                  if (opts.observedPower) row.power = st.power;
+                  return row;
+                });
+
+                const cmCols = [
+                  { key: "stat", label: "Test", align: "left", format: "text" },
+                  { key: "value", label: "Value", align: "right", format: "number", decimals: 3 },
+                  { key: "f", label: "F", align: "right", format: "number", decimals: 3 },
+                  { key: "df1", label: "Hypothesis df", align: "right", format: "number", decimals: 3 },
+                  { key: "df2", label: "Error df", align: "right", format: "number", decimals: 3 },
+                  { key: "p", label: "p", align: "right", format: "pvalue", decimals: 3 }
+                ];
+                if (opts.effectSizePartialEta) cmCols.push({ key: "etaP", label: "Partial η²", align: "right", format: "number", decimals: 3 });
+                if (opts.observedPower) cmCols.push({ key: "power", label: "Observed Power", align: "right", format: "number", decimals: 3 });
+
+                blocks.push({
+                  id: `tbl_contrast_mvar_${f}`,
+                  type: "table",
+                  title: `Contrast Multivariate Test Results — ${fInfo.name}`,
+                  columns: cmCols,
+                  rows: cmRows,
+                  footnotes: opts.observedPower ? [`Note. Observed power computed using alpha = ${alpha.toFixed(3)}.`] : []
+                });
+              }
+            }
+
+            // Univariate Omnibus Contrast Test
+            const cuRows = [];
+            for (let yIdx = 0; yIdx < yVars.length; yIdx++) {
+              const ssC = Math.max(0, H_L[yIdx][yIdx]);
+              const ssE = Math.max(0, fullFit.E[yIdx][yIdx]);
+              const msC = ssC / dfContrast;
+              const msE = ssE / dfError;
+              const fVal = msE > EPS ? msC / msE : null;
+              const pVal = fVal !== null ? fPValue(fVal, dfContrast, dfError) : null;
+
+              const cRow = { source: "Contrast", ss: ssC, df: dfContrast, ms: msC, f: fVal, p: pVal };
+              if (isMultivariate) cRow.dv = yVars[yIdx];
+              if (opts.effectSizePartialEta) cRow.etaP = (ssC + ssE) > EPS ? ssC / (ssC + ssE) : 0;
+              if (opts.observedPower) cRow.power = computeObservedPower(fVal, dfContrast, dfError, alpha);
+              cuRows.push(cRow);
+
+              const eRow = { source: "Error", ss: ssE, df: dfError, ms: msE, f: null, p: null };
+              if (isMultivariate) eRow.dv = "";
+              if (opts.effectSizePartialEta) eRow.etaP = null;
+              if (opts.observedPower) eRow.power = null;
+              cuRows.push(eRow);
+            }
+
+            const cuCols = [];
+            if (isMultivariate) cuCols.push({ key: "dv", label: "Dependent Variable", align: "left", format: "text" });
+            cuCols.push(
+              { key: "source", label: "Source", align: "left", format: "text" },
+              { key: "ss", label: "Sum of Squares", align: "right", format: "number", decimals: 3 },
+              { key: "df", label: "df", align: "right", format: "integer" },
+              { key: "ms", label: "Mean Square", align: "right", format: "number", decimals: 3 },
+              { key: "f", label: "F", align: "right", format: "number", decimals: 3 },
+              { key: "p", label: "p", align: "right", format: "pvalue", decimals: 3 }
+            );
+            if (opts.effectSizePartialEta) cuCols.push({ key: "etaP", label: "Partial η²", align: "right", format: "number", decimals: 3 });
+            if (opts.observedPower) cuCols.push({ key: "power", label: "Observed Power", align: "right", format: "number", decimals: 3 });
+
+            blocks.push({
+              id: `tbl_contrast_uni_${f}`,
+              type: "table",
+              title: `Contrast Univariate Test Results — ${fInfo.name}`,
+              columns: cuCols,
+              rows: cuRows,
+              footnotes: opts.observedPower ? [`Note. Observed power computed using alpha = ${alpha.toFixed(3)}.`] : []
+            });
+          } else {
+            blocks.push({
+              id: `notice_contrast_sing_${f}`,
+              type: "notice",
+              level: "warning",
+              message: `Omnibus contrast test for "${fInfo.name}" could not be computed because the contrast covariance matrix is singular (empty design cells).`
+            });
+          }
+        }
+      } else {
+        blocks.push({
+          id: "notice_contrast_na",
+          type: "notice",
+          level: "info",
+          message: "Factor contrasts require at least one Fixed Factor."
+        });
+      }
+    }
+
+    // ------------------------------------------------------------------------
+    // 11. ESTIMATED MARGINAL MEANS (GRAND, MAIN FACTORS, & 2-WAY INTERACTIONS)
     // ------------------------------------------------------------------------
     if (opts.emmeans) {
-      const pCols = design.X[0].length;
       const covNote = hasCovariates
         ? `Note. Covariates evaluated at: ${covVars.map((cv, i) => `${cv} = ${covMeans[i].toFixed(3)}`).join(", ")}.`
         : "Note. Unweighted marginal means estimated from the fitted GLM.";
@@ -1359,7 +1681,6 @@ export default {
           footnotes: [covNote]
         });
 
-        // 2-way Interaction EMMeans tables (matching SPSS /EMMEANS=TABLES(F1*F2))
         if (includeInteractions && factorsMeta.length >= 2) {
           for (let fA = 0; fA < factorsMeta.length; fA++) {
             for (let fB = fA + 1; fB < factorsMeta.length; fB++) {
@@ -1410,7 +1731,7 @@ export default {
     }
 
     // ------------------------------------------------------------------------
-    // 11. POST-HOC MULTIPLE COMPARISONS (SPSS OBSERVED/WLS & JASP EMM MODES)
+    // 12. POST-HOC MULTIPLE COMPARISONS (SPSS OBSERVED/WLS & JASP EMM MODES)
     // ------------------------------------------------------------------------
     if (opts.runPostHoc && hasFactors) {
       const selectedMethods = [];
@@ -1423,9 +1744,6 @@ export default {
       if (opts.phGamesHowell) selectedMethods.push("Games-Howell");
 
       if (selectedMethods.length > 0) {
-        const pCols = design.X[0].length;
-        // SPSS /POSTHOC uses observed (or WLS-weighted) group means & MSE*(1/Wi + 1/Wj) when no covariates exist.
-        // When covariates are present (ANCOVA/MANCOVA) or user selects EMMeans basis, EMMeans contrasts are used.
         const useObservedBasis = (opts.postHocBasis !== "emmeans") && !hasCovariates;
 
         for (let yIdx = 0; yIdx < yVars.length; yIdx++) {
@@ -1637,9 +1955,8 @@ export default {
     }
 
     // ------------------------------------------------------------------------
-    // 12. PLOTS
+    // 13. PLOTS
     // ------------------------------------------------------------------------
-    const pCols = design.X[0].length;
     for (let yIdx = 0; yIdx < yVars.length; yIdx++) {
       const yName = yVars[yIdx];
       const msError = fullFit.E[yIdx][yIdx] / fullFit.dfError;
