@@ -30,7 +30,7 @@ class WebRRuntime {
 
     for (const pkg of requiredPackages) {
       if (this._installedPackages.has(pkg)) continue;
-      onProgress(`Memuat paket R-WASM: ${pkg}...`);
+      onProgress(`Loading R-WASM package: ${pkg}...`);
       await this._instance.installPackages([pkg]);
       this._installedPackages.add(pkg);
     }
@@ -39,7 +39,7 @@ class WebRRuntime {
   }
 
   async _boot(onProgress) {
-    onProgress("Menyiapkan mesin WebR (PostMessage, hanya sekali per sesi)...");
+    onProgress("Initializing WebR engine (PostMessage, once per session)");
     const mjsUrl = this._customConfig?.webrMjsUrl || DEFAULT_WEBR_URL;
     const mod = await import(mjsUrl);
     const { WebR, ChannelType } = mod;
