@@ -1,8 +1,9 @@
 /**
  * js/modules/hypothesis/rmCore.js
  * Repeated Measures GLM Math Engine:
- * - Orthonormal Polynomial Contrasts & Kronecker Products (1 or 2 Within Factors)
- * - Doubly Multivariate Transformation (I_M kron M_w)
+ * - Orthonormal Polynomial Contrasts & SPSS Raw Contrasts (Difference, Helmert, Repeated, Simple)
+ * - Kronecker Products (1 or 2 Within Factors) & Doubly Multivariate Transformation
+ * - Averaged Multivariate SSCP for Within-Subjects Effects (RM-MANOVA / RM-MANCOVA)
  * - Exact Mauchly's Test of Sphericity, Greenhouse-Geisser, Huynh-Feldt (SPSS), Lower-Bound
  * - Friedman Non-Parametric Test (with ties), Kendall's W, and Conover Pairwise Comparisons
  */
@@ -26,7 +27,8 @@ export function polyDegreeLabel(deg) {
 
 /**
  * Builds K x (K - 1) orthonormal polynomial contrast matrix M (M^T M = I, M^T 1 = 0).
- * Column j (0-indexed) corresponds to polynomial degree j + 1 (Linear, Quadratic, ...).
+ * Always used as the orthonormal basis for Mauchly's Test, Univariate Within SS,
+ * and Multivariate Within Tests (invariant across any orthonormal basis).
  */
 export function buildOrthoPolyMatrix(k) {
   const meanT = (k + 1) / 2;
@@ -55,10 +57,78 @@ export function buildOrthoPolyMatrix(k) {
     cols.push(v);
   }
 
-  // Return K x (k - 1) row-major matrix
   return Array.from({ length: k }, (_, r) =>
     Array.from({ length: k - 1 }, (_, c) => cols[c][r])
   );
+}
+
+/**
+ * Builds K x (K - 1) SPSS-exact contrast matrix & labels for Tests of Within-Subjects Contrasts.
+ * Supported types: "polynomial" | "difference" | "helmert" | "repeated" | "simple_last" | "simple_first"
+ */
+export function buildSPSSContrastMatrix(k, contrastType = "polynomial") {
+  if (contrastType === "polynomial") {
+    return {
+      M: buildOrthoPolyMatrix(k),
+      labels: Array.from({ length: k - 1 }, (_, j) => polyDegreeLabel(j + 1))
+    };
+  }
+
+  const cols = [];
+  const labels = [];
+
+  if (contrastType === "difference") {
+    // Reverse Helmert: Level j vs mean of previous levels (SPSS Difference contrast)
+    for (let j = 1; j < k; j++) {
+      const v = new Array(k).fill(0);
+      for (let i = 0; i < j; i++) v[i] = -1 / j;
+      v[j] = 1;
+      cols.push(v);
+      labels.push(j === 1 ? "Level 2 vs. Level 1" : `Level ${j + 1} vs. Previous`);
+    }
+  } else if (contrastType === "helmert") {
+    // SPSS Helmert: Level j vs mean of later levels
+    for (let j = 0; j < k - 1; j++) {
+      const v = new Array(k).fill(0);
+      v[j] = 1;
+      const rem = k - 1 - j;
+      for (let i = j + 1; i < k; i++) v[i] = -1 / rem;
+      cols.push(v);
+      labels.push(j === k - 2 ? `Level ${j + 1} vs. Level ${k}` : `Level ${j + 1} vs. Later`);
+    }
+  } else if (contrastType === "repeated") {
+    // SPSS Repeated: adjacent levels (Level 1 vs. Level 2, Level 2 vs. Level 3, ...)
+    for (let j = 0; j < k - 1; j++) {
+      const v = new Array(k).fill(0);
+      v[j] = 1;
+      v[j + 1] = -1;
+      cols.push(v);
+      labels.push(`Level ${j + 1} vs. Level ${j + 2}`);
+    }
+  } else if (contrastType === "simple_first") {
+    // SPSS Simple (First): Level j vs Level 1
+    for (let j = 1; j < k; j++) {
+      const v = new Array(k).fill(0);
+      v[0] = -1;
+      v[j] = 1;
+      cols.push(v);
+      labels.push(`Level ${j + 1} vs. Level 1`);
+    }
+  } else {
+    // SPSS Simple (Last): Level j vs Level k
+    for (let j = 0; j < k - 1; j++) {
+      const v = new Array(k).fill(0);
+      v[j] = 1;
+      v[k - 1] = -1;
+      cols.push(v);
+      labels.push(`Level ${j + 1} vs. Level ${k}`);
+    }
+  }
+
+  const M = Array.from({ length: k }, (_, r) =>
+    Array.from({ length: k - 1 }, (_, c) => cols[c][r])
+  );
+  return { M, labels };
 }
 
 /**
@@ -118,13 +188,41 @@ export function quadForm(v, A) {
 }
 
 /**
- * Extracts K x K submatrix corresponding to Measure mIdx from a (M*K) x (M*K) SSCP matrix.
+ * Extracts K x K block (mA, mB) from an (M*K) x (M*K) SSCP matrix.
+ */
+export function extractMeasureCrossBlock(mat, mA, mB, K) {
+  const offA = mA * K;
+  const offB = mB * K;
+  return Array.from({ length: K }, (_, r) =>
+    Array.from({ length: K }, (_, c) => mat[offA + r][offB + c])
+  );
+}
+
+/**
+ * Extracts K x K diagonal block for Measure mIdx.
  */
 export function extractMeasureBlock(mat, mIdx, K) {
-  const offset = mIdx * K;
-  return Array.from({ length: K }, (_, r) =>
-    Array.from({ length: K }, (_, c) => mat[offset + r][offset + c])
-  );
+  return extractMeasureCrossBlock(mat, mIdx, mIdx, K);
+}
+
+/**
+ * Computes the M x M Averaged Multivariate SSCP matrix for Within-Subjects Effects
+ * matching IBM SPSS "Tests of Within-Subjects Effects -> Multivariate":
+ * Entry (a, b) = trace(M_w^T * Mat_{a,b} * M_w), where M_w is K x d orthonormal.
+ */
+export function computeAveragedMultivariateSSCP(mat, M_w, nMeasures, K) {
+  const Mt = transpose(M_w);
+  const out = Array.from({ length: nMeasures }, () => new Array(nMeasures).fill(0));
+  for (let a = 0; a < nMeasures; a++) {
+    for (let b = a; b < nMeasures; b++) {
+      const blk = extractMeasureCrossBlock(mat, a, b, K);
+      const prod = matMul(matMul(Mt, blk), M_w);
+      const val = trace(prod);
+      out[a][b] = val;
+      out[b][a] = val;
+    }
+  }
+  return out;
 }
 
 /**
@@ -139,16 +237,18 @@ export function buildDoublyMultivariateM(M_w, nMeasures) {
 }
 
 /**
- * Builds full Within-Subjects orthonormal contrast structure for 1 or 2 Within Factors.
- * wsFactors: [{ name, levels: [lbl1, lbl2, ...] }]
+ * Builds full Within-Subjects structure for 1 or 2 Within Factors:
+ * - `M`: orthonormal contrast matrix (for Mauchly, Univariate, & Multivariate tests)
+ * - `M_contrast` & `contrastLabels`: SPSS contrast matrix for Tests of Within-Subjects Contrasts
+ * - `betweenM`: orthonormal 1/sqrt(K) averaging column
  */
-export function buildWithinStructure(wsFactors) {
+export function buildWithinStructure(wsFactors, contrastType = "polynomial") {
   if (wsFactors.length === 1) {
     const f1 = wsFactors[0];
     const k1 = f1.levels.length;
     const m0 = Array.from({ length: k1 }, () => [1 / Math.sqrt(k1)]);
     const M1 = buildOrthoPolyMatrix(k1);
-    const polyNames1 = Array.from({ length: k1 - 1 }, (_, j) => polyDegreeLabel(j + 1));
+    const c1 = buildSPSSContrastMatrix(k1, contrastType);
 
     return {
       K: k1,
@@ -160,7 +260,8 @@ export function buildWithinStructure(wsFactors) {
           factorIndices: [0],
           df: k1 - 1,
           M: M1,
-          contrastLabels: polyNames1
+          M_contrast: c1.M,
+          contrastLabels: c1.labels
         }
       ]
     };
@@ -174,15 +275,21 @@ export function buildWithinStructure(wsFactors) {
 
   const m01 = Array.from({ length: k1 }, () => [1 / Math.sqrt(k1)]);
   const m02 = Array.from({ length: k2 }, () => [1 / Math.sqrt(k2)]);
+  const avg1 = Array.from({ length: k1 }, () => [1 / k1]);
+  const avg2 = Array.from({ length: k2 }, () => [1 / k2]);
+
   const M1 = buildOrthoPolyMatrix(k1);
   const M2 = buildOrthoPolyMatrix(k2);
+  const c1 = buildSPSSContrastMatrix(k1, contrastType);
+  const c2 = buildSPSSContrastMatrix(k2, contrastType);
 
-  const poly1 = Array.from({ length: k1 - 1 }, (_, j) => polyDegreeLabel(j + 1));
-  const poly2 = Array.from({ length: k2 - 1 }, (_, j) => polyDegreeLabel(j + 1));
-  const poly12 = [];
-  for (let i = 0; i < poly1.length; i++) {
-    for (let j = 0; j < poly2.length; j++) {
-      poly12.push(`${poly1[i]} * ${poly2[j]}`);
+  const avgScale1 = contrastType === "polynomial" ? m01 : avg1;
+  const avgScale2 = contrastType === "polynomial" ? m02 : avg2;
+
+  const c12Labels = [];
+  for (let i = 0; i < c1.labels.length; i++) {
+    for (let j = 0; j < c2.labels.length; j++) {
+      c12Labels.push(`${c1.labels[i]} * ${c2.labels[j]}`);
     }
   }
 
@@ -196,7 +303,8 @@ export function buildWithinStructure(wsFactors) {
         factorIndices: [0],
         df: k1 - 1,
         M: kronecker(M1, m02),
-        contrastLabels: poly1
+        M_contrast: kronecker(c1.M, avgScale2),
+        contrastLabels: c1.labels
       },
       {
         id: "ws_1",
@@ -204,7 +312,8 @@ export function buildWithinStructure(wsFactors) {
         factorIndices: [1],
         df: k2 - 1,
         M: kronecker(m01, M2),
-        contrastLabels: poly2
+        M_contrast: kronecker(avgScale1, c2.M),
+        contrastLabels: c2.labels
       },
       {
         id: "ws_0_1",
@@ -212,7 +321,8 @@ export function buildWithinStructure(wsFactors) {
         factorIndices: [0, 1],
         df: (k1 - 1) * (k2 - 1),
         M: kronecker(M1, M2),
-        contrastLabels: poly12
+        M_contrast: kronecker(c1.M, c2.M),
+        contrastLabels: c12Labels
       }
     ]
   };
@@ -220,7 +330,6 @@ export function buildWithinStructure(wsFactors) {
 
 /**
  * Exact Mauchly's Test of Sphericity & Epsilon Corrections (IBM SPSS GLM specification).
- * S_E = M_w^T * E * M_w (d x d), dfE = N - rank(X), nEff = sum of weights (or N).
  */
 export function computeMauchlyAndEpsilons(S_E, dfE, nEff) {
   const d = S_E.length;
@@ -247,7 +356,6 @@ export function computeMauchlyAndEpsilons(S_E, dfE, nEff) {
     ? Math.min(1.0, Math.max(epsLB, (trS * trS) / (d * trS2)))
     : 1.0;
 
-  // IBM SPSS GLM Repeated Measures Huynh-Feldt (1976) formula
   const hfDenom = d * (dfE - d * epsGG);
   let epsHF = 1.0;
   if (hfDenom > EPS) {
@@ -258,15 +366,7 @@ export function computeMauchlyAndEpsilons(S_E, dfE, nEff) {
   const logDetS = logDetSPD(S_E);
   const mDf = (d * (d + 1)) / 2 - 1;
   if (logDetS === null || trS <= EPS) {
-    return {
-      W: 0.0,
-      chi2: null,
-      df: mDf,
-      p: null,
-      epsGG,
-      epsHF,
-      epsLB
-    };
+    return { W: 0.0, chi2: null, df: mDf, p: null, epsGG, epsHF, epsLB };
   }
 
   const logW = Math.min(0, logDetS - d * Math.log(trS / d));
@@ -281,7 +381,6 @@ export function computeMauchlyAndEpsilons(S_E, dfE, nEff) {
 /**
  * Non-Parametric Friedman Test (with tie adjustment), Kendall's W,
  * and Conover's Post-Hoc Pairwise Comparisons (matching JASP).
- * Ysub: N x K matrix for a single measure.
  */
 export function computeFriedmanTest(Ysub, levelLabels) {
   const n = Ysub.length;
@@ -320,7 +419,6 @@ export function computeFriedmanTest(Ysub, levelLabels) {
   const p = chiSquarePValue(Math.max(0, chi2), df);
   const kendallW = Math.min(1, Math.max(0, chi2 / (n * (k - 1))));
 
-  // Conover's Post-Hoc (JASP standard)
   const A2 = sumRankSq;
   const B2 = rankSums.reduce((acc, rs) => acc + rs * rs, 0) / n;
   const dfConover = (n - 1) * (k - 1);
@@ -348,7 +446,6 @@ export function computeFriedmanTest(Ysub, levelLabels) {
     }
   }
 
-  // Holm step-down
   const order = pairs.map((pr, idx) => ({ idx, p: pr.pRaw })).sort((a, b) => a.p - b.p);
   let runningMax = 0;
   for (let rIdx = 0; rIdx < order.length; rIdx++) {
