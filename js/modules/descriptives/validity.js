@@ -23,8 +23,57 @@ import {
 } from "../../core/math/distributions.js";
 
 /* ============================================================================
- * INTERNAL MATH & STATISTICAL HELPERS
+ * INTERNAL MATH, DATA & STATISTICAL HELPERS
  * ========================================================================== */
+
+function getSingleSlot(slots, key) {
+  const val = slots?.[key];
+  if (Array.isArray(val)) return val.length > 0 ? val[0] : null;
+  return val || null;
+}
+
+/**
+ * Extract listwise-complete numeric matrix (items + optional criterion)
+ * and safely align optional grouping column (supports both numeric & string).
+ */
+function buildListwiseDataset(dataContext, items, criterionVar, groupVar) {
+  const numericVars = [...items];
+  const hasCriterion = Boolean(criterionVar);
+  if (hasCriterion) numericVars.push(criterionVar);
+
+  const mat = dataContext.getMatrix(numericVars, { missing: "listwise" });
+  if (!groupVar) {
+    return {
+      rows: mat.rows,
+      groupValues: null,
+      nUsed: mat.nUsed,
+      nExcluded: mat.nExcluded
+    };
+  }
+
+  const grpCol = dataContext.getColumn(groupVar);
+  const keptRows = [];
+  const keptGroups = [];
+  let extraExcluded = 0;
+
+  for (let i = 0; i < mat.rows.length; i++) {
+    const origIdx = mat.usedIndices[i];
+    const gVal = grpCol ? grpCol[origIdx] : null;
+    if (gVal === null || gVal === undefined || gVal === "") {
+      extraExcluded++;
+      continue;
+    }
+    keptRows.push(mat.rows[i]);
+    keptGroups.push(gVal);
+  }
+
+  return {
+    rows: keptRows,
+    groupValues: keptGroups,
+    nUsed: keptRows.length,
+    nExcluded: mat.nExcluded + extraExcluded
+  };
+}
 
 function sum(arr) {
   let s = 0;
@@ -46,10 +95,6 @@ function varianceSample(arr) {
     ss += d * d;
   }
   return ss / (n - 1);
-}
-
-function stdDevSample(arr) {
-  return Math.sqrt(Math.max(0, varianceSample(arr)));
 }
 
 function minVal(arr) {
@@ -217,12 +262,10 @@ function safeLogDetPosDef(mat) {
 }
 
 /**
- * Dominant Eigenpair via Power Iteration (O(k^2), fast even for k = 100)
- * Applies shift if needed to ensure convergence to the largest positive eigenvalue.
+ * Dominant Eigenpair via Power Iteration (O(k^2))
  */
 function dominantEigenpair(M, maxIter = 200, tol = 1e-9) {
   const k = M.length;
-  // Estimate spectral shift for guaranteed positive dominance
   let shift = 0;
   for (let i = 0; i < k; i++) {
     let rowAbs = 0;
@@ -231,7 +274,6 @@ function dominantEigenpair(M, maxIter = 200, tol = 1e-9) {
   }
   if (shift <= 1e-15) return { eigenvalue: 0, eigenvector: new Array(k).fill(0) };
 
-  // Deterministic initialization based on column sums + slight asymmetry
   let v = new Array(k);
   let norm = 0;
   for (let i = 0; i < k; i++) {
@@ -243,7 +285,6 @@ function dominantEigenpair(M, maxIter = 200, tol = 1e-9) {
   norm = Math.sqrt(norm) || 1;
   for (let i = 0; i < k; i++) v[i] /= norm;
 
-  let lambdaShifted = 0;
   for (let iter = 0; iter < maxIter; iter++) {
     const w = new Array(k).fill(0);
     for (let i = 0; i < k; i++) {
@@ -263,18 +304,15 @@ function dominantEigenpair(M, maxIter = 200, tol = 1e-9) {
       diff += Math.abs(next - v[i]);
       v[i] = next;
     }
-    lambdaShifted = wNorm;
     if (diff < tol) break;
   }
 
-  // Exact Rayleigh quotient on original matrix M
   let num = 0;
   for (let i = 0; i < k; i++) {
     let mv = 0;
     for (let j = 0; j < k; j++) mv += M[i][j] * v[j];
     num += v[i] * mv;
   }
-  // Orient eigenvector so sum of elements is non-negative
   if (sum(v) < 0) {
     for (let i = 0; i < k; i++) v[i] = -v[i];
   }
@@ -283,13 +321,11 @@ function dominantEigenpair(M, maxIter = 200, tol = 1e-9) {
 
 /**
  * 1-Factor Principal Axis Factoring (PAF) on correlation matrix R
- * Returns standardized loadings, communalities, McDonald's Omega, CR, AVE
  */
 function computeOneFactorModel(corr, sds, invCorr) {
   const k = corr.length;
   if (k < 2) return null;
 
-  // First PCA eigenvalue (unreduced R) for variance explained
   const pca1 = dominantEigenpair(corr);
   const pcaEigen1 = Math.max(0, pca1.eigenvalue);
   const pcaVarExplainedPct = (pcaEigen1 / k) * 100;
@@ -312,7 +348,6 @@ function computeOneFactorModel(corr, sds, invCorr) {
       };
     }
   } else {
-    // Initialize communalities with SMC (or max |r_ij| fallback)
     let h2 = new Array(k);
     for (let i = 0; i < k; i++) {
       if (invCorr && invCorr[i][i] > 1e-12) {
@@ -453,9 +488,6 @@ function spearmanBrownCoefficients(r, k1, k2) {
   return { equal, unequal };
 }
 
-/**
- * Check strictly binary {0, 1} across all item columns
- */
 function isStrictlyBinary01(cols) {
   let hasZero = false;
   let hasOne = false;
@@ -471,9 +503,6 @@ function isStrictlyBinary01(cols) {
   return hasZero && hasOne;
 }
 
-/**
- * KMO & Bartlett's Test of Sphericity
- */
 function computeKmoBartlett(corr, invCorr, n) {
   const k = corr.length;
   let kmoOverall = null;
@@ -520,10 +549,6 @@ function computeKmoBartlett(corr, invCorr, n) {
  * INTER-RATER RELIABILITY & AGREEMENT ENGINE (ICC, KAPPA, KENDALL'S W)
  * ========================================================================== */
 
-/**
- * Intraclass Correlation Coefficient (SPSS / McGraw & Wong 1996 Exact)
- * rows = subjects (n), cols = raters (k)
- */
 function computeICC(rows, model, type, ciLevel) {
   const n = rows.length;
   const k = rows[0].length;
@@ -589,18 +614,23 @@ function computeICC(rows, model, type, ciLevel) {
     if (msW > 1e-15) {
       fVal = msR / msW;
       pVal = fPValue(fVal, df1, df2);
-      const fCritU = fQuantile(1 - tail, df1, df2);
-      const fCritL = fQuantile(1 - tail, df2, df1);
-      const fl = fVal / fCritU;
-      const fu = fVal * fCritL;
-      singleCI = {
-        lower: (fl - 1) / (fl + k - 1),
-        upper: (fu - 1) / (fu + k - 1)
-      };
-      avgCI = {
-        lower: fl > 1e-15 ? 1 - 1 / fl : null,
-        upper: fu > 1e-15 ? 1 - 1 / fu : null
-      };
+      try {
+        const fCritU = fQuantile(1 - tail, df1, df2);
+        const fCritL = fQuantile(1 - tail, df2, df1);
+        const fl = fVal / fCritU;
+        const fu = fVal * fCritL;
+        singleCI = {
+          lower: (fl - 1) / (fl + k - 1),
+          upper: (fu - 1) / (fu + k - 1)
+        };
+        avgCI = {
+          lower: fl > 1e-15 ? 1 - 1 / fl : null,
+          upper: fu > 1e-15 ? 1 - 1 / fu : null
+        };
+      } catch {
+        singleCI = { lower: null, upper: null };
+        avgCI = { lower: null, upper: null };
+      }
     } else if (msR > 1e-15) {
       single = 1;
       average = 1;
@@ -615,18 +645,23 @@ function computeICC(rows, model, type, ciLevel) {
     if (msE > 1e-15) {
       fVal = msR / msE;
       pVal = fPValue(fVal, df1, df2);
-      const fCritU = fQuantile(1 - tail, df1, df2);
-      const fCritL = fQuantile(1 - tail, df2, df1);
-      const fl = fVal / fCritU;
-      const fu = fVal * fCritL;
-      singleCI = {
-        lower: (fl - 1) / (fl + k - 1),
-        upper: (fu - 1) / (fu + k - 1)
-      };
-      avgCI = {
-        lower: fl > 1e-15 ? 1 - 1 / fl : null,
-        upper: fu > 1e-15 ? 1 - 1 / fu : null
-      };
+      try {
+        const fCritU = fQuantile(1 - tail, df1, df2);
+        const fCritL = fQuantile(1 - tail, df2, df1);
+        const fl = fVal / fCritU;
+        const fu = fVal * fCritL;
+        singleCI = {
+          lower: (fl - 1) / (fl + k - 1),
+          upper: (fu - 1) / (fu + k - 1)
+        };
+        avgCI = {
+          lower: fl > 1e-15 ? 1 - 1 / fl : null,
+          upper: fu > 1e-15 ? 1 - 1 / fu : null
+        };
+      } catch {
+        singleCI = { lower: null, upper: null };
+        avgCI = { lower: null, upper: null };
+      }
     } else if (msR > 1e-15) {
       single = 1;
       average = 1;
@@ -644,7 +679,6 @@ function computeICC(rows, model, type, ciLevel) {
       fVal = msR / msE;
       pVal = fPValue(fVal, df1, df2);
 
-      // Satterthwaite CI for Single ICC(A,1)
       if (single !== null && single < 1 - 1e-9 && single > -1 + 1e-9) {
         const a = (k * single) / (n * (1 - single));
         const b = 1 + (k * single * (n - 1)) / (n * (1 - single));
@@ -652,18 +686,21 @@ function computeICC(rows, model, type, ciLevel) {
         const denV = Math.pow(a * msC, 2) / dfC + Math.pow(b * msE, 2) / dfE;
         const v = denV > 1e-15 ? Math.max(1, numV / denV) : dfE;
         if (Number.isFinite(v)) {
-          const f1 = fQuantile(1 - tail, n - 1, v);
-          const f2 = fQuantile(1 - tail, v, n - 1);
-          const lDen = f1 * (k * msC + (k * n - k - n) * msE) + n * msR;
-          const uDen = k * msC + (k * n - k - n) * msE + n * f2 * msR;
-          singleCI = {
-            lower: Math.abs(lDen) > 1e-15 ? (n * (msR - f1 * msE)) / lDen : null,
-            upper: Math.abs(uDen) > 1e-15 ? (n * (f2 * msR - msE)) / uDen : null
-          };
+          try {
+            const f1 = fQuantile(1 - tail, n - 1, v);
+            const f2 = fQuantile(1 - tail, v, n - 1);
+            const lDen = f1 * (k * msC + (k * n - k - n) * msE) + n * msR;
+            const uDen = k * msC + (k * n - k - n) * msE + n * f2 * msR;
+            singleCI = {
+              lower: Math.abs(lDen) > 1e-15 ? (n * (msR - f1 * msE)) / lDen : null,
+              upper: Math.abs(uDen) > 1e-15 ? (n * (f2 * msR - msE)) / uDen : null
+            };
+          } catch {
+            singleCI = { lower: null, upper: null };
+          }
         }
       }
 
-      // Satterthwaite CI for Average ICC(A,k)
       if (average !== null && average < 1 - 1e-9 && average > -1 + 1e-9) {
         const c = average / (n * (1 - average));
         const d = 1 + (average * (n - 1)) / (n * (1 - average));
@@ -671,14 +708,18 @@ function computeICC(rows, model, type, ciLevel) {
         const denVk = Math.pow(c * msC, 2) / dfC + Math.pow(d * msE, 2) / dfE;
         const vk = denVk > 1e-15 ? Math.max(1, numVk / denVk) : dfE;
         if (Number.isFinite(vk)) {
-          const f1k = fQuantile(1 - tail, n - 1, vk);
-          const f2k = fQuantile(1 - tail, vk, n - 1);
-          const lDenK = f1k * (msC - msE) + n * msR;
-          const uDenK = (msC - msE) + n * f2k * msR;
-          avgCI = {
-            lower: Math.abs(lDenK) > 1e-15 ? (n * (msR - f1k * msE)) / lDenK : null,
-            upper: Math.abs(uDenK) > 1e-15 ? (n * (f2k * msR - msE)) / uDenK : null
-          };
+          try {
+            const f1k = fQuantile(1 - tail, n - 1, vk);
+            const f2k = fQuantile(1 - tail, vk, n - 1);
+            const lDenK = f1k * (msC - msE) + n * msR;
+            const uDenK = (msC - msE) + n * f2k * msR;
+            avgCI = {
+              lower: Math.abs(lDenK) > 1e-15 ? (n * (msR - f1k * msE)) / lDenK : null,
+              upper: Math.abs(uDenK) > 1e-15 ? (n * (f2k * msR - msE)) / uDenK : null
+            };
+          } catch {
+            avgCI = { lower: null, upper: null };
+          }
         }
       }
     } else if (msR > 1e-15 && msC <= 1e-15) {
@@ -688,23 +729,9 @@ function computeICC(rows, model, type, ciLevel) {
     }
   }
 
-  return {
-    single,
-    average,
-    singleCI,
-    avgCI,
-    fVal,
-    df1,
-    df2,
-    pVal,
-    anova: { ssR, dfR, msR, ssC, dfC, msC, ssE, dfE, msE, ssW, dfW, msW }
-  };
+  return { single, average, singleCI, avgCI, fVal, df1, df2, pVal };
 }
 
-/**
- * Cohen's Kappa (Unweighted, Linear Weighted, Quadratic Weighted) for 2 Raters
- * Exact Asymptotic SE (Fleiss, Cohen, & Everitt, 1969)
- */
 function computePairwiseKappa(r1, r2, categories, weightType, ciLevel) {
   const n = r1.length;
   const q = categories.length;
@@ -758,7 +785,6 @@ function computePairwiseKappa(r1, r2, categories, weightType, ciLevel) {
 
   const kappa = (po - pe) / denom;
 
-  // Weighted marginals w_i. and w_.j
   const wRow = new Array(q).fill(0);
   const wCol = new Array(q).fill(0);
   for (let i = 0; i < q; i++) {
@@ -803,9 +829,6 @@ function computePairwiseKappa(r1, r2, categories, weightType, ciLevel) {
   };
 }
 
-/**
- * Fleiss' Multirater Kappa (SPSS Exact Variance under H0: Fleiss, Levin, & Paik, 2003)
- */
 function computeFleissKappa(rows, categories, ciLevel) {
   const n = rows.length;
   const k = rows[0].length;
@@ -866,10 +889,6 @@ function computeFleissKappa(rows, categories, ciLevel) {
   };
 }
 
-/**
- * Kendall's Coefficient of Concordance (W) for Inter-Rater Agreement
- * Columns = Raters (k), Rows = Subjects (n), with exact tie correction
- */
 function computeKendallW(cols) {
   const k = cols.length;
   const n = cols[0].length;
@@ -903,11 +922,10 @@ function computeKendallW(cols) {
 }
 
 /* ============================================================================
- * EXPERT CONTENT VALIDITY ENGINE (AIKEN'S V, I-CVI, S-CVI, MODIFIED KAPPA, CVR)
+ * EXPERT CONTENT VALIDITY ENGINE
  * ========================================================================== */
 
 function binomialProbHalf(k, a) {
-  // P(X = a) for Binomial(k, 0.5) using logGamma for overflow safety
   const logComb = logGamma(k + 1) - logGamma(a + 1) - logGamma(k - a + 1);
   return Math.exp(logComb - k * Math.LN2);
 }
@@ -965,7 +983,7 @@ function computeContentValidity(rows, scaleMin, scaleMax, cutoff) {
 }
 
 /* ============================================================================
- * SVG CHART GENERATORS (NATIVE ZERO-DEPENDENCY VECTOR GRAPHICS)
+ * SVG CHART GENERATOR
  * ========================================================================== */
 
 function escapeXml(str) {
@@ -981,15 +999,14 @@ function renderItemTotalSVG(items, rCrit, titleSuffix = "") {
   const count = items.length;
   const rowH = 24;
   const padTop = 38;
-  const padBottom = 42;
+  const padBottom = 56;
   const padLeft = 140;
   const padRight = 58;
   const width = 620;
-  const height = Math.max(190, padTop + padBottom + count * rowH);
+  const height = Math.max(204, padTop + padBottom + count * rowH);
   const plotW = width - padLeft - padRight;
   const plotH = count * rowH;
 
-  // Determine x range: always covers [0, 1], expands to negative if needed
   let minR = 0;
   for (const it of items) {
     if (it.citc !== null && it.citc < minR) minR = it.citc;
@@ -1005,7 +1022,6 @@ function renderItemTotalSVG(items, rCrit, titleSuffix = "") {
   let svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${width} ${height}" width="100%" style="max-width:${width}px;font-family:'Segoe UI',Arial,sans-serif;background:#ffffff;">`;
   svg += `<text x="${width / 2}" y="20" text-anchor="middle" font-size="12.5" font-weight="600" fill="#0f172a">Corrected Item-Total Correlation${escapeXml(titleSuffix)}</text>`;
 
-  // Grid lines
   const ticks = [];
   for (let t = Math.ceil(xMin * 5) / 5; t <= 1.001; t += 0.2) {
     ticks.push(Math.round(t * 10) / 10);
@@ -1013,23 +1029,19 @@ function renderItemTotalSVG(items, rCrit, titleSuffix = "") {
   for (const t of ticks) {
     const tx = xScale(t);
     svg += `<line x1="${tx.toFixed(1)}" y1="${padTop}" x2="${tx.toFixed(1)}" y2="${padTop + plotH}" stroke="#e2e8f0" stroke-width="1"/>`;
-    svg += `<text x="${tx.toFixed(1)}" y="${padTop + plotH + 16}" text-anchor="middle" font-size="10" fill="#475569">${t.toFixed(1)}</text>`;
+    svg += `<text x="${tx.toFixed(1)}" y="${padTop + plotH + 15}" text-anchor="middle" font-size="10" fill="#475569">${t.toFixed(1)}</text>`;
   }
 
-  // Zero axis
   svg += `<line x1="${x0.toFixed(1)}" y1="${padTop}" x2="${x0.toFixed(1)}" y2="${padTop + plotH}" stroke="#64748b" stroke-width="1.2"/>`;
 
-  // Reference line r = 0.30
   svg += `<line x1="${xRef03.toFixed(1)}" y1="${padTop}" x2="${xRef03.toFixed(1)}" y2="${padTop + plotH}" stroke="#d97706" stroke-width="1.2" stroke-dasharray="4,3"/>`;
   svg += `<text x="${xRef03.toFixed(1)}" y="${padTop - 5}" text-anchor="middle" font-size="9.5" fill="#b45309">r = 0.30</text>`;
 
-  // Critical r line
   if (xCrit !== null) {
     svg += `<line x1="${xCrit.toFixed(1)}" y1="${padTop}" x2="${xCrit.toFixed(1)}" y2="${padTop + plotH}" stroke="#dc2626" stroke-width="1.2" stroke-dasharray="2,2"/>`;
     svg += `<text x="${xCrit.toFixed(1)}" y="${padTop + plotH + 30}" text-anchor="middle" font-size="9.5" fill="#b91c1c">r_crit = ${rCrit.toFixed(3)}</text>`;
   }
 
-  // Lollipop stems & dots
   for (let i = 0; i < count; i++) {
     const it = items[i];
     const cy = padTop + i * rowH + rowH / 2;
@@ -1049,7 +1061,7 @@ function renderItemTotalSVG(items, rCrit, titleSuffix = "") {
     }
   }
 
-  svg += `<text x="${padLeft + plotW / 2}" y="${height - 6}" text-anchor="middle" font-size="10.5" fill="#334155">Corrected Item-Total Correlation (r)</text>`;
+  svg += `<text x="${padLeft + plotW / 2}" y="${height - 8}" text-anchor="middle" font-size="10.5" fill="#334155">Corrected Item-Total Correlation (r)</text>`;
   svg += `</svg>`;
   return svg;
 }
@@ -1065,7 +1077,7 @@ export default {
     category: "descriptives",
     engine: "js-sync",
     requiresData: true,
-    version: "2.0.0",
+    version: "2.1.0",
     customPanel: false
   },
 
@@ -1111,7 +1123,7 @@ export default {
           label: "Split-half method",
           default: "first-second",
           dependsOn: "splitHalf",
-          options: [
+          choices: [
             { value: "first-second", label: "First half vs. Second half (SPSS)" },
             { value: "odd-even", label: "Odd vs. Even items" }
           ]
@@ -1140,7 +1152,7 @@ export default {
           label: "ICC Model",
           default: "twoway-mixed",
           dependsOn: "runICC",
-          options: [
+          choices: [
             { value: "twoway-mixed", label: "Two-Way Mixed (SPSS Default)" },
             { value: "twoway-random", label: "Two-Way Random" },
             { value: "oneway-random", label: "One-Way Random" }
@@ -1152,7 +1164,7 @@ export default {
           label: "ICC Type",
           default: "agreement",
           dependsOn: "runICC",
-          options: [
+          choices: [
             { value: "agreement", label: "Absolute Agreement" },
             { value: "consistency", label: "Consistency" }
           ]
@@ -1166,9 +1178,9 @@ export default {
       collapsed: true,
       items: [
         { id: "runContentValidity", type: "checkbox", label: "Aiken's V, I-CVI, S-CVI, Modified κ* & Lawshe CVR", default: false },
-        { id: "aikenAutoBounds", type: "checkbox", label: "Auto-detect rating scale min & max from data", default: true, dependsOn: "runContentValidity" },
-        { id: "scaleMin", type: "number", label: "Manual scale min (lo)", default: 1, min: -100, max: 100, step: 1, dependsOn: "runContentValidity" },
-        { id: "scaleMax", type: "number", label: "Manual scale max (hi)", default: 5, min: -99, max: 100, step: 1, dependsOn: "runContentValidity" },
+        { id: "aikenAutoBounds", type: "checkbox", label: "Auto-detect rating scale min & max from data", default: false, dependsOn: "runContentValidity" },
+        { id: "scaleMin", type: "number", label: "Scale min (lo)", default: 1, min: -100, max: 100, step: 1, dependsOn: "runContentValidity" },
+        { id: "scaleMax", type: "number", label: "Scale max (hi)", default: 5, min: -99, max: 100, step: 1, dependsOn: "runContentValidity" },
         { id: "cviCutoff", type: "number", label: "Relevant / essential threshold (≥)", default: 4, min: -100, max: 100, step: 1, dependsOn: "runContentValidity" }
       ]
     },
@@ -1186,8 +1198,8 @@ export default {
     const errors = [];
     const warnings = [];
     const items = config.slots?.items || [];
-    const criterion = config.slots?.criterion || null;
-    const grouping = config.slots?.grouping || null;
+    const criterion = getSingleSlot(config.slots, "criterion");
+    const grouping = getSingleSlot(config.slots, "grouping");
     const opts = config.options || {};
 
     if (items.length < 2) {
@@ -1219,7 +1231,7 @@ export default {
         errors.push(`Grouping variable "${grouping}" cannot also be placed in Items / Raters.`);
       }
       const gCol = dataContext.getColumn(grouping);
-      const uniq = new Set(gCol.filter(v => v !== null && v !== undefined && v !== ""));
+      const uniq = new Set((gCol || []).filter(v => v !== null && v !== undefined && v !== ""));
       if (uniq.size > 20) {
         errors.push(`Grouping variable "${grouping}" has ${uniq.size} unique categories (maximum allowed is 20).`);
       }
@@ -1227,11 +1239,11 @@ export default {
 
     if (opts.runContentValidity && !opts.aikenAutoBounds) {
       if (Number(opts.scaleMax) <= Number(opts.scaleMin)) {
-        errors.push("Manual scale max (hi) must be strictly greater than scale min (lo).");
+        errors.push("Scale max (hi) must be strictly greater than scale min (lo).");
       }
     }
 
-    const anySelected =
+    const anyOther =
       opts.itemDescriptives ||
       opts.reliabilityStats ||
       opts.itemTotalStats ||
@@ -1243,20 +1255,23 @@ export default {
       (opts.criterionValidity && criterion) ||
       opts.runICC ||
       opts.runKappa ||
-      opts.runKendallW ||
-      opts.runContentValidity;
+      opts.runKendallW;
 
+    const anySelected = anyOther || opts.runContentValidity;
     if (!anySelected) {
       errors.push("Select at least one statistical analysis option to run.");
     }
 
     if (errors.length === 0) {
-      const varsToCheck = [...items];
-      if (criterion && opts.criterionValidity) varsToCheck.push(criterion);
-      if (grouping) varsToCheck.push(grouping);
-      const mat = dataContext.getMatrix(varsToCheck, { missing: "listwise" });
-      if (mat.nUsed < 3) {
-        errors.push(`Insufficient complete observations (N = ${mat.nUsed}). At least 3 complete cases are required.`);
+      const ds = buildListwiseDataset(
+        dataContext,
+        items,
+        criterion && opts.criterionValidity ? criterion : null,
+        grouping
+      );
+      const minRequired = !anyOther && opts.runContentValidity ? 1 : 3;
+      if (ds.nUsed < minRequired) {
+        errors.push(`Insufficient complete observations (N = ${ds.nUsed}). At least ${minRequired} complete cases are required.`);
       }
     }
 
@@ -1265,28 +1280,30 @@ export default {
 
   async run(dataContext, config, runtime) {
     const items = config.slots.items;
-    const criterionVar = config.slots.criterion || null;
-    const groupVar = config.slots.grouping || null;
+    const criterionVar = getSingleSlot(config.slots, "criterion");
+    const groupVar = getSingleSlot(config.slots, "grouping");
     const opts = config.options || {};
 
     const ciLevel = Number(opts.ciLevel) || 95;
     const alphaLevel = Number(opts.alphaLevel) || 0.05;
     const k = items.length;
+    const useCriterion = Boolean(criterionVar && opts.criterionValidity);
 
-    const reqVars = [...items];
-    const critIdx = criterionVar && opts.criterionValidity ? reqVars.push(criterionVar) - 1 : -1;
-    const grpIdx = groupVar ? reqVars.push(groupVar) - 1 : -1;
-
-    const matrixData = dataContext.getMatrix(reqVars, { missing: "listwise" });
-    const allRows = matrixData.rows;
-    const nTotal = matrixData.nUsed;
+    const ds = buildListwiseDataset(
+      dataContext,
+      items,
+      useCriterion ? criterionVar : null,
+      groupVar
+    );
+    const allRows = ds.rows;
+    const nTotal = ds.nUsed;
 
     // Build analysis groups
     const groups = [];
-    if (groupVar) {
+    if (groupVar && ds.groupValues) {
       const uniqueMap = new Map();
-      for (const row of allRows) {
-        const rawG = row[grpIdx];
+      for (let i = 0; i < allRows.length; i++) {
+        const rawG = ds.groupValues[i];
         const key = String(rawG);
         if (!uniqueMap.has(key)) {
           uniqueMap.set(key, {
@@ -1295,7 +1312,7 @@ export default {
             rows: []
           });
         }
-        uniqueMap.get(key).rows.push(row);
+        uniqueMap.get(key).rows.push(allRows[i]);
       }
 
       if (opts.includeOverall !== false) {
@@ -1326,24 +1343,47 @@ export default {
       const grpSuffix = grp.label ? ` — ${grp.label}` : "";
       const nG = grp.rows.length;
 
-      if (nG < 3) {
+      const onlyContentValidity =
+        opts.runContentValidity &&
+        !opts.itemDescriptives &&
+        !opts.reliabilityStats &&
+        !opts.itemTotalStats &&
+        !opts.splitHalf &&
+        !opts.dichotomousKR &&
+        !opts.interItemMatrix &&
+        !opts.itemPlot &&
+        !opts.constructValidity &&
+        !useCriterion &&
+        !opts.runICC &&
+        !opts.runKappa &&
+        !opts.runKendallW;
+
+      if (nG < (onlyContentValidity ? 1 : 3)) {
         blocks.push({
           id: nextId("notice_small"),
           type: "notice",
           level: "warning",
-          message: `Skipped group "${grp.label || "Overall"}": insufficient valid cases (N = ${nG}; minimum required is 3).`
+          message: `Skipped group "${grp.label || "Overall"}": insufficient valid cases (N = ${nG}).`
         });
         continue;
       }
 
-      // Extract item-only rows & columns
       const itemRows = grp.rows.map(r => r.slice(0, k));
       const itemCols = Array.from({ length: k }, (_, c) => itemRows.map(r => r[c]));
       const totals = itemRows.map(r => sum(r));
-      const critCol = critIdx >= 0 ? grp.rows.map(r => r[critIdx]) : null;
+      const critCol = useCriterion ? grp.rows.map(r => r[k]) : null;
 
-      // Precompute core matrices & variances
       const { cov, corr, sds, means } = computeCovCorrMatrices(itemCols);
+      const zeroVarItems = items.filter((_, c) => sds[c] <= 1e-15);
+      if (zeroVarItems.length > 0 && !onlyContentValidity) {
+        blocks.push({
+          id: nextId("notice_zerovar"),
+          type: "notice",
+          level: "warning",
+          message: `Zero-variance item(s) detected${grpSuffix}: ${zeroVarItems.join(", ")}. Correlations involving constant items are undefined.`
+        });
+      }
+
       const itemVars = cov.map((row, idx) => row[idx]);
       const sumItemVars = sum(itemVars);
       const varTotSample = varianceSample(totals);
@@ -1354,7 +1394,6 @@ export default {
       const invCorr = safeInvert(corr);
       const invCov = safeInvert(cov);
 
-      // Cronbach's Alpha & Standardized Alpha
       const alphaRaw = varTotSample > 1e-15 ? (k / (k - 1)) * (1 - sumItemVars / varTotSample) : null;
       const alphaCI = feldtAlphaCI(alphaRaw, nG, k, ciLevel);
 
@@ -1362,8 +1401,10 @@ export default {
       let pairCount = 0;
       for (let i = 0; i < k; i++) {
         for (let j = i + 1; j < k; j++) {
-          sumOffR += corr[i][j];
-          pairCount++;
+          if (sds[i] > 1e-15 && sds[j] > 1e-15) {
+            sumOffR += corr[i][j];
+            pairCount++;
+          }
         }
       }
       const avgInterR = pairCount > 0 ? sumOffR / pairCount : null;
@@ -1372,7 +1413,6 @@ export default {
           ? (k * avgInterR) / (1 + (k - 1) * avgInterR)
           : null;
 
-      // Critical r value (two-tailed)
       let rCrit = null;
       if (nG > 2) {
         const dfR = nG - 2;
@@ -1380,9 +1420,7 @@ export default {
         rCrit = tCrit / Math.sqrt(tCrit * tCrit + dfR);
       }
 
-      // ------------------------------------------------------------------
       // 1. ITEM & SCALE DESCRIPTIVE STATISTICS
-      // ------------------------------------------------------------------
       if (opts.itemDescriptives) {
         const descRows = items.map((name, c) => ({
           item: name,
@@ -1418,16 +1456,13 @@ export default {
         });
       }
 
-      // ------------------------------------------------------------------
-      // 2. RELIABILITY STATISTICS (ALPHA, STD ALPHA, OMEGA, GUTTMAN λ2/λ6)
-      // ------------------------------------------------------------------
+      // 2. RELIABILITY STATISTICS
       let oneFactor = null;
       if (opts.reliabilityStats || opts.constructValidity) {
         oneFactor = computeOneFactorModel(corr, sds, invCorr);
       }
 
       if (opts.reliabilityStats) {
-        // Guttman's Lambda-2
         let sumOffCovSq = 0;
         for (let i = 0; i < k; i++) {
           for (let j = 0; j < k; j++) {
@@ -1439,7 +1474,6 @@ export default {
             ? 1 - sumItemVars / varTotSample + Math.sqrt((k / (k - 1)) * sumOffCovSq) / varTotSample
             : null;
 
-        // Guttman's Lambda-6 (SMC-based)
         let lambda6 = null;
         if (invCov && varTotSample > 1e-15) {
           let sumErrSq = 0;
@@ -1454,51 +1488,6 @@ export default {
           if (ok) lambda6 = 1 - sumErrSq / varTotSample;
         }
 
-        const relRows = [
-          {
-            metric: "Cronbach's α",
-            estimate: alphaRaw,
-            ciLower: alphaCI.lower,
-            ciUpper: alphaCI.upper,
-            kItems: k
-          },
-          {
-            metric: "Cronbach's α (Standardized Items)",
-            estimate: alphaStd,
-            ciLower: null,
-            ciUpper: null,
-            kItems: k
-          },
-          {
-            metric: "McDonald's ω (1-Factor PAF)",
-            estimate: oneFactor ? oneFactor.omega : null,
-            ciLower: null,
-            ciUpper: null,
-            kItems: k
-          },
-          {
-            metric: "Guttman's λ2",
-            estimate: lambda2,
-            ciLower: null,
-            ciUpper: null,
-            kItems: k
-          },
-          {
-            metric: "Guttman's λ6 (SMC)",
-            estimate: lambda6,
-            ciLower: null,
-            ciUpper: null,
-            kItems: k
-          },
-          {
-            metric: "Average Inter-Item Correlation (r̄)",
-            estimate: avgInterR,
-            ciLower: null,
-            ciUpper: null,
-            kItems: k
-          }
-        ];
-
         blocks.push({
           id: nextId("tbl_rel"),
           type: "table",
@@ -1510,16 +1499,21 @@ export default {
             { key: "ciUpper", label: `${ciLevel}% CI Upper`, align: "right", format: "number", decimals: 3 },
             { key: "kItems", label: "N of Items", align: "right", format: "integer" }
           ],
-          rows: relRows,
+          rows: [
+            { metric: "Cronbach's α", estimate: alphaRaw, ciLower: alphaCI.lower, ciUpper: alphaCI.upper, kItems: k },
+            { metric: "Cronbach's α (Standardized Items)", estimate: alphaStd, ciLower: null, ciUpper: null, kItems: k },
+            { metric: "McDonald's ω (1-Factor PAF)", estimate: oneFactor ? oneFactor.omega : null, ciLower: null, ciUpper: null, kItems: k },
+            { metric: "Guttman's λ2", estimate: lambda2, ciLower: null, ciUpper: null, kItems: k },
+            { metric: "Guttman's λ6 (SMC)", estimate: lambda6, ciLower: null, ciUpper: null, kItems: k },
+            { metric: "Average Inter-Item Correlation (r̄)", estimate: avgInterR, ciLower: null, ciUpper: null, kItems: k }
+          ],
           footnotes: [
             `Note. Confidence interval for Cronbach's α computed via Feldt's (1965) exact F-distribution method (df1 = ${nG - 1}, df2 = ${(nG - 1) * (k - 1)}). McDonald's ω estimated via unidimensional Principal Axis Factoring.`
           ]
         });
       }
 
-      // ------------------------------------------------------------------
       // 3. ITEM-TOTAL VALIDITY & RELIABILITY IF DELETED
-      // ------------------------------------------------------------------
       const plotItems = [];
       if (opts.itemTotalStats || opts.itemPlot) {
         const itemTotalRows = [];
@@ -1625,9 +1619,7 @@ export default {
         }
       }
 
-      // ------------------------------------------------------------------
-      // 4. SPLIT-HALF RELIABILITY (SPSS EXACT EQUAL & UNEQUAL LENGTH)
-      // ------------------------------------------------------------------
+      // 4. SPLIT-HALF RELIABILITY
       if (opts.splitHalf) {
         const splitMethod = opts.splitMethod || "first-second";
         const idxPart1 = [];
@@ -1639,7 +1631,6 @@ export default {
             else idxPart2.push(c);
           }
         } else {
-          // SPSS default: Part 1 receives ceil(k/2), Part 2 receives floor(k/2)
           const splitPt = Math.ceil(k / 2);
           for (let c = 0; c < k; c++) {
             if (c < splitPt) idxPart1.push(c);
@@ -1696,20 +1687,17 @@ export default {
         });
       }
 
-      // ------------------------------------------------------------------
       // 5. DICHOTOMOUS RELIABILITY (KR-20, KR-21) & CTT ITEM ANALYSIS
-      // ------------------------------------------------------------------
       if (opts.dichotomousKR) {
         if (isStrictlyBinary01(itemCols)) {
           let sumPQ = 0;
           const pIdxArr = [];
           for (let c = 0; c < k; c++) {
-            const pProp = means[c]; // Since strictly 0/1, mean = proportion of 1s
+            const pProp = means[c];
             pIdxArr.push(pProp);
             sumPQ += pProp * (1 - pProp);
           }
 
-          // Consistent population variance denominator guarantees KR-20 === Cronbach's Alpha and KR-21 <= KR-20
           const kr20 = varTotPop > 1e-15 ? (k / (k - 1)) * (1 - sumPQ / varTotPop) : null;
           const kr21 = varTotPop > 1e-15 ? (k / (k - 1)) * (1 - (meanTot * (k - meanTot)) / (k * varTotPop)) : null;
 
@@ -1731,7 +1719,6 @@ export default {
             ]
           });
 
-          // Classical Test Theory (CTT) Item Difficulty & 27% Upper-Lower Discrimination Index
           const order = totals.map((val, idx) => ({ val, idx })).sort((a, b) => b.val - a.val);
           const n27 = nG >= 4 ? Math.max(1, Math.round(0.27 * nG)) : 0;
           const upperIdx = n27 > 0 ? order.slice(0, n27).map(o => o.idx) : [];
@@ -1749,14 +1736,7 @@ export default {
               const pLower = sum(lowerIdx.map(idx => itemCols[c][idx])) / n27;
               dIndex = pUpper - pLower;
             }
-            return {
-              item: name,
-              pIndex: pProp,
-              pq,
-              rpb,
-              rpbCorr,
-              dIndex
-            };
+            return { item: name, pIndex: pProp, pq, rpb, rpbCorr, dIndex };
           });
 
           blocks.push({
@@ -1786,24 +1766,24 @@ export default {
         }
       }
 
-      // ------------------------------------------------------------------
-      // 6. INTER-ITEM CORRELATION MATRIX
-      // ------------------------------------------------------------------
+      // 6. INTER-ITEM CORRELATION MATRIX (FIXED HEADER ALIGNMENT)
       if (opts.interItemMatrix) {
+        const displayRows = items.map((name, i) => [
+          name,
+          ...items.map((_, j) => (sds[i] > 1e-15 && sds[j] > 1e-15 ? corr[i][j] : null))
+        ]);
         blocks.push({
           id: nextId("mat_interitem"),
           type: "matrix",
           title: `Inter-Item Correlation Matrix${grpSuffix}`,
-          headers: ["Item", ...items],
-          rows: items.map((name, i) => [name, ...corr[i]]),
+          headers: [...items],
+          rows: displayRows,
           decimals: 3,
           footnotes: [`Note. Pearson product-moment correlation coefficients (N = ${nG}).`]
         });
       }
 
-      // ------------------------------------------------------------------
-      // 7. UNIDIMENSIONAL CONSTRUCT VALIDITY (KMO, BARTLETT, LOADINGS, AVE, CR)
-      // ------------------------------------------------------------------
+      // 7. UNIDIMENSIONAL CONSTRUCT VALIDITY
       if (opts.constructValidity) {
         const kb = computeKmoBartlett(corr, invCorr, nG);
 
@@ -1831,13 +1811,6 @@ export default {
         });
 
         if (oneFactor && oneFactor.loadingsStd) {
-          const loadRows = items.map((name, c) => ({
-            item: name,
-            loading: oneFactor.loadingsStd[c],
-            h2: oneFactor.communalities[c],
-            uniqueness: 1 - oneFactor.communalities[c],
-            msa: kb.msaPerItem ? kb.msaPerItem[c] : null
-          }));
           blocks.push({
             id: nextId("tbl_loadings"),
             type: "table",
@@ -1849,16 +1822,20 @@ export default {
               { key: "uniqueness", label: "Uniqueness (1 − h²)", align: "right", format: "number", decimals: 3 },
               { key: "msa", label: "Individual MSA", align: "right", format: "number", decimals: 3 }
             ],
-            rows: loadRows,
+            rows: items.map((name, c) => ({
+              item: name,
+              loading: oneFactor.loadingsStd[c],
+              h2: oneFactor.communalities[c],
+              uniqueness: 1 - oneFactor.communalities[c],
+              msa: kb.msaPerItem ? kb.msaPerItem[c] : null
+            })),
             footnotes: ["Note. Extraction method: 1-Factor Principal Axis Factoring (PAF)."]
           });
         }
       }
 
-      // ------------------------------------------------------------------
-      // 8. CRITERION VALIDITY (CONCURRENT / PREDICTIVE)
-      // ------------------------------------------------------------------
-      if (opts.criterionValidity && critCol) {
+      // 8. CRITERION VALIDITY
+      if (useCriterion && critCol) {
         const critRows = [];
         const addCritRow = (label, vec) => {
           const r = pearsonCorr(vec, critCol);
@@ -1879,9 +1856,7 @@ export default {
         };
 
         addCritRow("Scale Total Score", totals);
-        for (let c = 0; c < k; c++) {
-          addCritRow(items[c], itemCols[c]);
-        }
+        for (let c = 0; c < k; c++) addCritRow(items[c], itemCols[c]);
 
         blocks.push({
           id: nextId("tbl_criterion"),
@@ -1904,9 +1879,7 @@ export default {
         });
       }
 
-      // ------------------------------------------------------------------
-      // 9. INTER-RATER RELIABILITY: INTRACLASS CORRELATION COEFFICIENT (ICC)
-      // ------------------------------------------------------------------
+      // 9. INTER-RATER RELIABILITY: ICC
       if (opts.runICC) {
         const iccModel = opts.iccModel || "twoway-mixed";
         const iccType = opts.iccType || "agreement";
@@ -1969,9 +1942,7 @@ export default {
         }
       }
 
-      // ------------------------------------------------------------------
-      // 10. INTER-RATER AGREEMENT: COHEN'S / WEIGHTED / FLEISS' / LIGHT'S KAPPA
-      // ------------------------------------------------------------------
+      // 10. INTER-RATER AGREEMENT: KAPPA
       if (opts.runKappa) {
         const catSet = new Set();
         for (let r = 0; r < nG; r++) {
@@ -2006,14 +1977,7 @@ export default {
             if (ku) {
               kappaRows.push({
                 method: "Cohen's Kappa (Unweighted)",
-                po: ku.po,
-                pe: ku.pe,
-                kappa: ku.kappa,
-                se: ku.se,
-                z: ku.z,
-                p: ku.p,
-                ciLower: ku.lower,
-                ciUpper: ku.upper
+                po: ku.po, pe: ku.pe, kappa: ku.kappa, se: ku.se, z: ku.z, p: ku.p, ciLower: ku.lower, ciUpper: ku.upper
               });
             }
             if (categories.length >= 3) {
@@ -2022,27 +1986,13 @@ export default {
               if (kl) {
                 kappaRows.push({
                   method: "Weighted Kappa (Linear)",
-                  po: kl.po,
-                  pe: kl.pe,
-                  kappa: kl.kappa,
-                  se: kl.se,
-                  z: kl.z,
-                  p: kl.p,
-                  ciLower: kl.lower,
-                  ciUpper: kl.upper
+                  po: kl.po, pe: kl.pe, kappa: kl.kappa, se: kl.se, z: kl.z, p: kl.p, ciLower: kl.lower, ciUpper: kl.upper
                 });
               }
               if (kq) {
                 kappaRows.push({
                   method: "Weighted Kappa (Quadratic)",
-                  po: kq.po,
-                  pe: kq.pe,
-                  kappa: kq.kappa,
-                  se: kq.se,
-                  z: kq.z,
-                  p: kq.p,
-                  ciLower: kq.lower,
-                  ciUpper: kq.upper
+                  po: kq.po, pe: kq.pe, kappa: kq.kappa, se: kq.se, z: kq.z, p: kq.p, ciLower: kq.lower, ciUpper: kq.upper
                 });
               }
             }
@@ -2050,31 +2000,16 @@ export default {
             if (kf) {
               kappaRows.push({
                 method: "Fleiss' Kappa",
-                po: kf.po,
-                pe: kf.pe,
-                kappa: kf.kappa,
-                se: kf.se,
-                z: kf.z,
-                p: kf.p,
-                ciLower: kf.lower,
-                ciUpper: kf.upper
+                po: kf.po, pe: kf.pe, kappa: kf.kappa, se: kf.se, z: kf.z, p: kf.p, ciLower: kf.lower, ciUpper: kf.upper
               });
             }
             footNotes.push("Cohen's & Weighted Kappa SE and CI follow Fleiss, Cohen, & Everitt (1969); z-test uses asymptotic SE under H0: κ = 0.");
           } else {
-            // Multirater (k >= 3): Fleiss' Kappa + Light's Kappa (Mean Pairwise)
             const kf = computeFleissKappa(itemRows, categories, ciLevel);
             if (kf) {
               kappaRows.push({
                 method: "Fleiss' Multirater Kappa",
-                po: kf.po,
-                pe: kf.pe,
-                kappa: kf.kappa,
-                se: kf.se,
-                z: kf.z,
-                p: kf.p,
-                ciLower: kf.lower,
-                ciUpper: kf.upper
+                po: kf.po, pe: kf.pe, kappa: kf.kappa, se: kf.se, z: kf.z, p: kf.p, ciLower: kf.lower, ciUpper: kf.upper
               });
             }
 
@@ -2101,27 +2036,15 @@ export default {
             if (validPairs > 0) {
               kappaRows.push({
                 method: "Light's Kappa (Mean Pairwise Cohen's κ)",
-                po: sumPo / validPairs,
-                pe: sumPe / validPairs,
-                kappa: sumK / validPairs,
-                se: null,
-                z: null,
-                p: null,
-                ciLower: null,
-                ciUpper: null
+                po: sumPo / validPairs, pe: sumPe / validPairs, kappa: sumK / validPairs,
+                se: null, z: null, p: null, ciLower: null, ciUpper: null
               });
             }
             if (validPairsQ > 0) {
               kappaRows.push({
                 method: "Mean Pairwise Weighted Kappa (Quadratic)",
-                po: null,
-                pe: null,
-                kappa: sumKQ / validPairsQ,
-                se: null,
-                z: null,
-                p: null,
-                ciLower: null,
-                ciUpper: null
+                po: null, pe: null, kappa: sumKQ / validPairsQ,
+                se: null, z: null, p: null, ciLower: null, ciUpper: null
               });
             }
             footNotes.push(`Fleiss' Kappa asymptotic SE follows Fleiss, Levin, & Paik (2003). Light's Kappa averaged across ${validPairs} rater pairs.`);
@@ -2148,9 +2071,7 @@ export default {
         }
       }
 
-      // ------------------------------------------------------------------
-      // 11. KENDALL'S COEFFICIENT OF CONCORDANCE (W)
-      // ------------------------------------------------------------------
+      // 11. KENDALL'S W
       if (opts.runKendallW) {
         const kw = computeKendallW(itemCols);
         if (kw) {
@@ -2174,13 +2095,11 @@ export default {
         }
       }
 
-      // ------------------------------------------------------------------
-      // 12. EXPERT CONTENT VALIDITY (AIKEN'S V, I-CVI, S-CVI, MODIFIED κ*, CVR)
-      // ------------------------------------------------------------------
+      // 12. EXPERT CONTENT VALIDITY
       if (opts.runContentValidity) {
         let lo = Number(opts.scaleMin);
         let hi = Number(opts.scaleMax);
-        if (opts.aikenAutoBounds !== false) {
+        if (opts.aikenAutoBounds === true) {
           lo = Infinity;
           hi = -Infinity;
           for (let r = 0; r < nG; r++) {
@@ -2259,7 +2178,7 @@ export default {
       subtitle: `${k} Variables (${items.slice(0, 4).join(", ")}${k > 4 ? ", …" : ""})${groupVar ? ` | Grouped by ${groupVar}` : ""}`,
       meta: {
         nUsed: nTotal,
-        nExcluded: matrixData.nExcluded
+        nExcluded: ds.nExcluded
       },
       blocks
     };
