@@ -108,7 +108,7 @@ Seluruh kategori Ribbon berstatus *disabled* sebelum dataset dimuat, kecuali kat
 | | Normality Tests (`normality`) | `descriptives/normality.js` | `js-sync` | `ready` |
 | | Validity Tests (`validity`) | `descriptives/validity.js` | `js-sync` | `ready` |
 | **Hypothesis** | Independent T-Test & Mann-Whitney (`independent-t-mw`) | `hypothesis/independentTMW.js` | `js-sync` | `ready` |
-| | Paired T-Test & Wilcoxon (`paired-t-wilcoxon`) | `hypothesis/pairedTWilcoxon.js` | `js-sync` | `planned` |
+| | Paired T-Test & Wilcoxon (`paired-t-wilcoxon`) | `hypothesis/pairedTWilcoxon.js` | `js-sync` | `ready` |
 | | ANOVA & MANOVA (`anova-manova`) | `hypothesis/anovaManova.js` | `js-sync` | `planned` |
 | | Chi-Square Test (`chi-square`) | `hypothesis/chiSquare.js` | `js-sync` | `planned` |
 | | Spearman & Kendall's Tau (`spearman-kendall`) | `hypothesis/spearmanKendall.js` | `js-sync` | `planned` |
