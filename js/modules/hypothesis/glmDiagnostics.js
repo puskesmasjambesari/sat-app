@@ -1,7 +1,7 @@
 /**
  * js/modules/hypothesis/glmDiagnostics.js
- * Exact Studentized Range (CDF & Quantile), Shapiro-Wilk, Levene, Box's M,
- * Bartlett's Sphericity, Modified Breusch-Pagan & White Heteroskedasticity,
+ * Exact Studentized Range (Tail-Safe SF & Quantile), Shapiro-Wilk, Levene,
+ * Box's M (OLS & WLS), Bartlett's Sphericity, Modified Breusch-Pagan & White,
  * Welch, Brown-Forsythe, Kruskal-Wallis, and Pearson Correlations.
  */
 
@@ -26,7 +26,7 @@ import {
 } from "./glmCore.js";
 
 // ============================================================================
-// 1. EXACT STUDENTIZED RANGE DISTRIBUTION (TUKEY HSD & GAMES-HOWELL)
+// 1. EXACT STUDENTIZED RANGE DISTRIBUTION (ZERO TAIL CANCELLATION)
 // ============================================================================
 
 const GL24_X = [
@@ -47,36 +47,88 @@ const GL24_W = [
 ];
 const INV_SQRT_2PI = 1 / Math.sqrt(2 * Math.PI);
 
-function studentizedRangeInfCDF(q, k) {
-  if (q <= 0) return 0;
-  const lo = Math.min(-7, q / 2 - 7);
-  const hi = Math.max(7, q + 7);
-  const mid = 0.5 * q;
-  const intervals = [[lo, mid], [mid, hi]];
-  let total = 0;
+/**
+ * Tail-accurate complementary error function (relative error < 1e-7 down to 1e-50).
+ */
+function erfcc(x) {
+  const z = Math.abs(x);
+  const t = 1.0 / (1.0 + 0.5 * z);
+  const ans = t * Math.exp(
+    -z * z - 1.26551223 + t * (1.00002368 + t * (0.37409196 + t * (0.09678418 +
+    t * (-0.18628806 + t * (0.27886807 + t * (-1.13520398 + t * (1.48851587 +
+    t * (-0.82215223 + t * 0.17087277))))))))
+  );
+  return x >= 0 ? ans : 2.0 - ans;
+}
 
-  for (let seg = 0; seg < intervals.length; seg++) {
-    const a = intervals[seg][0];
-    const b = intervals[seg][1];
-    const half = 0.5 * (b - a);
-    const center = 0.5 * (a + b);
-    let sum = 0;
+function normCDFTailSafe(z) {
+  return 0.5 * erfcc(-z * Math.SQRT1_2);
+}
+
+/**
+ * Exact upper tail P(Q_inf >= q | k) integrated directly around peak z = q/2
+ * using algebraic factorization A^(k-1) - (A-B)^(k-1) = B * sum A^j (A-B)^(k-2-j).
+ */
+function studentizedRangeInfSF(q, k) {
+  if (q <= 0) return 1.0;
+  if (q > 38) return 0.0;
+  const c = 0.5 * q;
+  const segs = [
+    [c - 8.0, c - 2.5],
+    [c - 2.5, c],
+    [c, c + 2.5],
+    [c + 2.5, c + 8.0]
+  ];
+  let total = 0.0;
+
+  for (let seg = 0; seg < 4; seg++) {
+    const aSeg = segs[seg][0];
+    const bSeg = segs[seg][1];
+    const half = 0.5 * (bSeg - aSeg);
+    const mid = 0.5 * (aSeg + bSeg);
+    let sum = 0.0;
+
     for (let i = 0; i < 24; i++) {
-      const z = center + half * GL24_X[i];
-      const phi = INV_SQRT_2PI * Math.exp(-0.5 * z * z);
-      const diff = Math.max(0, normalCDF(z) - normalCDF(z - q));
-      if (diff > 0) sum += GL24_W[i] * phi * Math.pow(diff, k - 1);
+      const z = mid + half * GL24_X[i];
+      const z2 = 0.5 * z * z;
+      if (z2 > 700) continue;
+      const phi = INV_SQRT_2PI * Math.exp(-z2);
+      const A = normCDFTailSafe(z);
+      const B = normCDFTailSafe(z - q);
+      if (B <= 0) continue;
+      const C = Math.max(0.0, A - B);
+
+      let diffPow = 0.0;
+      if (k === 2) {
+        diffPow = 1.0;
+      } else if (k === 3) {
+        diffPow = A + C;
+      } else {
+        let aPow = 1.0;
+        const cPows = new Float64Array(k - 1);
+        cPows[0] = 1.0;
+        for (let j = 1; j < k - 1; j++) cPows[j] = cPows[j - 1] * C;
+        for (let j = 0; j < k - 1; j++) {
+          diffPow += aPow * cPows[k - 2 - j];
+          aPow *= A;
+        }
+      }
+      sum += GL24_W[i] * phi * B * diffPow;
     }
     total += half * sum;
   }
-  return Math.min(1, Math.max(0, k * total));
+
+  return Math.min(1.0, Math.max(0.0, k * total));
 }
 
+/**
+ * Exact upper-tail p-value P(Q >= q | k, df) for Tukey HSD & Games-Howell.
+ */
 export function studentizedRangePValue(q, k, df) {
-  if (!Number.isFinite(q) || q <= 0) return 1;
+  if (!Number.isFinite(q) || q <= 0) return 1.0;
   if (k <= 2) return studentTPValueTwoTailed(q / Math.SQRT2, df);
   if (!Number.isFinite(df) || df > 5000) {
-    return Math.min(1, Math.max(0, 1 - studentizedRangeInfCDF(q, k)));
+    return studentizedRangeInfSF(q, k);
   }
 
   const halfDf = 0.5 * df;
@@ -86,31 +138,34 @@ export function studentizedRangePValue(q, k, df) {
 
   let intervals;
   if (df <= 5) {
-    intervals = [[1e-5, 1.2], [1.2, 3.0], [3.0, 6.5]];
+    intervals = [[1e-5, 0.5], [0.5, 1.2], [1.2, 3.0], [3.0, 6.5]];
   } else {
-    const sLo = Math.max(1e-5, modeS - 7 * sigmaS);
+    const sLo = Math.max(1e-5, modeS - 8 * sigmaS);
+    const sMidLo = Math.max(sLo, modeS - 2.5 * sigmaS);
+    const sMidHi = modeS + 2.5 * sigmaS;
     const sHi = modeS + 8 * sigmaS;
-    intervals = [[sLo, modeS], [modeS, sHi]];
+    intervals = [[sLo, sMidLo], [sMidLo, modeS], [modeS, sMidHi], [sMidHi, sHi]];
   }
 
-  let cdf = 0;
+  let sf = 0.0;
   for (let seg = 0; seg < intervals.length; seg++) {
     const a = intervals[seg][0];
     const b = intervals[seg][1];
     if (b <= a) continue;
     const half = 0.5 * (b - a);
     const center = 0.5 * (a + b);
-    let sum = 0;
+    let sum = 0.0;
     for (let i = 0; i < 24; i++) {
       const s = center + half * GL24_X[i];
       const logPdf = logConst + (df - 1) * Math.log(s) - halfDf * s * s;
       if (logPdf > -700) {
-        sum += GL24_W[i] * Math.exp(logPdf) * studentizedRangeInfCDF(q * s, k);
+        sum += GL24_W[i] * Math.exp(logPdf) * studentizedRangeInfSF(q * s, k);
       }
     }
-    cdf += half * sum;
+    sf += half * sum;
   }
-  return Math.min(1, Math.max(0, 1 - cdf));
+
+  return Math.min(1.0, Math.max(0.0, sf));
 }
 
 /**
@@ -216,7 +271,7 @@ export function shapiroWilkTest(data) {
 }
 
 // ============================================================================
-// 3. LEVENE, BOX'S M, BARTLETT, HETEROSKEDASTICITY, ROBUST & NONPARAMETRIC
+// 3. LEVENE, BOX'S M (OLS & WLS), BARTLETT, HETEROSKEDASTICITY, ROBUST & KW
 // ============================================================================
 
 export function computeLeveneTest(values, cellKeys, options = {}) {
@@ -250,8 +305,6 @@ export function computeLeveneTest(values, cellKeys, options = {}) {
   }
 
   if (isResidual) {
-    // SPSS GLM specification for ANCOVA, WLS, reduced designs, or no-intercept:
-    // One-way ANOVA on absolute (weighted) model residuals |e_i| across factor cells.
     const absGroups = [];
     for (const arr of groups.values()) {
       absGroups.push(arr.map(v => Math.abs(v)));
@@ -277,19 +330,25 @@ export function computeLeveneTest(values, cellKeys, options = {}) {
   };
 }
 
-export function computeBoxMTest(Ymat, cellKeys) {
+/**
+ * Exact Box's M Test supporting both Unweighted OLS and SPSS /REGWGT WLS.
+ * Under WLS: nu_g = W_g - 1 (W_g = sum w_i) and S_g = (1 / nu_g) * sum w_i (y_i - ybar_w)(y_i - ybar_w)^T.
+ */
+export function computeBoxMTest(Ymat, cellKeys, weights = null) {
   const n = Ymat.length;
   const p = Ymat[0].length;
   const groups = new Map();
   for (let i = 0; i < n; i++) {
     const k = cellKeys[i];
     if (!groups.has(k)) groups.set(k, []);
-    groups.get(k).push(Ymat[i]);
+    groups.get(k).push(i);
   }
 
   const validGroups = [];
-  for (const rows of groups.values()) {
-    if (rows.length > p) validGroups.push(rows);
+  for (const idxList of groups.values()) {
+    if (idxList.length <= p) continue;
+    const wSum = weights ? idxList.reduce((acc, idx) => acc + weights[idx], 0) : idxList.length;
+    if (wSum > p) validGroups.push({ idxList, wSum });
   }
   if (validGroups.length < 2) {
     return {
@@ -301,18 +360,26 @@ export function computeBoxMTest(Ymat, cellKeys) {
   const Sp = Array.from({ length: p }, () => new Array(p).fill(0));
   let nuTotal = 0, sumNuLogDet = 0, sumInvNu = 0, sumInvNu2 = 0, kValid = 0;
 
-  for (const rows of validGroups) {
-    const ng = rows.length;
-    const nu = ng - 1;
+  for (const { idxList, wSum } of validGroups) {
+    const nu = wSum - 1;
+    if (nu <= EPS) continue;
+
     const means = new Array(p).fill(0);
-    for (let r = 0; r < ng; r++) for (let j = 0; j < p; j++) means[j] += rows[r][j];
-    for (let j = 0; j < p; j++) means[j] /= ng;
+    for (const r of idxList) {
+      const w = weights ? weights[r] : 1;
+      for (let j = 0; j < p; j++) means[j] += w * Ymat[r][j];
+    }
+    for (let j = 0; j < p; j++) means[j] /= wSum;
 
     const Sg = Array.from({ length: p }, () => new Array(p).fill(0));
-    for (let r = 0; r < ng; r++) {
+    for (const r of idxList) {
+      const w = weights ? weights[r] : 1;
       for (let a = 0; a < p; a++) {
-        const da = rows[r][a] - means[a];
-        for (let b = a; b < p; b++) Sg[a][b] += da * (rows[r][b] - means[b]);
+        const da = Ymat[r][a] - means[a];
+        const wda = w * da;
+        for (let b = a; b < p; b++) {
+          Sg[a][b] += wda * (Ymat[r][b] - means[b]);
+        }
       }
     }
     for (let a = 0; a < p; a++) {
@@ -383,10 +450,6 @@ export function computeBartlettSphericity(E, dfE) {
   return { R, chi2, df, p: chiSquarePValue(chi2, df) };
 }
 
-/**
- * Modified Breusch-Pagan Test (Koenker 1981 / SPSS GLM Univariate default):
- * Regresses squared weighted residuals on [1, fitted] -> Chi2 = N * R^2, df = 1.
- */
 export function computeModifiedBreuschPagan(fitted, weightedRes) {
   const n = fitted.length;
   const u = weightedRes.map(e => e * e);
@@ -407,10 +470,6 @@ export function computeModifiedBreuschPagan(fitted, weightedRes) {
   return { chi2, df, p: chiSquarePValue(chi2, df) };
 }
 
-/**
- * White's Test for Heteroskedasticity (SPSS GLM Univariate specification):
- * Regresses squared weighted residuals on [1, X_indep, X_indep^2, cross-products].
- */
 export function computeWhiteTest(X, isRedundant, includeIntercept, fitted, weightedRes) {
   const n = X.length;
   const u = weightedRes.map(e => e * e);
