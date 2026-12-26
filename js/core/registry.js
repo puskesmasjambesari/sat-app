@@ -22,7 +22,7 @@ export const RIBBON_CATEGORIES = [
     modules: [
       { id: "independent-t-mw", name: "Independent T-Test & Mann-Whitney", engine: "js-sync", status: "ready", path: "../modules/hypothesis/independentTMW.js" },
       { id: "paired-t-wilcoxon", name: "Paired T-Test & Wilcoxon", engine: "js-sync", status: "ready", path: "../modules/hypothesis/pairedTWilcoxon.js" },
-      { id: "anova-manova", name: "ANOVA & MANOVA", engine: "js-sync", status: "planned", path: "../modules/hypothesis/anovaManova.js" },
+      { id: "anova-manova", name: "ANOVA & MANOVA", engine: "js-sync", status: "ready", path: "../modules/hypothesis/anovaManova.js" },
       { id: "chi-square", name: "Chi-Square Test", engine: "js-sync", status: "planned", path: "../modules/hypothesis/chiSquare.js" },
       { id: "spearman-kendall", name: "Spearman & Kendall's Tau", engine: "js-sync", status: "planned", path: "../modules/hypothesis/spearmanKendall.js" }
     ]
