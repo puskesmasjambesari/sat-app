@@ -1,6 +1,7 @@
 /**
- * ConfigPanelUI — Pembangun otomatis panel kiri (Variable Pool, Slots, Options Accordion,
- * dan sticky tombol Run Analysis) sesuai kontrak modul di SPEC.md v1.0 Bagian 8.
+ * ConfigPanelUI — Dynamic JASP-Style Left Panel (SAT v1.2, 100% English).
+ * Preserves scroll position across interactions, syncs automatically when variables
+ * are added/renamed/deleted in DataView, and supports dataset-free utility modules.
  */
 import { eventBus, EVENTS } from "../core/eventBus.js";
 import { dataStore } from "../core/dataStore.js";
@@ -15,7 +16,7 @@ export class ConfigPanelUI {
     this._editInstanceId = null;
     this._config = { slots: {}, options: {} };
     this._selectedPoolVars = new Set();
-    this._selectedSlotVar = null; // { slotId, varName }
+    this._selectedSlotVar = null;
     this._poolSearch = "";
     this._collapsedGroups = new Set();
     this._validationErrors = [];
@@ -43,6 +44,17 @@ export class ConfigPanelUI {
     eventBus.on(EVENTS.RESULT_EDIT_REQUESTED, async (instance) => {
       if (!instance) return;
       await this.openModule(instance.moduleId, instance);
+    });
+
+    eventBus.on(EVENTS.DATA_MUTATED, (detail) => {
+      if (!this._activeModule) return;
+      if (detail?.type === "col-update" && detail.oldName !== detail.newName) {
+        this._renameVariableInSlots(detail.oldName, detail.newName);
+      }
+      if (["col-add", "col-update", "col-delete"].includes(detail?.type)) {
+        this._pruneIncompatibleSlotVars();
+        this._renderPanel(true);
+      }
     });
 
     eventBus.on(EVENTS.VARIABLE_MEASURE_CHANGED, () => {
@@ -74,7 +86,7 @@ export class ConfigPanelUI {
       if (!modDef) {
         eventBus.emit(EVENTS.TOAST, {
           type: "info",
-          message: `Modul "${moduleId}" belum tersedia untuk dieksekusi.`
+          message: `Module "${moduleId}" is not ready yet.`
         });
         return;
       }
@@ -87,24 +99,23 @@ export class ConfigPanelUI {
       this._validationErrors = [];
       this._collapsedGroups.clear();
 
-      // Inisialisasi akordeon default
       for (const grp of modDef.options || []) {
         if (grp.collapsed) this._collapsedGroups.add(grp.group);
       }
 
       if (editInstance && editInstance.configSnapshot) {
         this._config = structuredClone(editInstance.configSnapshot);
+        this._pruneIncompatibleSlotVars();
       } else {
         this._config = this._buildDefaultConfig(modDef);
       }
 
-      // Saat membuka modul baru, mulai gulir dari posisi paling atas (false)
       this._renderPanel(false);
     } catch (err) {
-      console.error("[ConfigPanelUI] Gagal memuat modul:", err);
+      console.error("[ConfigPanelUI] Failed to load module:", err);
       eventBus.emit(EVENTS.TOAST, {
         type: "error",
-        message: `Gagal memuat modul "${moduleId}": ${err.message}`
+        message: `Failed to load module "${moduleId}": ${err.message}`
       });
     }
   }
@@ -124,6 +135,16 @@ export class ConfigPanelUI {
     return { slots, options };
   }
 
+  _renameVariableInSlots(oldName, newName) {
+    for (const [slotId, val] of Object.entries(this._config.slots || {})) {
+      if (Array.isArray(val)) {
+        this._config.slots[slotId] = val.map((v) => (v === oldName ? newName : v));
+      } else if (val === oldName) {
+        this._config.slots[slotId] = newName;
+      }
+    }
+  }
+
   _getAssignedVarSet() {
     const assigned = new Set();
     for (const val of Object.values(this._config.slots || {})) {
@@ -137,7 +158,7 @@ export class ConfigPanelUI {
   }
 
   _pruneIncompatibleSlotVars() {
-    if (!this._activeModule) return;
+    if (!this._activeModule || !dataStore.hasData()) return;
     for (const slot of this._activeModule.slots || []) {
       const allowed = slot.allowedMeasures || ["scale", "ordinal", "nominal"];
       const current = this._config.slots[slot.id];
@@ -159,8 +180,8 @@ export class ConfigPanelUI {
   _renderEmpty() {
     this.elPanel.innerHTML = `
       <div class="empty-analysis-hint">
-        <h3>Panel Konfigurasi Analisis</h3>
-        <p>Pilih metode analisis dari menu Ribbon di atas untuk mengatur variabel dan opsi estimasi.</p>
+        <h3>Analysis Configuration</h3>
+        <p>Select an analysis method from the top Ribbon to configure variables and estimation options.</p>
       </div>
     `;
   }
@@ -172,7 +193,6 @@ export class ConfigPanelUI {
       return;
     }
 
-    // 1. Simpan posisi scroll sebelum elemen digambar ulang
     const prevCfgScroll = preserveScroll
       ? this.elPanel.querySelector(".cfg-scroll")?.scrollTop || 0
       : 0;
@@ -180,36 +200,58 @@ export class ConfigPanelUI {
       ? this.elPanel.querySelector("#cfg-pool-list")?.scrollTop || 0
       : 0;
 
-    const allVars = dataStore.getVariables();
-    const assigned = this._getAssignedVarSet();
-    const poolVars = allVars.filter((v) => {
-      if (assigned.has(v.name)) return false;
-      if (this._poolSearch && !v.name.toLowerCase().includes(this._poolSearch)) return false;
-      return true;
-    });
+    const hasSlots = Array.isArray(mod.slots) && mod.slots.length > 0;
+    let varLayoutHtml = "";
+
+    if (hasSlots) {
+      const allVars = dataStore.getVariables();
+      const assigned = this._getAssignedVarSet();
+      const poolVars = allVars.filter((v) => {
+        if (assigned.has(v.name)) return false;
+        if (this._poolSearch && !v.name.toLowerCase().includes(this._poolSearch)) return false;
+        return true;
+      });
+
+      const poolItemsHtml =
+        poolVars.length === 0
+          ? `<div class="slot-placeholder">No remaining variables</div>`
+          : poolVars
+              .map((v) => {
+                const sel = this._selectedPoolVars.has(v.name) ? "selected" : "";
+                return `
+                  <div class="var-item ${sel}" data-pool-var="${this._esc(v.name)}" title="${this._esc(v.name)} (${v.measure})">
+                    <span class="measure-icon ${v.measure}"></span>
+                    <span class="var-item-name">${this._esc(v.name)}</span>
+                  </div>
+                `;
+              })
+              .join("");
+
+      const slotsHtml = mod.slots.map((slot) => this._renderSlotGroup(slot)).join("");
+
+      varLayoutHtml = `
+        <div class="cfg-var-layout">
+          <div class="var-pool-box">
+            <input id="cfg-pool-search" class="var-pool-search" type="search" placeholder="Filter variables..." value="${this._esc(this._poolSearch)}" />
+            <div id="cfg-pool-list" class="var-pool-list">
+              ${poolItemsHtml}
+            </div>
+          </div>
+
+          <div class="slots-column">
+            ${slotsHtml}
+          </div>
+        </div>
+      `;
+    }
 
     const editBanner = this._editInstanceId
       ? `<span class="engine-tag" style="color:var(--brand-primary);border-color:var(--brand-primary);">Edit Mode</span>`
       : `<span class="engine-tag">${this._esc(mod.meta.engine || "js-sync")}</span>`;
 
-    const poolItemsHtml =
-      poolVars.length === 0
-        ? `<div class="slot-placeholder">Tidak ada variabel tersisa</div>`
-        : poolVars
-            .map((v) => {
-              const sel = this._selectedPoolVars.has(v.name) ? "selected" : "";
-              return `
-                <div class="var-item ${sel}" data-pool-var="${this._esc(v.name)}" title="${this._esc(v.name)} (${v.measure})">
-                  <span class="measure-icon ${v.measure}"></span>
-                  <span class="var-item-name">${this._esc(v.name)}</span>
-                </div>
-              `;
-            })
-            .join("");
-
-    const slotsHtml = (mod.slots || [])
-      .map((slot) => this._renderSlotGroup(slot))
-      .join("");
+    const subtitleText = hasSlots
+      ? "Select variables and click → (or double-click) to assign them to slots."
+      : "Configure parameters below and click Run Analysis.";
 
     const optionsHtml = (mod.options || [])
       .map((grp) => this._renderOptionGroup(grp))
@@ -222,7 +264,7 @@ export class ConfigPanelUI {
             .join("")}</ul></div>`
         : "";
 
-    const runLabel = this._editInstanceId ? "Perbarui Hasil (Re-Run)" : "Run Analysis";
+    const runLabel = this._editInstanceId ? "Update Result (Re-Run)" : "Run Analysis";
 
     this.elPanel.innerHTML = `
       <div class="cfg-header">
@@ -230,33 +272,20 @@ export class ConfigPanelUI {
           <h3 class="cfg-title">${this._esc(mod.meta.name)}</h3>
           ${editBanner}
         </div>
-        <p class="cfg-subtitle">Klik variabel lalu tekan panah → (atau klik ganda variabel) untuk memindahkan ke slot.</p>
+        <p class="cfg-subtitle">${subtitleText}</p>
       </div>
 
       <div class="cfg-scroll">
         ${validationHtml}
-
-        <div class="cfg-var-layout">
-          <div class="var-pool-box">
-            <input id="cfg-pool-search" class="var-pool-search" type="search" placeholder="Filter variabel..." value="${this._esc(this._poolSearch)}" />
-            <div id="cfg-pool-list" class="var-pool-list">
-              ${poolItemsHtml}
-            </div>
-          </div>
-
-          <div class="slots-column">
-            ${slotsHtml}
-          </div>
-        </div>
-
+        ${varLayoutHtml}
         ${optionsHtml}
       </div>
 
       <div class="cfg-footer">
         ${
           this._editInstanceId
-            ? `<button id="btn-cfg-new-mode" class="ctrl-btn" type="button" title="Batal edit dan buat analisis baru">Baru</button>`
-            : `<button id="btn-cfg-reset" class="ctrl-btn" type="button" title="Kosongkan pilihan variabel & reset opsi">Reset</button>`
+            ? `<button id="btn-cfg-new-mode" class="ctrl-btn" type="button" title="Exit edit mode and start a new analysis">New</button>`
+            : `<button id="btn-cfg-reset" class="ctrl-btn" type="button" title="Clear variable slots and reset options">Reset</button>`
         }
         <button id="btn-run-analysis" class="btn-run" type="button" ${runner.isBusy() ? "disabled" : ""}>
           <span>▶</span>
@@ -267,7 +296,6 @@ export class ConfigPanelUI {
 
     this._bindPanelEvents();
 
-    // 2. Pulihkan posisi scroll agar tidak melompat ke atas
     const nextCfgScroll = this.elPanel.querySelector(".cfg-scroll");
     if (nextCfgScroll) nextCfgScroll.scrollTop = prevCfgScroll;
 
@@ -281,12 +309,12 @@ export class ConfigPanelUI {
     const allowed = slot.allowedMeasures || ["scale", "ordinal", "nominal"];
 
     const measureIcons = allowed
-      .map((m) => `<span class="measure-icon ${m}" title="Menerima skala ${m}"></span>`)
+      .map((m) => `<span class="measure-icon ${m}" title="Accepts ${m}"></span>`)
       .join("");
 
     const itemsHtml =
       items.length === 0
-        ? `<div class="slot-placeholder">${slot.multiple ? "Kosong (multi variabel)" : "Kosong (1 variabel)"}</div>`
+        ? `<div class="slot-placeholder">${slot.multiple ? "Empty (multiple)" : "Empty (single)"}</div>`
         : items
             .map((varName) => {
               const vMeta = dataStore.getVariableByName(varName);
@@ -310,8 +338,8 @@ export class ConfigPanelUI {
     return `
       <div class="slot-group">
         <div class="slot-arrows">
-          <button class="slot-arrow-btn" type="button" data-move-in="${slot.id}" title="Masukkan ke ${this._esc(slot.label)}" ${canMoveRight ? "" : "disabled"}>→</button>
-          <button class="slot-arrow-btn" type="button" data-move-out="${slot.id}" title="Keluarkan dari ${this._esc(slot.label)}" ${canMoveLeft ? "" : "disabled"}>←</button>
+          <button class="slot-arrow-btn" type="button" data-move-in="${slot.id}" title="Assign to ${this._esc(slot.label)}" ${canMoveRight ? "" : "disabled"}>→</button>
+          <button class="slot-arrow-btn" type="button" data-move-out="${slot.id}" title="Remove from ${this._esc(slot.label)}" ${canMoveLeft ? "" : "disabled"}>←</button>
         </div>
         <div class="slot-box-wrap">
           <div class="slot-label">
@@ -409,7 +437,6 @@ export class ConfigPanelUI {
   }
 
   _bindPanelEvents() {
-    // Filter pool variabel
     const searchInput = document.getElementById("cfg-pool-search");
     if (searchInput) {
       searchInput.addEventListener("input", () => {
@@ -424,7 +451,6 @@ export class ConfigPanelUI {
       });
     }
 
-    // Klik & double-click variabel di pool
     this.elPanel.querySelectorAll("[data-pool-var]").forEach((el) => {
       el.addEventListener("click", (e) => {
         const name = el.dataset.poolVar;
@@ -440,12 +466,10 @@ export class ConfigPanelUI {
       });
 
       el.addEventListener("dblclick", () => {
-        const name = el.dataset.poolVar;
-        this._autoAssignVariable(name);
+        this._autoAssignVariable(el.dataset.poolVar);
       });
     });
 
-    // Klik & double-click variabel di dalam slot
     this.elPanel.querySelectorAll("[data-slot-var]").forEach((el) => {
       el.addEventListener("click", () => {
         this._selectedPoolVars.clear();
@@ -461,7 +485,6 @@ export class ConfigPanelUI {
       });
     });
 
-    // Tombol panah -> dan <-
     this.elPanel.querySelectorAll("[data-move-in]").forEach((btn) => {
       btn.addEventListener("click", () => {
         this._moveSelectedPoolToSlot(btn.dataset.moveIn);
@@ -476,7 +499,6 @@ export class ConfigPanelUI {
       });
     });
 
-    // Toggle akordeon
     this.elPanel.querySelectorAll("[data-toggle-group]").forEach((btn) => {
       btn.addEventListener("click", () => {
         const g = btn.dataset.toggleGroup;
@@ -486,13 +508,12 @@ export class ConfigPanelUI {
       });
     });
 
-    // Kontrol opsi (checkbox, number, select, radio)
     this.elPanel.querySelectorAll("[data-opt-id]").forEach((input) => {
       const id = input.dataset.optId;
       input.addEventListener("change", () => {
         if (input.type === "checkbox") {
           this._config.options[id] = input.checked;
-          this._renderPanel(true); // Update dependensi dependsOn tanpa lompat scroll
+          this._renderPanel(true);
         } else if (input.type === "number") {
           this._config.options[id] = Number(input.value);
         } else {
@@ -509,7 +530,6 @@ export class ConfigPanelUI {
       });
     });
 
-    // Tombol Reset / Batal Edit
     document.getElementById("btn-cfg-reset")?.addEventListener("click", () => {
       this._config = this._buildDefaultConfig(this._activeModule);
       this._validationErrors = [];
@@ -525,7 +545,6 @@ export class ConfigPanelUI {
       this._renderPanel(false);
     });
 
-    // Tombol Run Analysis
     document.getElementById("btn-run-analysis")?.addEventListener("click", async () => {
       await this._handleRun();
     });
@@ -548,7 +567,7 @@ export class ConfigPanelUI {
 
     eventBus.emit(EVENTS.TOAST, {
       type: "error",
-      message: `Variabel "${varName}" (${vMeta.measure}) tidak cocok atau seluruh slot yang sesuai sudah terisi.`
+      message: `Variable "${varName}" (${vMeta.measure}) does not match any open slot.`
     });
   }
 
@@ -580,7 +599,7 @@ export class ConfigPanelUI {
     if (rejected.length > 0) {
       eventBus.emit(EVENTS.TOAST, {
         type: "error",
-        message: `Slot "${slot.label}" hanya menerima skala [${allowed.join(", ")}]. Ditolak: ${rejected.join(", ")}.`
+        message: `Slot "${slot.label}" only accepts [${allowed.join(", ")}]. Rejected: ${rejected.join(", ")}.`
       });
     }
 
@@ -613,10 +632,10 @@ export class ConfigPanelUI {
         if (slot.multiple) {
           const minItems = slot.minItems || 1;
           if (!Array.isArray(val) || val.length < minItems) {
-            errors.push(`Slot "${slot.label}" wajib diisi minimal ${minItems} variabel.`);
+            errors.push(`Slot "${slot.label}" requires at least ${minItems} variable(s).`);
           }
         } else if (!val) {
-          errors.push(`Slot "${slot.label}" wajib diisi.`);
+          errors.push(`Slot "${slot.label}" is required.`);
         }
       }
     }
