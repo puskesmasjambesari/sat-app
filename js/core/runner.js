@@ -1,6 +1,5 @@
 /**
- * Runner — Execution Adapter seragam untuk "js-sync", "js-worker", dan "webr".
- * Mendukung modul berbasis dataset (default) maupun utilitas tanpa dataset (requiresData: false).
+ * Runner — Unified Execution Adapter for "js-sync", "js-worker", and "webr" (SAT v1.2, 100% English).
  */
 import { eventBus, EVENTS } from "./eventBus.js";
 import { dataStore } from "./dataStore.js";
@@ -23,7 +22,7 @@ class AnalysisRunner {
     if (this._isBusy) {
       eventBus.emit(EVENTS.TOAST, {
         type: "info",
-        message: "Masih ada komputasi yang sedang berjalan. Mohon tunggu hingga selesai."
+        message: "Another computation is currently running. Please wait until it finishes."
       });
       return null;
     }
@@ -32,13 +31,13 @@ class AnalysisRunner {
     const dataContext = dataStore.createDataContext();
 
     if (requiresData && !dataContext) {
-      throw new Error("Belum ada dataset aktif di DataStore.");
+      throw new Error("No active dataset loaded in DataStore.");
     }
 
     if (typeof moduleDef.validate === "function") {
       const check = moduleDef.validate(dataContext, config);
       if (check && check.valid === false) {
-        return { validationErrors: check.errors || ["Konfigurasi analisis belum lengkap."] };
+        return { validationErrors: check.errors || ["Analysis configuration is incomplete."] };
       }
     }
 
@@ -83,16 +82,16 @@ class AnalysisRunner {
       eventBus.emit(EVENTS.ANALYSIS_FINISHED, { instance: saved });
       return { instance: saved };
     } catch (err) {
-      console.error("[Runner] Eksekusi gagal:", err);
+      console.error("[Runner] Execution failed:", err);
       eventBus.emit(EVENTS.ANALYSIS_ERROR, {
         moduleId: moduleDef.meta.id,
-        message: err?.message || "Komputasi gagal dijalankan."
+        message: err?.message || "Computation failed."
       });
       eventBus.emit(EVENTS.TOAST, {
         type: "error",
-        message: err?.message || "Komputasi gagal dijalankan."
+        message: err?.message || "Computation failed."
       });
-      return { error: err?.message || "Komputasi gagal dijalankan." };
+      return { error: err?.message || "Computation failed." };
     } finally {
       this._isBusy = false;
     }
@@ -102,7 +101,7 @@ class AnalysisRunner {
     return new Promise((resolve, reject) => {
       const regMeta = registry.getModuleMeta(moduleDef.meta.id);
       if (!regMeta || !regMeta.path) {
-        reject(new Error(`Path modul "${moduleDef.meta.id}" tidak terdaftar di Registry.`));
+        reject(new Error(`Module path for "${moduleDef.meta.id}" is not registered.`));
         return;
       }
 
@@ -135,7 +134,7 @@ class AnalysisRunner {
       const onError = (err) => {
         this._worker.removeEventListener("message", onMessage);
         this._worker.removeEventListener("error", onError);
-        reject(new Error(err.message || "Error internal pada Web Worker."));
+        reject(new Error(err.message || "Internal Web Worker error."));
       };
 
       this._worker.addEventListener("message", onMessage);
@@ -156,7 +155,7 @@ class AnalysisRunner {
 
     const webr = await webrRuntime.ensureReady(pkgs, onProgress);
     try {
-      onProgress(`Menjalankan estimasi ${moduleDef.meta.name}...`);
+      onProgress(`Running ${moduleDef.meta.name} estimation...`);
       return await moduleDef.run(dataContext, config, { webr, reportProgress: onProgress });
     } finally {
       await webrRuntime.cleanupWorkspace();
