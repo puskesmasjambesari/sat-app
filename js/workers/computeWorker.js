@@ -1,15 +1,29 @@
 /**
- * computeWorker.js — ES Module Web Worker generik untuk seluruh modul ber-engine "js-worker".
- * Membangun ulang DataContext ringan di background thread sehingga modul menulis kode
- * dengan kontrak identik seperti engine "js-sync".
+ * computeWorker.js — Generic ES Module Web Worker for all "js-worker" modules (SAT v1.2).
+ * Rebuilds full DataContext (including SPSS-style Value Labels helpers) inside the worker thread.
  */
 
 function rebuildDataContext(snapshot) {
+  if (!snapshot) return null;
+
   return {
     meta: snapshot.meta,
     variables: snapshot.variables,
     getVariableMeta(varName) {
       return snapshot.variables.find((v) => v.name === varName) || null;
+    },
+    getValueLabels(varName) {
+      const found = snapshot.variables.find((v) => v.name === varName);
+      return found ? { ...(found.valueLabels || {}) } : {};
+    },
+    formatValueLabel(varName, value, missingText = "(Missing)") {
+      if (value === null || value === undefined) return missingText;
+      const found = snapshot.variables.find((v) => v.name === varName);
+      const key = String(value);
+      if (found?.valueLabels && Object.prototype.hasOwnProperty.call(found.valueLabels, key)) {
+        return found.valueLabels[key];
+      }
+      return key;
     },
     getColumn(varName) {
       const col = snapshot.columns[varName];
@@ -18,7 +32,7 @@ function rebuildDataContext(snapshot) {
     getMatrix(varNames, { missing = "listwise" } = {}) {
       const cols = varNames.map((n) => snapshot.columns[n]);
       if (cols.some((c) => !c)) {
-        throw new Error("Variabel tidak ditemukan pada snapshot data worker.");
+        throw new Error("One or more variables were not found in worker data snapshot.");
       }
       const nTotal = snapshot.meta.rowCount;
       const rows = [];
@@ -55,7 +69,7 @@ self.onmessage = async (event) => {
     const mod = await import(moduleUrl);
     const definition = mod.default;
     if (!definition || typeof definition.run !== "function") {
-      throw new Error("Modul tidak mengekspor fungsi run() sesuai kontrak SPEC.md.");
+      throw new Error("Module does not export a valid run() function per SPEC.md.");
     }
 
     const dataContext = rebuildDataContext(dataSnapshot);
@@ -71,7 +85,7 @@ self.onmessage = async (event) => {
     self.postMessage({
       jobId,
       type: "error",
-      error: err?.message || "Terjadi kesalahan komputasi di Web Worker."
+      error: err?.message || "An error occurred inside the computation Web Worker."
     });
   }
 };
