@@ -466,8 +466,8 @@ export function symmetricEigenvalues(Ain) {
 }
 
 /**
- * Exact Noncentral F CDF via Poisson-weighted Incomplete Beta series
- * Centered at Poisson mode for numerical stability at any noncentrality lambda >= 0.
+ * Exact Noncentral F CDF via Poisson-weighted Incomplete Beta series.
+ * Note: SAT distributions.js signature is regularizedIncompleteBeta(x, a, b).
  */
 export function noncentralFCDF(x, df1, df2, lambda) {
   if (!Number.isFinite(x) || x <= 0) return 0;
@@ -475,7 +475,7 @@ export function noncentralFCDF(x, df1, df2, lambda) {
   const lam = Math.max(0, lambda);
   const y = (df1 * x) / (df1 * x + df2);
   if (lam < 1e-12) {
-    return regularizedIncompleteBeta(df1 / 2, df2 / 2, y);
+    return regularizedIncompleteBeta(y, df1 / 2, df2 / 2);
   }
 
   const halfLam = 0.5 * lam;
@@ -483,13 +483,13 @@ export function noncentralFCDF(x, df1, df2, lambda) {
   const logP0 = -halfLam + j0 * Math.log(halfLam) - logGamma(j0 + 1);
   const p0 = Math.exp(logP0);
 
-  let sum = p0 * regularizedIncompleteBeta(df1 / 2 + j0, df2 / 2, y);
+  let sum = p0 * regularizedIncompleteBeta(y, df1 / 2 + j0, df2 / 2);
 
   // Sum upwards from j0 + 1
   let pj = p0;
   for (let j = j0 + 1; j <= j0 + 500; j++) {
     pj *= halfLam / j;
-    const term = pj * regularizedIncompleteBeta(df1 / 2 + j, df2 / 2, y);
+    const term = pj * regularizedIncompleteBeta(y, df1 / 2 + j, df2 / 2);
     sum += term;
     if (pj < 1e-13 && term < 1e-13) break;
   }
@@ -498,7 +498,7 @@ export function noncentralFCDF(x, df1, df2, lambda) {
   pj = p0;
   for (let j = j0 - 1; j >= 0; j--) {
     pj *= (j + 1) / halfLam;
-    const term = pj * regularizedIncompleteBeta(df1 / 2 + j, df2 / 2, y);
+    const term = pj * regularizedIncompleteBeta(y, df1 / 2 + j, df2 / 2);
     sum += term;
     if (pj < 1e-13 && term < 1e-13) break;
   }
@@ -789,11 +789,22 @@ export function computeTermHypotheses(Xw, Yw, terms, fullFit, ssType) {
       );
     } else if (ssType === "2") {
       if (term.type === "intercept") {
-        const zeroFit = computeZeroModelSSCP(Yw);
-        const intFit = computeResidualSSCP(subColumns(Xw, term.cols), Yw);
-        dfTerm = intFit.rank - zeroFit.rank;
+        // In Type II SS, factors contain Intercept, whereas covariates do NOT.
+        // Therefore Intercept is adjusted for all covariates: R(Intercept | Covariates).
+        const baseCols = [];
+        for (let otherIdx = 0; otherIdx < terms.length; otherIdx++) {
+          if (terms[otherIdx].type === "covariate") {
+            for (const c of terms[otherIdx].cols) baseCols.push(c);
+          }
+        }
+        const withCols = baseCols.concat(term.cols);
+        const baseFit = baseCols.length > 0
+          ? computeResidualSSCP(subColumns(Xw, baseCols), Yw)
+          : computeZeroModelSSCP(Yw);
+        const withFit = computeResidualSSCP(subColumns(Xw, withCols), Yw);
+        dfTerm = withFit.rank - baseFit.rank;
         H = Array.from({ length: m }, (_, a) =>
-          Array.from({ length: m }, (_, b) => zeroFit.E[a][b] - intFit.E[a][b])
+          Array.from({ length: m }, (_, b) => baseFit.E[a][b] - withFit.E[a][b])
         );
       } else {
         const excludeSet = new Set(term.cols);
@@ -916,7 +927,7 @@ export function buildEMMVector(factorsMeta, covMeans, terms, pCols, factorLevelA
 }
 
 /**
- * Heteroskedasticity-Consistent (HC0, HC1, HC2, HC3, HC4) Robust Standard Errors
+ * Heteroskedasticity-Consistent (HC0, HC1, HC2, HC3, HC4) Robust Standard Errors.
  * Works seamlessly for both OLS and WLS (using Xw, weightedResiduals, leverages).
  */
 export function computeRobustSE(fit, yIdx, hcMethod = "HC3") {
@@ -983,7 +994,6 @@ export function computeRobustSE(fit, yIdx, hcMethod = "HC3") {
   const seArr = new Array(p).fill(null);
   for (let c = 0; c < p; c++) {
     if (isRedundant[c]) continue;
-    // tmp_j = sum_i gInv[c][i] * meat[i][j]
     let varC = 0;
     for (let j = 0; j < p; j++) {
       if (isRedundant[j]) continue;
