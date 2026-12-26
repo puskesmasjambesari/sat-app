@@ -1,7 +1,7 @@
 /**
- * Ribbon & Shell Controller — SAT v1.1
- * Mengelola Top Bar, File Menu, Analysis Ribbon (dengan sub-kelompok & requiresData),
- * Welcome Dropzone, Modal Data Library, Modal Pemilih Sheet Excel, dan Toast.
+ * Ribbon & Shell Controller — SAT v1.2 (100% English UI)
+ * Handles Top Bar, File Menu, New Blank Dataset modal, Analysis Ribbon,
+ * Welcome Dropzone, Data Library modal, Excel Sheet Picker, and Toast notifications.
  */
 import { eventBus, EVENTS } from "../core/eventBus.js";
 import { dataStore } from "../core/dataStore.js";
@@ -14,6 +14,7 @@ export class RibbonUI {
 
     this.elFileBtn = document.getElementById("btn-file-menu");
     this.elFileDropdown = document.getElementById("file-dropdown");
+    this.elActNewData = document.getElementById("act-new-data");
     this.elActOpenFile = document.getElementById("act-open-file");
     this.elActOpenPresets = document.getElementById("act-open-presets");
     this.elActExportCsv = document.getElementById("act-export-csv");
@@ -33,10 +34,17 @@ export class RibbonUI {
 
     this.elDropzone = document.getElementById("welcome-dropzone");
     this.elBtnWelcomeBrowse = document.getElementById("btn-welcome-browse");
+    this.elBtnWelcomeNew = document.getElementById("btn-welcome-new");
     this.elWelcomePresetList = document.getElementById("welcome-preset-list");
 
     this.elModalPresets = document.getElementById("modal-presets");
     this.elModalPresetList = document.getElementById("modal-preset-list");
+
+    this.elModalNewData = document.getElementById("modal-new-data");
+    this.elNewDsName = document.getElementById("new-ds-name");
+    this.elNewDsRows = document.getElementById("new-ds-rows");
+    this.elNewDsCols = document.getElementById("new-ds-cols");
+    this.elBtnConfirmNewData = document.getElementById("btn-confirm-new-data");
 
     this.elModalSheet = document.getElementById("modal-sheet-picker");
     this.elSheetDesc = document.getElementById("sheet-picker-desc");
@@ -80,6 +88,17 @@ export class RibbonUI {
     });
   }
 
+  _updateDatasetBadge(meta) {
+    if (!meta) {
+      this.elDatasetBadge.classList.add("empty");
+      this.elDatasetBadgeText.textContent = "No dataset loaded";
+      return;
+    }
+    const sheetLabel = meta.sheetName ? ` [${meta.sheetName}]` : "";
+    this.elDatasetBadge.classList.remove("empty");
+    this.elDatasetBadgeText.textContent = `${meta.name}${sheetLabel} — ${meta.rowCount.toLocaleString("en-US")} × ${meta.colCount}`;
+  }
+
   _bindEvents() {
     this.elFileBtn.addEventListener("click", (e) => {
       e.stopPropagation();
@@ -87,6 +106,30 @@ export class RibbonUI {
       const willOpen = this.elFileDropdown.classList.contains("hidden");
       this.elFileDropdown.classList.toggle("hidden", !willOpen);
       this.elFileBtn.setAttribute("aria-expanded", String(willOpen));
+    });
+
+    const openNewDataModal = (e) => {
+      e?.stopPropagation();
+      this._closeFileDropdown();
+      this.elModalNewData.classList.remove("hidden");
+      this.elNewDsName.focus();
+      this.elNewDsName.select();
+    };
+
+    this.elActNewData?.addEventListener("click", openNewDataModal);
+    this.elBtnWelcomeNew?.addEventListener("click", openNewDataModal);
+
+    this.elBtnConfirmNewData?.addEventListener("click", () => {
+      const name = this.elNewDsName.value.trim() || "Untitled_Dataset";
+      const rows = Number(this.elNewDsRows.value) || 20;
+      const cols = Number(this.elNewDsCols.value) || 5;
+      this.elModalNewData.classList.add("hidden");
+      dataStore.createEmptyDataset({ name, rows, cols });
+      this.showToast(`Blank dataset "${name}" created (${rows} × ${cols}).`, "success");
+    });
+
+    this.elModalNewData?.addEventListener("click", (e) => {
+      if (e.target === this.elModalNewData) this.elModalNewData.classList.add("hidden");
     });
 
     this.elActOpenFile.addEventListener("click", () => {
@@ -118,7 +161,7 @@ export class RibbonUI {
     this.elActCloseData.addEventListener("click", () => {
       this._closeFileDropdown();
       dataStore.clear();
-      this.showToast("Dataset aktif ditutup.", "info");
+      this.showToast("Active dataset closed.", "info");
     });
 
     this.elHiddenFileInput.addEventListener("change", (e) => {
@@ -207,18 +250,16 @@ export class RibbonUI {
       if (e.key === "Escape") {
         this._closeFileDropdown();
         this._closeRibbonDropdown();
-        this.elModalPresets.classList.add("hidden");
+        ["modal-presets", "modal-new-data", "modal-variable", "modal-value-labels"].forEach((id) => {
+          document.getElementById(id)?.classList.add("hidden");
+        });
       }
     });
   }
 
   _subscribeBus() {
     eventBus.on(EVENTS.DATA_LOADED, (state) => {
-      const { name, sheetName, rowCount, colCount } = state.meta;
-      const sheetLabel = sheetName ? ` [${sheetName}]` : "";
-      this.elDatasetBadge.classList.remove("empty");
-      this.elDatasetBadgeText.textContent = `${name}${sheetLabel} — ${rowCount.toLocaleString("id-ID")} × ${colCount}`;
-
+      this._updateDatasetBadge(state.meta);
       this.elBtnViewData.disabled = false;
       this.elBtnViewAnalysis.disabled = false;
       this.elActExportCsv.disabled = false;
@@ -226,10 +267,12 @@ export class RibbonUI {
       this._syncRibbonAvailability();
     });
 
-    eventBus.on(EVENTS.DATA_CLOSED, () => {
-      this.elDatasetBadge.classList.add("empty");
-      this.elDatasetBadgeText.textContent = "Belum ada dataset dimuat";
+    eventBus.on(EVENTS.DATA_MUTATED, () => {
+      this._updateDatasetBadge(dataStore.getMeta());
+    });
 
+    eventBus.on(EVENTS.DATA_CLOSED, () => {
+      this._updateDatasetBadge(null);
       this.elBtnViewData.disabled = true;
       this.elBtnViewAnalysis.disabled = true;
       this.elActExportCsv.disabled = true;
@@ -266,17 +309,17 @@ export class RibbonUI {
       this._presets = Array.isArray(json.presets) ? json.presets : [];
       this._renderPresetLists();
     } catch (err) {
-      const errHtml = `<div class="preset-loading">Gagal memuat daftar preset. Pastikan aplikasi dibuka lewat HTTP server (bukan file://).</div>`;
+      const errHtml = `<div class="preset-loading">Failed to load preset list. Ensure SAT is served via an HTTP server (not file://).</div>`;
       this.elWelcomePresetList.innerHTML = errHtml;
       this.elModalPresetList.innerHTML = errHtml;
-      console.error("[RibbonUI] Gagal memuat manifest preset:", err);
+      console.error("[RibbonUI] Failed to load preset manifest:", err);
     }
   }
 
   _renderPresetLists() {
     const html =
       this._presets.length === 0
-        ? `<div class="preset-loading">Belum ada dataset preset terdaftar.</div>`
+        ? `<div class="preset-loading">No preset datasets available.</div>`
         : this._presets
             .map(
               (p) => `
@@ -311,7 +354,7 @@ export class RibbonUI {
     try {
       this.elModalPresets.classList.add("hidden");
       await dataStore.loadPreset(preset);
-      this.showToast(`Preset "${preset.name}" berhasil dimuat.`, "success");
+      this.showToast(`Preset "${preset.name}" loaded.`, "success");
     } catch (err) {
       this.showToast(err.message, "error");
     }
@@ -324,19 +367,19 @@ export class RibbonUI {
       });
       if (result) {
         this.showToast(
-          `Dataset "${result.meta.name}" dimuat (${result.meta.rowCount} baris × ${result.meta.colCount} kolom).`,
+          `Dataset "${result.meta.name}" loaded (${result.meta.rowCount} rows × ${result.meta.colCount} columns).`,
           "success"
         );
       }
     } catch (err) {
-      console.error("[RibbonUI] Import gagal:", err);
-      this.showToast(err.message || "Gagal membaca file dataset.", "error");
+      console.error("[RibbonUI] Import failed:", err);
+      this.showToast(err.message || "Failed to read dataset file.", "error");
     }
   }
 
   _openSheetPickerModal(sheetNames, fileName) {
     return new Promise((resolve) => {
-      this.elSheetDesc.textContent = `File "${fileName}" memiliki ${sheetNames.length} worksheet. Pilih sheet yang akan dimuat ke SAT:`;
+      this.elSheetDesc.textContent = `"${fileName}" contains ${sheetNames.length} worksheets. Select one to load into SAT:`;
       this.elSheetList.innerHTML = sheetNames
         .map(
           (name, idx) => `
@@ -387,7 +430,7 @@ export class RibbonUI {
 
       const isReady = mod.status === "ready";
       const badgeClass = isReady ? "engine-tag ready" : "engine-tag";
-      const badgeLabel = isReady ? mod.engine : "Migrasi ST";
+      const badgeLabel = isReady ? mod.engine : "Planned";
 
       htmlParts.push(`
         <button class="ribbon-subitem" type="button" data-mod-id="${mod.id}">
@@ -414,7 +457,7 @@ export class RibbonUI {
         if (!modMeta) return;
 
         if (modMeta.requiresData !== false && !dataStore.hasData()) {
-          this.showToast("Muat dataset terlebih dahulu sebelum menjalankan analisis ini.", "info");
+          this.showToast("Please load or create a dataset first.", "info");
           return;
         }
 
@@ -427,7 +470,7 @@ export class RibbonUI {
             eventBus.emit(EVENTS.VIEW_CHANGED, "analysis");
           }
           this.showToast(
-            `Modul "${modMeta.name}" sudah terdaftar di SAT dan siap diisi pada sesi migrasi ST Engine.`,
+            `Module "${modMeta.name}" is registered and queued for ST Engine migration.`,
             "info"
           );
         }
@@ -460,7 +503,7 @@ export class RibbonUI {
     a.click();
     a.remove();
     URL.revokeObjectURL(url);
-    this.showToast("Dataset berhasil disimpan ke CSV.", "success");
+    this.showToast("Dataset saved as CSV.", "success");
   }
 
   showToast(message, type = "info") {
