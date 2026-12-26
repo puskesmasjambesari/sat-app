@@ -20,7 +20,7 @@ export const RIBBON_CATEGORIES = [
     requiresData: true,
     icon: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 18c4 0 5-12 9-12s5 12 9 12"/><line x1="12" y1="6" x2="12" y2="18" stroke-dasharray="2 2"/></svg>`,
     modules: [
-      { id: "independent-t-mw", name: "Independent T-Test & Mann-Whitney", engine: "js-sync", status: "planned", path: "../modules/hypothesis/independentTMW.js" },
+      { id: "independent-t-mw", name: "Independent T-Test & Mann-Whitney", engine: "js-sync", status: "ready", path: "../modules/hypothesis/independentTMW.js" },
       { id: "paired-t-wilcoxon", name: "Paired T-Test & Wilcoxon", engine: "js-sync", status: "planned", path: "../modules/hypothesis/pairedTWilcoxon.js" },
       { id: "anova-manova", name: "ANOVA & MANOVA", engine: "js-sync", status: "planned", path: "../modules/hypothesis/anovaManova.js" },
       { id: "chi-square", name: "Chi-Square Test", engine: "js-sync", status: "planned", path: "../modules/hypothesis/chiSquare.js" },
