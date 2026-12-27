@@ -61,7 +61,7 @@ export default {
     category: "regression",
     engine: "js-sync",
     requiresData: true,
-    version: "1.1.0",
+    version: "1.2.0",
     customPanel: false
   },
 
@@ -152,7 +152,7 @@ export default {
         {
           id: "infoCriteria",
           type: "checkbox",
-          label: "Information criteria (AIC, BIC, Log-Lik)",
+          label: "Information criteria (AIC, AICc, BIC, Log-Lik)",
           default: false
         },
         {
@@ -446,10 +446,14 @@ export default {
       : null;
 
     // ------------------------------------------------------------------------
-    // BLOCK A: DESCRIPTIVES & PEARSON CORRELATION (OPTIONAL)
+    // BLOCK A: DESCRIPTIVES & PEARSON CORRELATION (WLS-WEIGHTED WHEN WLS)
     // ------------------------------------------------------------------------
     if (opts.descriptives) {
-      const desc = computeDescriptivesAndCorrelations([yName, xName], [y, x]);
+      const desc = computeDescriptivesAndCorrelations([yName, xName], [y, x], weights);
+      const descNote = desc.isWLS
+        ? `Note. Weighted Least Squares (WLS) descriptive statistics weighted by ${wName} (N = ${model.n}; SPSS convention).`
+        : `Note. Listwise estimation sample (N = ${model.n}).`;
+
       blocks.push({
         id: "tbl_descriptives",
         type: "table",
@@ -464,9 +468,7 @@ export default {
           { key: "max", label: "Max", align: "right", format: "number", decimals: 3 }
         ],
         rows: desc.stats,
-        footnotes: [
-          `Note. Listwise estimation sample (N = ${model.n}).`
-        ]
+        footnotes: [descNote]
       });
 
       blocks.push({
@@ -487,7 +489,11 @@ export default {
             p: desc.corrP[0][1]
           }
         ],
-        footnotes: ["Note. Two-tailed significance test."]
+        footnotes: [
+          desc.isWLS
+            ? `Note. WLS-weighted Pearson correlation (Weight: ${wName}; two-tailed).`
+            : "Note. Two-tailed significance test."
+        ]
       });
     }
 
@@ -1031,7 +1037,7 @@ export default {
     }
 
     // ------------------------------------------------------------------------
-    // BLOCK H: RESIDUALS STATISTICS & CASEWISE DIAGNOSTICS
+    // BLOCK H: RESIDUALS STATISTICS & CASEWISE DIAGNOSTICS (EXACT SPSS PARITY)
     // ------------------------------------------------------------------------
     const outlierCutoff = Number.isFinite(Number(opts.outlierThreshold))
       ? Number(opts.outlierThreshold)
@@ -1044,6 +1050,10 @@ export default {
       });
 
       if (opts.residualsStats) {
+        const resStatNotes = [`Note. Dependent variable: ${yName}.`];
+        if (model.isWLS) {
+          resStatNotes.push("Under WLS, ZPRED and ZRESID are omitted (N = 0) in accordance with SPSS convention.");
+        }
         blocks.push({
           id: "tbl_residuals_stats",
           type: "table",
@@ -1057,7 +1067,7 @@ export default {
             { key: "n", label: "N", align: "right", format: "integer" }
           ],
           rows: resDiag.summaryRows,
-          footnotes: [`Note. Dependent variable: ${yName}.`]
+          footnotes: resStatNotes
         });
       }
 
@@ -1066,21 +1076,22 @@ export default {
         const mahalCutTxt = Number.isFinite(cw.mahalanobisCutoff)
           ? cw.mahalanobisCutoff.toFixed(3)
           : "—";
+        const flagMetric = model.isWLS ? "SRESID" : "Std. Residual";
 
         if (cw.flaggedCases.length > 0) {
           blocks.push({
             id: "tbl_casewise",
             type: "table",
-            title: `Casewise Diagnostics (|Std. Residual| > ${cw.threshold.toFixed(1)})`,
+            title: `Casewise Diagnostics (|${flagMetric}| > ${cw.threshold.toFixed(1)})`,
             columns: [
               { key: "caseNumber", label: "Case #", align: "right", format: "integer" },
               { key: "observed", label: yName, align: "right", format: "number", decimals: 3 },
               { key: "predicted", label: "Predicted", align: "right", format: "number", decimals: 3 },
               { key: "residual", label: "Residual", align: "right", format: "number", decimals: 3 },
-              { key: "zResid", label: "ZRESID", align: "right", format: "number", decimals: 3 },
+              { key: "zResid", label: model.isWLS ? "SRESID" : "ZRESID", align: "right", format: "number", decimals: 3 },
               { key: "sdResid", label: "SDRESID", align: "right", format: "number", decimals: 3 },
               { key: "mahalanobis", label: "Mahalanobis", align: "right", format: "number", decimals: 3 },
-              { key: "leverage", label: "Leverage (h)", align: "right", format: "number", decimals: 3 },
+              { key: "leverage", label: "Centered Lev.", align: "right", format: "number", decimals: 3 },
               { key: "cooksD", label: "Cook's D", align: "right", format: "number", decimals: 3 },
               { key: "dffits", label: "DFFITS", align: "right", format: "number", decimals: 3 }
             ],
@@ -1094,7 +1105,7 @@ export default {
             id: "notice_casewise",
             type: "notice",
             level: "info",
-            message: `Casewise Diagnostics: No observations exceeded |Std. Residual| > ${cw.threshold.toFixed(1)} (Max Cook's D = ${cw.maxCooksD.toFixed(3)}, D > 4/n: ${cw.highCooksCount}; Max Leverage = ${cw.maxLeverage.toFixed(3)}, h > 2p/n: ${cw.highLeverageCount}; Max Mahalanobis = ${cw.maxMahalanobis.toFixed(3)}, D² > ${mahalCutTxt}: ${cw.highMahalanobisCount}).`
+            message: `Casewise Diagnostics: No observations exceeded |${flagMetric}| > ${cw.threshold.toFixed(1)} (Max Cook's D = ${cw.maxCooksD.toFixed(3)}, D > 4/n: ${cw.highCooksCount}; Max Centered Leverage = ${cw.maxLeverage.toFixed(3)}, h > 2p/n: ${cw.highLeverageCount}; Max Mahalanobis = ${cw.maxMahalanobis.toFixed(3)}, D² > ${mahalCutTxt}: ${cw.highMahalanobisCount}).`
           });
         }
       }
