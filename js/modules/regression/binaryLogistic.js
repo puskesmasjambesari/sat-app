@@ -7,16 +7,19 @@
  *   - All 7 SPSS methods independently selectable per block:
  *       Enter, Forward (Conditional / LR / Wald), Backward (Conditional / LR / Wald)
  *   - SPSS-style Interaction Term Builder (A*B, A*B*C) per block
- *   - Per-variable Scale (Covariate / Factor), Reference Category (Last / First),
- *     Contrast Coding (Indicator / Simple / Deviation), SPSS Value Labels support
+ *   - Scrollable one-click multi-select Available Variables listbox (immune to select overflow guards)
+ *   - All 7 IBM SPSS Categorical Contrasts:
+ *       Indicator, Simple, Deviation, Difference, Helmert, Repeated, Polynomial
  *   - Optional Weights, Robust VCE (HC0 / HC1 STATA), Cluster-Robust SE (STATA)
  *   - Type III (Drop-1) LR Tests, Information-Weighted VIF/GVIF, Average Marginal Effects (AME)
  *   - Tie-Safe Hosmer-Lemeshow + Contingency Table, Covariate-Pattern GoF
- *   - Classification Table, Extended Metrics, Exact DeLong ROC AUC, Casewise Diagnostics & 4 SVG Plots
+ *   - Classification Table, Extended Metrics, Exact DeLong ROC AUC, Weighted Casewise & 4 SVG Plots
  */
 
 import {
   SPSS_METHODS,
+  SPSS_CONTRASTS,
+  CONTRASTS_WITH_REF,
   sortUniqueValues,
   parseTermParts,
   buildVariableSpecs,
@@ -139,7 +142,7 @@ function resolveDependentBinary(dataContext, depVar, rawDepCol, usedIndices, eve
     return { valid: false, uniq };
   }
 
-  let eventIdx = 1; // Default: higher / last sorted value = 1 (SPSS convention)
+  let eventIdx = 1;
   if (eventCategory === "__auto_first__") {
     eventIdx = 0;
   } else if (eventCategory && eventCategory !== "__auto_last__") {
@@ -180,7 +183,7 @@ export default {
     category: "regression",
     engine: "js-sync",
     requiresData: true,
-    version: "1.0.0",
+    version: "1.1.0",
     customPanel: true
   },
 
@@ -266,7 +269,6 @@ export default {
    * -------------------------------------------------------------------------- */
 
   getDefaultCustomConfig(variables) {
-    // Auto-hint first binary variable if present, else null
     const binVar = (variables || []).find((v) => v.uniqueCount === 2);
     return {
       dependent: binVar ? binVar.name : null,
@@ -349,11 +351,13 @@ export default {
     const numericVars = varList.filter((v) => v.dataType === "number");
     const allBaseUsed = getAllBaseVarsFromBlocks(c.blocks);
 
-    // Compact inline styles respecting ConfigPanel width & dropdown ellipsis rules
+    // Ephemeral selection order for click-to-toggle Available Variables listbox
+    const selectedOrder = [];
+
     const selStyle = "width:100%;min-width:0;max-width:100%;overflow:hidden;text-overflow:ellipsis;padding:5px 7px;font-size:12px;border:1px solid var(--border,#cbd5e1);border-radius:4px;background:#fff;";
     const lblStyle = "display:block;font-size:11px;font-weight:600;color:var(--text-secondary,#334155);margin-bottom:3px;";
     const cardStyle = "border:1px solid var(--border,#e2e8f0);border-radius:6px;padding:9px;margin-bottom:10px;background:var(--bg-subtle,#f8fafc);";
-    const btnMini = "padding:4px 8px;font-size:11px;font-weight:600;border-radius:4px;border:1px solid var(--border,#cbd5e1);background:#fff;color:#1e293b;cursor:pointer;";
+    const btnMini = "padding:5px 8px;font-size:11px;font-weight:600;border-radius:4px;border:1px solid var(--border,#cbd5e1);background:#fff;color:#1e293b;cursor:pointer;";
 
     // 1. Dependent Variable & Event Encoding
     let html = `<div style="${cardStyle}">`;
@@ -394,13 +398,35 @@ export default {
     }
     html += `</select>`;
 
-    html += `<label style="${lblStyle}">Available Variables (Ctrl/Shift-click for Interaction)</label>`;
-    html += `<select id="bl-avail-list" multiple size="5" style="width:100%;min-width:0;max-width:100%;font-size:12px;border:1px solid var(--border,#cbd5e1);border-radius:4px;padding:3px;background:#fff;margin-bottom:6px;">`;
-    for (const v of availVars) {
-      const badge = v.dataType === "string" || v.measure !== "scale" ? " [Cat]" : " [Num]";
-      html += `<option value="${escHtml(v.name)}">${escHtml(v.name)}${badge}</option>`;
+    html += `<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:3px;">`;
+    html += `<label style="font-size:11px;font-weight:600;color:var(--text-secondary,#334155);margin:0;">Available Variables (Click to select; dbl-click to add)</label>`;
+    html += `<span id="bl-sel-count" style="font-size:10.5px;color:#64748b;font-weight:600;">0 selected</span>`;
+    html += `</div>`;
+
+    if (availVars.length > 8) {
+      html += `<input type="text" id="bl-avail-filter" placeholder="Filter variables..." style="width:100%;box-sizing:border-box;padding:4px 7px;font-size:11.5px;border:1px solid #cbd5e1;border-radius:4px;margin-bottom:5px;background:#fff;">`;
     }
-    html += `</select>`;
+
+    // Scrollable interactive listbox (div with native vertical scrollbar — never blocked by select CSS)
+    html += `<div id="bl-avail-list" role="listbox" aria-multiselectable="true" style="height:155px;overflow-y:auto;overflow-x:hidden;border:1px solid var(--border,#cbd5e1);border-radius:4px;background:#fff;padding:3px;margin-bottom:6px;user-select:none;">`;
+    if (availVars.length === 0) {
+      html += `<div style="font-size:11px;color:#94a3b8;padding:12px 6px;text-align:center;">No available variables</div>`;
+    } else {
+      for (const v of availVars) {
+        const isCat = v.dataType === "string" || v.measure !== "scale";
+        const badgeTxt = isCat ? "Cat" : "Num";
+        const badgeBg = isCat ? "#fef3c7" : "#e0f2fe";
+        const badgeFg = isCat ? "#92400e" : "#075985";
+        html += `<div class="bl-avail-item" data-var="${escHtml(v.name)}" style="display:flex;align-items:center;justify-content:space-between;gap:6px;padding:4px 7px;margin-bottom:2px;border-radius:4px;border:1px solid transparent;cursor:pointer;font-size:12px;color:#0f172a;background:#fff;">`;
+        html += `<span style="display:flex;align-items:center;gap:6px;min-width:0;overflow:hidden;">`;
+        html += `<span class="bl-avail-chk" style="display:inline-flex;align-items:center;justify-content:center;width:14px;height:14px;flex-shrink:0;border-radius:3px;border:1px solid #cbd5e1;font-size:10px;font-weight:700;color:#fff;background:#fff;"></span>`;
+        html += `<span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${escHtml(v.name)}">${escHtml(v.name)}</span>`;
+        html += `</span>`;
+        html += `<span style="flex-shrink:0;font-size:10px;font-weight:600;padding:1px 5px;border-radius:3px;background:${badgeBg};color:${badgeFg};">${badgeTxt}</span>`;
+        html += `</div>`;
+      }
+    }
+    html += `</div>`;
 
     html += `<div style="display:flex;gap:5px;margin-bottom:8px;flex-wrap:wrap;">`;
     html += `<button type="button" id="bl-btn-add" style="${btnMini}flex:1;background:var(--primary,#1d4ed8);color:#fff;border-color:var(--primary,#1d4ed8);">+ Add to Block ${activeBlk.blockNumber}</button>`;
@@ -414,7 +440,7 @@ export default {
     }
     html += `</div>`;
 
-    html += `<div id="bl-terms-box" style="min-height:40px;max-height:118px;overflow-y:auto;border:1px solid #cbd5e1;border-radius:4px;background:#fff;padding:4px;">`;
+    html += `<div id="bl-terms-box" style="min-height:40px;max-height:120px;overflow-y:auto;border:1px solid #cbd5e1;border-radius:4px;background:#fff;padding:4px;">`;
     if (activeBlk.terms.length === 0) {
       html += `<div style="font-size:11px;color:#94a3b8;padding:6px;text-align:center;">No predictors in Block ${activeBlk.blockNumber}</div>`;
     } else {
@@ -432,24 +458,26 @@ export default {
     }
     html += `</div></div>`;
 
-    // 3. Predictor Scale & Categorical Coding (SPSS Categorical Dialog parity)
+    // 3. Predictor Scale & All 7 SPSS Categorical Contrasts
     if (allBaseUsed.length > 0) {
       html += `<div style="${cardStyle}">`;
-      html += `<div style="font-size:11px;font-weight:700;color:#1e3a8a;margin-bottom:6px;">Predictor Scale &amp; Categorical Coding</div>`;
-      html += `<div style="max-height:150px;overflow-y:auto;display:flex;flex-direction:column;gap:6px;">`;
+      html += `<div style="font-size:11px;font-weight:700;color:#1e3a8a;margin-bottom:6px;">Predictor Scale &amp; Categorical Contrast (SPSS)</div>`;
+      html += `<div style="max-height:170px;overflow-y:auto;display:flex;flex-direction:column;gap:6px;padding-right:2px;">`;
       for (const vName of allBaseUsed) {
         const meta = varMap.get(vName);
         const autoFac = meta ? (meta.dataType === "string" || meta.measure === "nominal" || meta.measure === "ordinal") : false;
         const ov = c.factorOverrides[vName] || {};
         const isFac = ov.isFactor !== undefined ? Boolean(ov.isFactor) : autoFac;
         const ref = ov.reference || "last";
-        const coding = ov.coding || "indicator";
         const isStringCol = meta && meta.dataType === "string";
+        let coding = ov.coding || "indicator";
+        if (coding === "polynomial" && isStringCol) coding = "indicator";
+        const showRef = CONTRASTS_WITH_REF.has(coding);
 
-        html += `<div style="background:#fff;border:1px solid #e2e8f0;border-radius:4px;padding:5px 6px;">`;
-        html += `<div style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:${isFac ? "4px" : "0"};">`;
+        html += `<div style="background:#fff;border:1px solid #e2e8f0;border-radius:4px;padding:6px 7px;">`;
+        html += `<div style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:${isFac ? "5px" : "0"};">`;
         html += `<span style="font-size:11.5px;font-weight:600;color:#0f172a;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${escHtml(vName)}">${escHtml(vName)}</span>`;
-        html += `<select class="bl-var-type" data-var="${escHtml(vName)}" style="min-width:0;max-width:110px;padding:2px 4px;font-size:11px;border:1px solid #cbd5e1;border-radius:3px;background:#fff;">`;
+        html += `<select class="bl-var-type" data-var="${escHtml(vName)}" style="min-width:0;max-width:115px;padding:2px 5px;font-size:11px;border:1px solid #cbd5e1;border-radius:3px;background:#fff;">`;
         if (!isStringCol) {
           html += `<option value="cov"${!isFac ? " selected" : ""}>Covariate</option>`;
         }
@@ -457,16 +485,21 @@ export default {
         html += `</select></div>`;
 
         if (isFac) {
-          html += `<div style="display:flex;gap:4px;">`;
-          html += `<select class="bl-var-ref" data-var="${escHtml(vName)}" style="flex:1;min-width:0;padding:2px 4px;font-size:10.5px;border:1px solid #cbd5e1;border-radius:3px;background:#fffbeb;">`;
-          html += `<option value="last"${ref === "last" ? " selected" : ""}>Ref: Last</option>`;
-          html += `<option value="first"${ref === "first" ? " selected" : ""}>Ref: First</option>`;
+          html += `<div style="display:flex;gap:5px;">`;
+          html += `<select class="bl-var-coding" data-var="${escHtml(vName)}" style="flex:1;min-width:0;padding:3px 5px;font-size:11px;border:1px solid #cbd5e1;border-radius:3px;background:#fff;">`;
+          for (const ct of SPSS_CONTRASTS) {
+            if (ct.numericOnly && isStringCol) continue;
+            html += `<option value="${ct.id}"${coding === ct.id ? " selected" : ""}>${escHtml(ct.label)}</option>`;
+          }
           html += `</select>`;
-          html += `<select class="bl-var-coding" data-var="${escHtml(vName)}" style="flex:1;min-width:0;padding:2px 4px;font-size:10.5px;border:1px solid #cbd5e1;border-radius:3px;background:#fff;">`;
-          html += `<option value="indicator"${coding === "indicator" ? " selected" : ""}>Indicator</option>`;
-          html += `<option value="simple"${coding === "simple" ? " selected" : ""}>Simple</option>`;
-          html += `<option value="deviation"${coding === "deviation" ? " selected" : ""}>Deviation</option>`;
-          html += `</select></div>`;
+
+          if (showRef) {
+            html += `<select class="bl-var-ref" data-var="${escHtml(vName)}" style="flex:1;min-width:0;padding:3px 5px;font-size:11px;border:1px solid #cbd5e1;border-radius:3px;background:#fffbeb;">`;
+            html += `<option value="last"${ref === "last" ? " selected" : ""}>Ref: Last</option>`;
+            html += `<option value="first"${ref === "first" ? " selected" : ""}>Ref: First</option>`;
+            html += `</select>`;
+          }
+          html += `</div>`;
         }
         html += `</div>`;
       }
@@ -496,7 +529,66 @@ export default {
 
     mountEl.innerHTML = html;
 
-    // Bind events cleanly
+    // Helper: sync selection styling on listbox items without re-rendering DOM
+    const updateSelBadge = () => {
+      const badge = mountEl.querySelector("#bl-sel-count");
+      if (badge) {
+        badge.textContent = `${selectedOrder.length} selected`;
+        badge.style.color = selectedOrder.length > 0 ? "#1d4ed8" : "#64748b";
+      }
+    };
+
+    const toggleItemSelection = (itemEl) => {
+      const vn = itemEl.getAttribute("data-var");
+      const pos = selectedOrder.indexOf(vn);
+      const chk = itemEl.querySelector(".bl-avail-chk");
+      if (pos === -1) {
+        selectedOrder.push(vn);
+        itemEl.style.background = "#dbeafe";
+        itemEl.style.borderColor = "#93c5fd";
+        itemEl.style.fontWeight = "600";
+        if (chk) {
+          chk.style.background = "#1d4ed8";
+          chk.style.borderColor = "#1d4ed8";
+          chk.textContent = "✓";
+        }
+      } else {
+        selectedOrder.splice(pos, 1);
+        itemEl.style.background = "#fff";
+        itemEl.style.borderColor = "transparent";
+        itemEl.style.fontWeight = "400";
+        if (chk) {
+          chk.style.background = "#fff";
+          chk.style.borderColor = "#cbd5e1";
+          chk.textContent = "";
+        }
+      }
+      updateSelBadge();
+    };
+
+    mountEl.querySelectorAll(".bl-avail-item").forEach((itemEl) => {
+      itemEl.addEventListener("click", () => toggleItemSelection(itemEl));
+      itemEl.addEventListener("dblclick", () => {
+        const vn = itemEl.getAttribute("data-var");
+        if (vn && !activeBlk.terms.includes(vn)) {
+          activeBlk.terms.push(vn);
+          clearErrors();
+          rerender();
+        }
+      });
+    });
+
+    const filterInput = mountEl.querySelector("#bl-avail-filter");
+    if (filterInput) {
+      filterInput.addEventListener("input", () => {
+        const q = filterInput.value.trim().toLowerCase();
+        mountEl.querySelectorAll(".bl-avail-item").forEach((itemEl) => {
+          const vn = (itemEl.getAttribute("data-var") || "").toLowerCase();
+          itemEl.style.display = !q || vn.includes(q) ? "flex" : "none";
+        });
+      });
+    }
+
     const depSel = mountEl.querySelector("#bl-dep-sel");
     if (depSel) {
       depSel.addEventListener("change", () => {
@@ -537,21 +629,14 @@ export default {
       });
     }
 
-    const getSelectedAvail = () => {
-      const box = mountEl.querySelector("#bl-avail-list");
-      if (!box) return [];
-      return Array.from(box.selectedOptions).map((o) => o.value);
-    };
-
     const addBtn = mountEl.querySelector("#bl-btn-add");
     if (addBtn) {
       addBtn.addEventListener("click", () => {
-        const picked = getSelectedAvail();
-        if (picked.length === 0) {
-          if (toast) toast("Select one or more variables first.", "info");
+        if (selectedOrder.length === 0) {
+          if (toast) toast("Click one or more variables in Available Variables first.", "info");
           return;
         }
-        for (const v of picked) {
+        for (const v of selectedOrder) {
           if (!activeBlk.terms.includes(v)) activeBlk.terms.push(v);
         }
         clearErrors();
@@ -562,12 +647,11 @@ export default {
     const intBtn = mountEl.querySelector("#bl-btn-interact");
     if (intBtn) {
       intBtn.addEventListener("click", () => {
-        const picked = getSelectedAvail();
-        if (picked.length < 2) {
-          if (toast) toast("Select 2 or more variables (Ctrl/Shift-click) to create an interaction.", "warning");
+        if (selectedOrder.length < 2) {
+          if (toast) toast("Click 2 or more variables in Available Variables to create an interaction.", "warning");
           return;
         }
-        const intTerm = picked.join("*");
+        const intTerm = selectedOrder.join("*");
         if (!activeBlk.terms.includes(intTerm)) {
           activeBlk.terms.push(intTerm);
         }
@@ -608,18 +692,6 @@ export default {
       });
     });
 
-    mountEl.querySelectorAll(".bl-var-ref").forEach((sel) => {
-      sel.addEventListener("change", () => {
-        const vn = sel.getAttribute("data-var");
-        c.factorOverrides[vn] = {
-          ...(c.factorOverrides[vn] || {}),
-          isFactor: true,
-          reference: sel.value
-        };
-        clearErrors();
-      });
-    });
-
     mountEl.querySelectorAll(".bl-var-coding").forEach((sel) => {
       sel.addEventListener("change", () => {
         const vn = sel.getAttribute("data-var");
@@ -627,6 +699,19 @@ export default {
           ...(c.factorOverrides[vn] || {}),
           isFactor: true,
           coding: sel.value
+        };
+        clearErrors();
+        rerender(); // Re-render to show/hide Ref: Last/First depending on contrast type
+      });
+    });
+
+    mountEl.querySelectorAll(".bl-var-ref").forEach((sel) => {
+      sel.addEventListener("change", () => {
+        const vn = sel.getAttribute("data-var");
+        c.factorOverrides[vn] = {
+          ...(c.factorOverrides[vn] || {}),
+          isFactor: true,
+          reference: sel.value
         };
         clearErrors();
       });
@@ -690,7 +775,6 @@ export default {
       return { valid: false, errors, warnings };
     }
 
-    // Validate variable existence & data constraints
     const needed = [c.dependent, ...allBaseVars];
     if (c.weightVar) needed.push(c.weightVar);
     if (c.clusterVar) needed.push(c.clusterVar);
@@ -702,7 +786,6 @@ export default {
     }
     if (errors.length > 0) return { valid: false, errors, warnings };
 
-    // Verify numeric type for covariates and weights
     for (const vn of allBaseVars) {
       const meta = dataContext.getVariableMeta(vn);
       const ov = c.factorOverrides[vn] || {};
@@ -797,14 +880,12 @@ export default {
       ? usedIndices.map((idx) => rawCols[c.clusterVar][idx])
       : null;
 
-    // Compact observation dictionary indexed 0..nUsed-1
     const obsMatrixObj = {};
     for (const vn of allBaseVars) {
       const col = rawCols[vn];
       obsMatrixObj[vn] = usedIndices.map((idx) => col[idx]);
     }
 
-    // Build Variable Specifications (Factors, Reference Categories, Coding, Mean-Centering)
     const varSpecs = buildVariableSpecs({
       dataContext,
       baseVarNames: allBaseVars,
@@ -818,7 +899,6 @@ export default {
       interactionVarsSet
     });
 
-    // Execute 3-Block Hierarchical Logistic Regression (7 SPSS methods per block)
     const activeBlocksInput = c.blocks.filter((b) => b.terms && b.terms.length > 0);
     const hier = runHierarchicalBinaryGlm({
       blocks: activeBlocksInput,
@@ -835,7 +915,6 @@ export default {
 
     const { finalDm, finalFit, fitNull, dmNull, blockResults, sumWeights } = hier;
 
-    // Variance-Covariance Estimator (Conventional / HC0 / HC1 / Cluster)
     const vceRes = computeGlmVce({
       fit: finalFit,
       X: finalDm.X,
@@ -845,7 +924,6 @@ export default {
 
     const outputBlocks = [];
 
-    // Technical Notices (Convergence, Separation, Redundancy, Centering)
     if (!finalFit.converged) {
       outputBlocks.push({
         id: "notice_convergence",
@@ -871,11 +949,14 @@ export default {
       });
     }
     if (c.weightVar) {
+      const weightParity = vceType === "conventional"
+        ? "Conventional VCE corresponds to R glm(weights) / STATA iweight."
+        : "Sandwich/Cluster VCE corresponds to STATA pweight pseudolikelihood.";
       outputBlocks.push({
         id: "notice_weights",
         type: "notice",
         level: "info",
-        message: `Weighted likelihood estimation applied using "${c.weightVar}" (Sum of weights = ${sumWeights.toFixed(3)}).`
+        message: `Weighted likelihood estimation applied using "${c.weightVar}" (Sum of weights = ${sumWeights.toFixed(3)}). ${weightParity}`
       });
     }
 
@@ -925,7 +1006,7 @@ export default {
     }
 
     // ------------------------------------------------------------------------
-    // 2. CATEGORICAL VARIABLES CODINGS (SPSS Parity)
+    // 2. CATEGORICAL VARIABLES CODINGS (ALL 7 SPSS CONTRASTS)
     // ------------------------------------------------------------------------
     const factorSpecs = allBaseVars.map((vn) => varSpecs[vn]).filter((sp) => sp && sp.isFactor);
     if (opts.showCategoricalCodings !== false && factorSpecs.length > 0) {
@@ -934,22 +1015,27 @@ export default {
         { key: "variable", label: "Factor", align: "left", format: "text" },
         { key: "category", label: "Category", align: "left", format: "text" },
         { key: "freq", label: "Frequency", align: "right", format: c.weightVar ? "number" : "integer", decimals: 2 },
-        { key: "scheme", label: "Coding", align: "left", format: "text" }
+        { key: "scheme", label: "Contrast", align: "left", format: "text" }
       ];
       for (let m = 0; m < maxDf; m++) {
         codingCols.push({ key: `c_${m}`, label: `(${m + 1})`, align: "right", format: "number", decimals: 3 });
       }
 
       const codingRows = [];
+      let anyRefShown = false;
       for (const sp of factorSpecs) {
-        const schemeName = sp.coding.charAt(0).toUpperCase() + sp.coding.slice(1);
+        const schemeText = sp.hasReference
+          ? `${sp.codingLabel} (${sp.reference === "first" ? "First" : "Last"})`
+          : sp.codingLabel;
+        if (sp.hasReference) anyRefShown = true;
+
         for (let k = 0; k < sp.levels.length; k++) {
-          const isRef = k === sp.refIdx;
+          const isRef = sp.hasReference && k === sp.refIdx;
           const row = {
             variable: k === 0 ? sp.name : "",
             category: isRef ? `${sp.levelLabels[k]} [Ref]` : sp.levelLabels[k],
             freq: sp.levelFreqs[k],
-            scheme: k === 0 ? `${schemeName} (${sp.reference === "first" ? "First" : "Last"})` : ""
+            scheme: k === 0 ? schemeText : ""
           };
           for (let m = 0; m < maxDf; m++) {
             row[`c_${m}`] = m < sp.df ? sp.contrastMat[k][m] : null;
@@ -964,7 +1050,9 @@ export default {
         title: "Categorical Variables Codings",
         columns: codingCols,
         rows: codingRows,
-        footnotes: ["Note. [Ref] indicates the reference category."]
+        footnotes: anyRefShown
+          ? ["Note. Parameter coding follows IBM SPSS contrast definitions. [Ref] indicates the reference category."]
+          : ["Note. Parameter coding follows IBM SPSS contrast definitions."]
       });
     }
 
@@ -1032,13 +1120,12 @@ export default {
     }
 
     // ------------------------------------------------------------------------
-    // 4. OMNIBUS TESTS OF MODEL COEFFICIENTS & MODEL SUMMARY (PER BLOCK)
+    // 4. OMNIBUS TESTS OF MODEL COEFFICIENTS & MODEL SUMMARY (FIX BUG #2: df >= 0)
     // ------------------------------------------------------------------------
     if (opts.showOmnibusSummary !== false) {
       const omniRows = [];
       const sumRows = [];
 
-      // Block 0 baseline row in Model Summary
       sumRows.push({
         block: "Block 0 (Null)",
         method: "Intercept only",
@@ -1058,7 +1145,7 @@ export default {
             block: `Block ${br.blockNumber} (Step ${lastStep.step})`,
             component: "Step",
             chi2: lastStep.stepChi2,
-            df: lastStep.stepDf,
+            df: Math.abs(lastStep.stepDf),
             p: lastStep.stepP
           });
         }
@@ -1066,14 +1153,14 @@ export default {
           block: `Block ${br.blockNumber}`,
           component: "Block",
           chi2: br.summary.blockChi2,
-          df: br.summary.blockDf,
+          df: Math.abs(br.summary.blockDf),
           p: br.summary.blockP
         });
         omniRows.push({
           block: `Block ${br.blockNumber}`,
           component: "Model",
           chi2: br.summary.modelChi2,
-          df: br.summary.modelDf,
+          df: Math.abs(br.summary.modelDf),
           p: br.summary.modelP
         });
 
@@ -1103,7 +1190,7 @@ export default {
         ],
         rows: omniRows,
         footnotes: [
-          `Note. Likelihood Ratio Chi-square tests. Block 0 -2 Log Likelihood = ${fitNull.deviance.toFixed(3)}.`
+          `Note. Likelihood Ratio Chi-square tests (negative Step Chi-square indicates term removal; SPSS convention). Block 0 -2 Log Likelihood = ${fitNull.deviance.toFixed(3)}.`
         ]
       });
 
@@ -1249,7 +1336,7 @@ export default {
     }
 
     // ------------------------------------------------------------------------
-    // 7. VARIABLES IN THE EQUATION (PARAMETER ESTIMATES — ALWAYS DISPLAYED)
+    // 7. VARIABLES IN THE EQUATION (FIX BUG #4: EXACT CENTERED FOOTNOTE CHECK)
     // ------------------------------------------------------------------------
     const paramRows = buildParameterTableRows({
       dm: finalDm,
@@ -1278,11 +1365,21 @@ export default {
       );
     }
 
+    // Check whether any continuous covariate actually retained in the final model was mean-centered
+    const finalCenteredVars = [];
+    for (const termId of hier.finalTerms) {
+      for (const pName of parseTermParts(termId)) {
+        if (varSpecs[pName]?.centered && !finalCenteredVars.includes(pName)) {
+          finalCenteredVars.push(pName);
+        }
+      }
+    }
+
     const paramNotes = [
       `Note. Standard errors: ${vceRes.vceLabel}. Exp(B) represents Odds Ratio for P(${c.dependent} = ${dep.eventLabel}).`
     ];
-    if (centerInteractions && interactionVarsSet.size > 0) {
-      paramNotes.push("Continuous covariates involved in interaction terms are mean-centered (indicated by '(c)').");
+    if (finalCenteredVars.length > 0) {
+      paramNotes.push(`Mean-centered interaction covariate(s): ${finalCenteredVars.join(", ")} (indicated by '(c)').`);
     }
 
     outputBlocks.push({
@@ -1436,20 +1533,20 @@ export default {
     }
 
     // ------------------------------------------------------------------------
-    // 12. PARAMETER COVARIANCE & CORRELATION MATRICES (Explicit Table Schema)
+    // 12. PARAMETER COVARIANCE & CORRELATION MATRICES (STRICTLY SYMMETRIC)
     // ------------------------------------------------------------------------
     if (opts.showCovMatrix || opts.showCorMatrix) {
       const mats = buildCovCorMatrices(finalDm, finalFit, vceRes.cov);
-      const colDefs = mats.headers.map((h, i) => ({
+      const baseColDefs = mats.headers.map((h, i) => ({
         key: `c_${i}`,
         label: h,
         align: i === 0 ? "left" : "right",
         format: i === 0 ? "text" : "number",
-        decimals: opts.showCovMatrix ? 5 : 3
+        decimals: 3
       }));
 
       if (opts.showCovMatrix) {
-        const covColDefs = colDefs.map((cd, i) => (i === 0 ? cd : { ...cd, decimals: 5 }));
+        const covColDefs = baseColDefs.map((cd, i) => (i === 0 ? cd : { ...cd, decimals: 5 }));
         const covTableRows = mats.covRows.map((arr) => {
           const obj = {};
           arr.forEach((v, i) => { obj[`c_${i}`] = v; });
@@ -1466,7 +1563,7 @@ export default {
       }
 
       if (opts.showCorMatrix) {
-        const corColDefs = colDefs.map((cd, i) => (i === 0 ? cd : { ...cd, decimals: 3 }));
+        const corColDefs = baseColDefs.map((cd, i) => (i === 0 ? cd : { ...cd, decimals: 3 }));
         const corTableRows = mats.corRows.map((arr) => {
           const obj = {};
           arr.forEach((v, i) => { obj[`c_${i}`] = v; });
@@ -1544,13 +1641,14 @@ export default {
     }
 
     // ------------------------------------------------------------------------
-    // 14. CASEWISE DIAGNOSTICS (OUTLIERS)
+    // 14. CASEWISE DIAGNOSTICS (FIX BUG #3: WEIGHT-SCALED RESIDUALS & COOK'S D)
     // ------------------------------------------------------------------------
     const needCasewise = Boolean(opts.showCasewise || opts.plotDiagnostics);
     const cwRes = needCasewise
       ? computeCasewiseDiagnostics({
           y: dep.y,
           mu: finalFit.mu,
+          weights,
           leverage: finalFit.leverage,
           usedIndices,
           cutoff,
@@ -1571,6 +1669,10 @@ export default {
           leverage: rec.leverage,
           cooksD: rec.cooksD
         }));
+        const cwNote = c.weightVar
+          ? `Note. Case numbers reflect original 1-based dataset row indices. Weighted residuals scaled by sqrt(w_i) (R glm parity). Cook's D = r_P^2 * h / (rank * (1 − h)^2). ${cwRes.outliers.length} of ${nUsed} cases flagged.`
+          : `Note. Case numbers reflect original 1-based dataset row indices. Cook's D = r_P^2 * h / (rank * (1 − h)^2). ${cwRes.outliers.length} of ${nUsed} cases flagged.`;
+
         outputBlocks.push({
           id: "tbl_casewise",
           type: "table",
@@ -1586,9 +1688,7 @@ export default {
             { key: "cooksD", label: "Cook's D", align: "right", format: "number", decimals: 4 }
           ],
           rows: cwRows,
-          footnotes: [
-            `Note. Case numbers reflect original 1-based dataset row indices. Cook's D = r_P^2 * h / (rank * (1 − h)^2). ${cwRes.outliers.length} of ${nUsed} cases flagged.`
-          ]
+          footnotes: [cwNote]
         });
       } else {
         outputBlocks.push({
