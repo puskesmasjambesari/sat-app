@@ -12,12 +12,9 @@
  *   - Covariate-Pattern Pearson & Deviance GoF (STATA estat gof parity)
  *   - Classification Table & Extended Metrics (Acc, Sens, Spec, PPV, NPV, F1, MCC, Brier)
  *   - Exact O(n log n) ROC Curve & DeLong (1988) Nonparametric AUC SE, CI & Tie-Corrected p-value
- *   - Casewise Diagnostics (Pearson ZResid, Std. Deviance Resid, Leverage, Cook's Distance)
- *   - 4 Publication-Quality Vector SVG Plots:
- *       1) ROC Curve
- *       2) Sigmoid Predicted Probabilities Plot (p-hat vs linear predictor eta with CI band)
- *       3) Classification Distribution Plot (Observed Groups vs Predicted Probabilities)
- *       4) Standardized Residuals & Cook's Distance Diagnostic Plot
+ *   - Weighted & Unweighted Casewise Diagnostics (Pearson ZResid, Std. Deviance Resid, Leverage,
+ *     Cook's Distance — R glm & SPSS parity)
+ *   - 4 Publication-Quality Vector SVG Plots
  */
 
 import { normalQuantile } from "../../core/math/distributions.js";
@@ -33,11 +30,9 @@ export function computeHosmerLemeshow(y, mu, weights, targetGroups = 10) {
     return { valid: false, chi2: NaN, df: 0, p: NaN, nGroups: 0, table: [] };
   }
 
-  // Sort observations by predicted probability ascending
   const idx = Array.from({ length: n }, (_, i) => i);
   idx.sort((a, b) => mu[a] - mu[b]);
 
-  // Collapse exact ties in predicted probability so tied cases are never split across groups
   const clusters = [];
   const TIE_EPS = 1e-12;
   let totalW = 0;
@@ -84,10 +79,7 @@ export function computeHosmerLemeshow(y, mu, weights, targetGroups = 10) {
       const remGroupsAfter = Gtarget - 1 - g;
 
       if (!isLast && gW > 0) {
-        // Reserve at least 1 cluster for each remaining group
         if (remClusters <= remGroupsAfter) break;
-
-        // SPSS rule: add next cluster only if it moves cumulative weight closer to targetCum
         const distBefore = Math.abs(cumW - targetCum);
         const distAfter = Math.abs(cumW + cl.wSum - targetCum);
         if (distAfter > distBefore) break;
@@ -331,7 +323,6 @@ export function computeRocAndDeLongAuc(y, mu, weights, ciLevel = 95) {
 
   const auc = aucSum / W1;
 
-  // DeLong (1988) structural variance components
   let s10 = 0;
   for (let i = 0; i < pos.length; i++) {
     const d = v10[i] - auc;
@@ -351,7 +342,6 @@ export function computeRocAndDeLongAuc(y, mu, weights, ciLevel = 95) {
   const ciLower = Math.max(0, auc - zCrit * seDeLong);
   const ciUpper = Math.min(1, auc + zCrit * seDeLong);
 
-  // Exact tie-corrected Mann-Whitney null variance under H0: AUC = 0.5 (SPSS parity)
   const combined = [];
   for (let i = 0; i < y.length; i++) combined.push({ p: mu[i], y: y[i], w: weights[i] });
   combined.sort((a, b) => b.p - a.p);
@@ -385,7 +375,6 @@ export function computeRocAndDeLongAuc(y, mu, weights, ciLevel = 95) {
   const zNull = seNull > 1e-15 ? (auc - 0.5) / seNull : NaN;
   const pNull = Number.isFinite(zNull) ? safeChi2PValue(zNull * zNull, 1) : NaN;
 
-  // Downsample ROC polyline if very large while keeping corners & endpoints
   let plotPoints = points;
   if (points.length > 400) {
     plotPoints = [points[0]];
@@ -409,12 +398,13 @@ export function computeRocAndDeLongAuc(y, mu, weights, ciLevel = 95) {
 }
 
 /* ============================================================================
- * 5. CASEWISE DIAGNOSTICS (Pearson ZResid, Std. Deviance, Leverage, Cook's D)
+ * 5. CASEWISE DIAGNOSTICS (Weighted & Unweighted — R glm & SPSS Parity)
  * ============================================================================ */
 
 export function computeCasewiseDiagnostics({
   y,
   mu,
+  weights = null,
   leverage,
   usedIndices,
   cutoff = 0.5,
@@ -428,19 +418,23 @@ export function computeCasewiseDiagnostics({
 
   for (let i = 0; i < n; i++) {
     const p = Math.min(1 - 1e-15, Math.max(1e-15, mu[i]));
+    const w = weights ? Math.max(0, Number(weights[i])) : 1;
+    const sqrtW = Math.sqrt(w);
     const h = Math.min(0.999999, Math.max(0, leverage[i] || 0));
     const oneMinusH = Math.max(1e-12, 1 - h);
 
-    // Raw Pearson residual (SPSS ZResid)
-    const pearsonResid = (y[i] - p) / Math.sqrt(p * (1 - p));
+    // Weighted Pearson residual: sqrt(w) * (y - p) / sqrt(p*(1 - p))
+    // Matches SPSS ZResid when w = 1 and R residuals(mod, "pearson") when weighted
+    const pearsonResid = sqrtW * ((y[i] - p) / Math.sqrt(p * (1 - p)));
     const stdPearsonResid = pearsonResid / Math.sqrt(oneMinusH);
 
-    // Deviance residual & Standardized Deviance residual (SPSS SResid / R rstandard)
+    // Weighted Deviance residual & Standardized Deviance residual
+    // Matches SPSS SResid when w = 1 and R rstandard(mod, "deviance") when weighted
     const devSq = y[i] === 1 ? -2 * Math.log(p) : -2 * Math.log(1 - p);
-    const devResid = (y[i] >= p ? 1 : -1) * Math.sqrt(Math.max(0, devSq));
+    const devResid = sqrtW * (y[i] >= p ? 1 : -1) * Math.sqrt(Math.max(0, devSq));
     const stdDevResid = devResid / Math.sqrt(oneMinusH);
 
-    // GLM Cook's Distance (R / JASP parity): r_P^2 * h / (rank * (1 - h)^2)
+    // GLM Cook's Distance (exact R cooks.distance(mod) parity)
     const cooksD = (pearsonResid * pearsonResid * h) / (pRank * oneMinusH * oneMinusH);
     const predGroup = p >= cutoff ? 1 : 0;
 
@@ -482,9 +476,6 @@ function escSvg(str) {
     .replace(/"/g, "&quot;");
 }
 
-/**
- * 6.1 ROC Curve SVG
- */
 export function buildRocCurveSVG(rocResult, eventLabel = "1", ciLevel = 95) {
   const W = 560, H = 400;
   const padL = 62, padR = 26, padT = 34, padB = 54;
@@ -532,9 +523,6 @@ export function buildRocCurveSVG(rocResult, eventLabel = "1", ciLevel = 95) {
   ].join("");
 }
 
-/**
- * 6.2 Predicted Probabilities S-Curve SVG (p-hat vs Linear Predictor eta with Exact CI Band)
- */
 export function buildSigmoidCurveSVG({
   X,
   y,
@@ -551,7 +539,6 @@ export function buildSigmoidCurveSVG({
   const n = y.length;
   const p = fit.beta.length;
 
-  // Compute pointwise SE(eta_i) = sqrt(x_i^T * V * x_i)
   const items = new Array(n);
   let etaMin = Infinity;
   let etaMax = -Infinity;
@@ -600,7 +587,6 @@ export function buildSigmoidCurveSVG({
   const toX = (eta) => padL + ((eta - etaMin) / (etaMax - etaMin)) * pw;
   const toY = (prob) => padT + (1 - prob) * ph;
 
-  // Gridlines
   let grid = "";
   for (let i = 0; i <= 5; i++) {
     const pv = i * 0.2;
@@ -615,7 +601,6 @@ export function buildSigmoidCurveSVG({
     grid += `<text x="${gx.toFixed(1)}" y="${H - padB + 18}" text-anchor="middle" font-size="11" fill="#475569">${ev.toFixed(1)}</text>`;
   }
 
-  // Pointwise CI band polygon (downsample gently if n > 250)
   const stride = Math.max(1, Math.floor(n / 200));
   const bandItems = [];
   for (let i = 0; i < n; i += stride) bandItems.push(items[i]);
@@ -629,7 +614,6 @@ export function buildSigmoidCurveSVG({
     ciPoly += `${toX(bandItems[i].eta).toFixed(1)},${toY(bandItems[i].pLow).toFixed(1)} `;
   }
 
-  // Smooth theoretical sigmoid curve over [etaMin, etaMax]
   const curvePts = [];
   const nGrid = 120;
   for (let k = 0; k <= nGrid; k++) {
@@ -637,13 +621,11 @@ export function buildSigmoidCurveSVG({
     curvePts.push(`${toX(e).toFixed(1)},${toY(linkFn.invLink(e)).toFixed(1)}`);
   }
 
-  // Observed points (capped at 600 points for crisp rendering)
   const ptStride = Math.max(1, Math.ceil(n / 600));
   let dots = "";
   for (let i = 0; i < n; i += ptStride) {
     const it = items[i];
     const cx = toX(it.eta).toFixed(1);
-    // Slight vertical offset inside [0,1] bounds so dots stay clean on axis
     const cy = toY(it.y === 1 ? 0.985 : 0.015).toFixed(1);
     const fill = it.y === 1 ? "#059669" : "#dc2626";
     dots += `<circle cx="${cx}" cy="${cy}" r="2.7" fill="${fill}" fill-opacity="0.65"/>`;
@@ -675,9 +657,6 @@ export function buildSigmoidCurveSVG({
   ].join("");
 }
 
-/**
- * 6.3 Classification Distribution Plot SVG (SPSS Observed Groups & Predicted Probabilities)
- */
 export function buildClassificationPlotSVG({
   y,
   mu,
@@ -764,9 +743,6 @@ export function buildClassificationPlotSVG({
   ].join("");
 }
 
-/**
- * 6.4 Residuals & Cook's Distance Dual-Panel Diagnostic SVG
- */
 export function buildInfluenceDiagnosticsSVG(allCases, threshold = 2.0) {
   const n = allCases.length;
   const W = 680, H = 300;
@@ -776,7 +752,6 @@ export function buildInfluenceDiagnosticsSVG(allCases, threshold = 2.0) {
 
   const stride = Math.max(1, Math.ceil(n / 400));
 
-  // Panel 1: Standardized Deviance Residuals vs Case Index
   let maxAbsR = Math.max(threshold + 0.5, 2.5);
   for (let i = 0; i < n; i++) {
     const a = Math.abs(allCases[i].stdDevResid);
@@ -808,7 +783,6 @@ export function buildInfluenceDiagnosticsSVG(allCases, threshold = 2.0) {
   p1Svg += `<line x1="${padL}" y1="${padT}" x2="${padL}" y2="${padT + panelH}" stroke="#334155" stroke-width="1.3"/>`;
   p1Svg += `<text x="${(padL + panelW / 2).toFixed(1)}" y="${H - 12}" text-anchor="middle" font-size="11" font-weight="600" fill="#1e293b">Observation Index</text>`;
 
-  // Panel 2: Cook's Distance vs Case Index
   const p2Left = padL + panelW + gap;
   const cookRef = n > 0 ? 4 / n : 0.1;
   let maxCook = Math.max(cookRef * 1.5, 0.05);
