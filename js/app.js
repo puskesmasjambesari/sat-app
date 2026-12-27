@@ -81,7 +81,7 @@ class SATApp {
 
     window.addEventListener("mousemove", (e) => {
       if (!isDragging) return;
-      const minW = 280;
+      const minW = 300;
       const maxW = Math.min(720, window.innerWidth * 0.58);
       const nextW = Math.max(minW, Math.min(maxW, e.clientX));
       this.elConfigPanel.style.width = `${nextW}px`;
