@@ -1,6 +1,7 @@
 /**
- * linearCore.js — Shared Linear Regression Core Engine (OLS / WLS / Robust SE / Forecasting)
- * Designed for Simple Linear Regression, Multiple Linear Regression, Curve Estimation, and 2SLS.
+ * linearCore.js — Shared Linear Regression Core Engine
+ * Supports OLS / WLS, Robust SE (HC0–HC4, HAC Newey-West), Hierarchical Model Comparison,
+ * Variable Selection (Forward / Backward / Stepwise), Excluded Variables, and Forecasting.
  * Zero DOM dependencies; uses SAT core math utilities exclusively.
  */
 
@@ -10,8 +11,7 @@ import {
   dot,
   matMul,
   matVecMul,
-  invertMatrix,
-  solveLinear
+  invertMatrix
 } from "../../core/math/linalg.js";
 
 import {
@@ -27,16 +27,11 @@ import {
 /**
  * Computes a column-pivoted Householder QR decomposition of an n x k matrix A
  * and solves min ||A * beta - b||_2 cleanly even under rank deficiency.
- *
- * @param {number[][]} A - Design matrix (n x k), already weighted if WLS
- * @param {number[]} b - Response vector (length n), already weighted if WLS
- * @param {number} [tolFactor=1e-11]
  */
 export function qrSolveRankRevealing(A, b, tolFactor = 1e-11) {
   const n = A.length;
   const k = A[0].length;
 
-  // Work on copies: R starts as copy of A, qtB starts as copy of b
   const R = new Array(n);
   for (let i = 0; i < n; i++) R[i] = A[i].slice();
   const qtB = b.slice();
@@ -50,13 +45,11 @@ export function qrSolveRankRevealing(A, b, tolFactor = 1e-11) {
     colNormSq[j] = s;
   }
 
-  // Store Householder vectors to build orthonormal basis Q_1 (n x rank) for leverage
   const householderV = [];
   const householderBeta = [];
   const maxStep = Math.min(n, k);
 
   for (let step = 0; step < maxStep; step++) {
-    // Select pivot column with maximum remaining norm^2
     let bestCol = step;
     let bestNormSq = colNormSq[step];
     for (let j = step + 1; j < k; j++) {
@@ -66,7 +59,6 @@ export function qrSolveRankRevealing(A, b, tolFactor = 1e-11) {
       }
     }
 
-    // Swap columns if needed
     if (bestCol !== step) {
       const tmpP = pivot[step];
       pivot[step] = pivot[bestCol];
@@ -83,7 +75,6 @@ export function qrSolveRankRevealing(A, b, tolFactor = 1e-11) {
       }
     }
 
-    // Compute Householder vector for column `step` from row `step..n-1`
     let normXSq = 0;
     for (let i = step; i < n; i++) normXSq += R[i][step] * R[i][step];
     const normX = Math.sqrt(normXSq);
@@ -110,7 +101,6 @@ export function qrSolveRankRevealing(A, b, tolFactor = 1e-11) {
     householderV.push(v);
     householderBeta.push(betaH);
 
-    // Apply reflection to R[step..n-1, step..k-1]
     R[step][step] = -sign * normX;
     for (let i = step + 1; i < n; i++) R[i][step] = 0;
 
@@ -121,13 +111,11 @@ export function qrSolveRankRevealing(A, b, tolFactor = 1e-11) {
       for (let i = step; i < n; i++) R[i][j] -= factor * v[i - step];
     }
 
-    // Apply reflection to qtB[step..n-1]
     let sb = 0;
     for (let i = step; i < n; i++) sb += v[i - step] * qtB[i];
     const fb = betaH * sb;
     for (let i = step; i < n; i++) qtB[i] -= fb * v[i - step];
 
-    // Recompute remaining column norms accurately to avoid cancellation drift
     for (let j = step + 1; j < k; j++) {
       let s = 0;
       for (let i = step + 1; i < n; i++) s += R[i][j] * R[i][j];
@@ -135,7 +123,6 @@ export function qrSolveRankRevealing(A, b, tolFactor = 1e-11) {
     }
   }
 
-  // Determine numerical rank
   const maxDiag = maxStep > 0 ? Math.abs(R[0][0]) : 0;
   const tol = Math.max(n, k) * tolFactor * (maxDiag > 0 ? maxDiag : 1);
   let rank = 0;
@@ -147,7 +134,6 @@ export function qrSolveRankRevealing(A, b, tolFactor = 1e-11) {
     }
   }
 
-  // Back-substitution on R[0..rank-1, 0..rank-1]
   const betaPerm = new Array(k).fill(0);
   for (let i = rank - 1; i >= 0; i--) {
     let s = qtB[i];
@@ -155,7 +141,6 @@ export function qrSolveRankRevealing(A, b, tolFactor = 1e-11) {
     betaPerm[i] = s / R[i][i];
   }
 
-  // Unpivot beta and mark active / aliased columns
   const beta = new Array(k).fill(0);
   const isAliased = new Array(k).fill(true);
   const activeCols = [];
@@ -167,7 +152,6 @@ export function qrSolveRankRevealing(A, b, tolFactor = 1e-11) {
   }
   activeCols.sort((a, b) => a - b);
 
-  // Invert upper-triangular R11 (rank x rank) to get (X_active' X_active)^(-1) in pivoted order
   const R11Inv = zeros(rank, rank);
   for (let i = rank - 1; i >= 0; i--) {
     R11Inv[i][i] = 1 / R[i][i];
@@ -178,14 +162,12 @@ export function qrSolveRankRevealing(A, b, tolFactor = 1e-11) {
     }
   }
 
-  // Permuted (X'X)^(-1) = R11Inv * R11Inv^T
   const XtXInvPerm = matMul(R11Inv, transpose(R11Inv));
-
-  // Map (X_active' X_active)^(-1) into sorted original activeCols order
   const activePosMap = new Map();
   for (let idx = 0; idx < activeCols.length; idx++) {
     activePosMap.set(activeCols[idx], idx);
   }
+
   const XtXInvActive = zeros(rank, rank);
   for (let i = 0; i < rank; i++) {
     const rowDest = activePosMap.get(pivot[i]);
@@ -195,7 +177,6 @@ export function qrSolveRankRevealing(A, b, tolFactor = 1e-11) {
     }
   }
 
-  // Compute exact leverage h_i = sum_{j=0}^{rank-1} Q[i][j]^2 by applying Householder reflectors to e_0..e_{rank-1}
   const hatDiag = new Array(n).fill(0);
   for (let col = 0; col < rank; col++) {
     const qCol = new Float64Array(n);
@@ -209,11 +190,9 @@ export function qrSolveRankRevealing(A, b, tolFactor = 1e-11) {
       const f = betaH * s;
       for (let i = step; i < n; i++) qCol[i] -= f * v[i - step];
     }
-    for (let i = 0; i < n; i++) {
-      hatDiag[i] += qCol[i] * qCol[i];
-    }
+    for (let i = 0; i < n; i++) hatDiag[i] += qCol[i] * qCol[i];
   }
-  // Clamp minor floating-point overshoot to [0, 1]
+
   for (let i = 0; i < n; i++) {
     if (hatDiag[i] < 0) hatDiag[i] = 0;
     if (hatDiag[i] > 1) hatDiag[i] = 1;
@@ -233,18 +212,6 @@ export function qrSolveRankRevealing(A, b, tolFactor = 1e-11) {
  * 2. ROBUST COVARIANCE ESTIMATORS (HC0 - HC4 & HAC NEWEY-WEST)
  * ========================================================================== */
 
-/**
- * Computes coefficient covariance matrix for active columns under OLS/WLS, HC0-HC4, or HAC (Newey-West).
- *
- * @param {Object} params
- * @param {number[][]} params.XwActive - Weighted design matrix for active columns (n x p)
- * @param {number[]} params.ew - Weighted residuals sqrt(w_i) * e_i (length n)
- * @param {number[][]} params.XtXInv - (X_active' W X_active)^(-1) (p x p)
- * @param {number[]} params.hatDiag - Leverage vector h_i (length n)
- * @param {number} params.mse - Residual mean square SSE / (n - p)
- * @param {string} params.seMethod - "OLS" | "HC0" | "HC1" | "HC2" | "HC3" | "HC4" | "HAC"
- * @param {number|null} [params.hacLag=null] - Optional custom Bartlett bandwidth L for HAC
- */
 export function computeCovarianceMatrix({
   XwActive,
   ew,
@@ -267,14 +234,12 @@ export function computeCovarianceMatrix({
   }
 
   if (seMethod === "HAC") {
-    // Newey-West (1987/1994) Bartlett kernel HAC with finite-sample n/(n-p) correction (EViews/STATA parity)
     const autoLag = Math.max(1, Math.floor(4 * Math.pow(n / 100, 2 / 9)));
     const maxAllowedLag = Math.max(1, Math.floor(n / 3));
     const L = Number.isFinite(hacLag) && hacLag >= 1
       ? Math.min(Math.floor(hacLag), maxAllowedLag)
       : Math.min(autoLag, maxAllowedLag);
 
-    // Score vectors g_i = ew_i * XwActive[i]
     const g = new Array(n);
     for (let i = 0; i < n; i++) {
       const row = new Array(p);
@@ -285,14 +250,12 @@ export function computeCovarianceMatrix({
     }
 
     const meat = zeros(p, p);
-    // Lag 0
     for (let i = 0; i < n; i++) {
       const gi = g[i];
       for (let a = 0; a < p; a++) {
         for (let b = 0; b < p; b++) meat[a][b] += gi[a] * gi[b];
       }
     }
-    // Lags 1..L with Bartlett weights
     for (let l = 1; l <= L; l++) {
       const wBartlett = 1 - l / (L + 1);
       for (let i = l; i < n; i++) {
@@ -307,8 +270,7 @@ export function computeCovarianceMatrix({
     }
 
     const dfScale = dfRes > 0 ? n / dfRes : 1;
-    const mid = matMul(XtXInv, meat);
-    const cov = matMul(mid, XtXInv);
+    const cov = matMul(matMul(XtXInv, meat), XtXInv);
     for (let a = 0; a < p; a++) {
       for (let b = 0; b < p; b++) cov[a][b] *= dfScale;
     }
@@ -337,9 +299,7 @@ export function computeCovarianceMatrix({
     const xi = XwActive[i];
     for (let a = 0; a < p; a++) {
       const wxa = omega * xi[a];
-      for (let b = 0; b < p; b++) {
-        meat[a][b] += wxa * xi[b];
-      }
+      for (let b = 0; b < p; b++) meat[a][b] += wxa * xi[b];
     }
   }
 
@@ -351,20 +311,6 @@ export function computeCovarianceMatrix({
  * 3. MAIN LINEAR REGRESSION FITTER (OLS & WLS)
  * ========================================================================== */
 
-/**
- * Fits a general Linear Regression model Y = X * beta + e (1 or multiple predictors).
- *
- * @param {Object} input
- * @param {number[]} input.y - Dependent variable vector (length n)
- * @param {number[][]} input.Xcols - Array of predictor column arrays [col1, col2, ...] (each length n)
- * @param {string[]} input.xNames - Predictor names matching Xcols
- * @param {string} input.yName - Dependent variable name
- * @param {number[]|null} [input.weights=null] - Positive WLS weights (length n) or null for OLS
- * @param {boolean} [input.includeIntercept=true]
- * @param {string} [input.seMethod="OLS"] - "OLS" | "HC0" | "HC1" | "HC2" | "HC3" | "HC4" | "HAC"
- * @param {number|null} [input.hacLag=null]
- * @param {number} [input.ciLevel=95]
- */
 export function fitLinearModel({
   y,
   Xcols,
@@ -390,7 +336,6 @@ export function fitLinearModel({
     sumLogW += Math.log(w[i]);
   }
 
-  // Construct design matrix X (unweighted) and Xw (weighted)
   const termNames = includeIntercept ? ["(Intercept)", ...xNames] : [...xNames];
   const X = new Array(n);
   const Xw = new Array(n);
@@ -416,14 +361,12 @@ export function fitLinearModel({
     yw[i] = y[i] * sw;
   }
 
-  // Solve via rank-revealing QR
   const qr = qrSolveRankRevealing(Xw, yw);
   const p = qr.rank;
   const dfRes = n - p;
   const dfReg = includeIntercept ? p - 1 : p;
   const dfTot = includeIntercept ? n - 1 : n;
 
-  // Predictions and residuals
   const yPred = new Array(n);
   const residuals = new Array(n);
   const ew = new Array(n);
@@ -447,22 +390,15 @@ export function fitLinearModel({
   yPredMeanW /= sumW;
 
   let sst = 0;
-  let ssr = 0;
   if (includeIntercept) {
     for (let i = 0; i < n; i++) {
       const dy = y[i] - yMeanW;
-      const dp = yPred[i] - yMeanW;
       sst += w[i] * dy * dy;
-      ssr += w[i] * dp * dp;
     }
   } else {
-    for (let i = 0; i < n; i++) {
-      sst += w[i] * y[i] * y[i];
-      ssr += w[i] * yPred[i] * yPred[i];
-    }
+    for (let i = 0; i < n; i++) sst += w[i] * y[i] * y[i];
   }
 
-  // Guard tiny floating-point mismatch between sst - sse and ssr
   const ssrClean = Math.max(0, sst - sse);
   const msr = dfReg > 0 ? ssrClean / dfReg : NaN;
   const mse = dfRes > 0 ? sse / dfRes : NaN;
@@ -476,7 +412,6 @@ export function fitLinearModel({
   const fOLS = dfReg > 0 && mse > 0 ? msr / mse : NaN;
   const pFOLS = Number.isFinite(fOLS) ? fPValue(fOLS, dfReg, dfRes) : NaN;
 
-  // Information Criteria (Gaussian MLE, kParam = p + 1 matching JASP/R)
   const kParam = p + 1;
   const sigma2ML = sse / n;
   const logLik = sigma2ML > 0
@@ -488,7 +423,6 @@ export function fitLinearModel({
     ? aic + (2 * kParam * (kParam + 1)) / (n - kParam - 1)
     : NaN;
 
-  // Build active weighted design matrix XwActive (n x p)
   const XwActive = new Array(n);
   for (let i = 0; i < n; i++) {
     const row = new Array(p);
@@ -496,7 +430,6 @@ export function fitLinearModel({
     XwActive[i] = row;
   }
 
-  // Standard OLS covariance & Selected (possibly Robust) covariance
   const olsCovObj = computeCovarianceMatrix({
     XwActive,
     ew,
@@ -518,7 +451,7 @@ export function fitLinearModel({
         hacLag
       });
 
-  // Compute Robust Wald F-test for overall slopes when using Robust SE
+  // Robust Wald F-test for overall slopes
   let fWald = fOLS;
   let pFWald = pFOLS;
   if (seMethod !== "OLS" && dfReg > 0 && dfRes > 0) {
@@ -547,11 +480,9 @@ export function fitLinearModel({
     }
   }
 
-  // Critical t value for CI
   const alpha = 1 - ciLevel / 100;
   const tCrit = dfRes > 0 ? studentTQuantile(1 - alpha / 2, dfRes) : NaN;
 
-  // Weighted sums of squares for Beta, zero-order correlations, and VIF
   let ssYW = 0;
   if (includeIntercept) {
     for (let i = 0; i < n; i++) {
@@ -566,6 +497,9 @@ export function fitLinearModel({
   for (let a = 0; a < p; a++) activeColToPos.set(qr.activeCols[a], a);
 
   const coefficients = [];
+  let sumVif = 0;
+  let countVif = 0;
+
   for (let j = 0; j < k; j++) {
     const isInterceptTerm = includeIntercept && j === 0;
     const aliased = qr.isAliased[j];
@@ -586,6 +520,7 @@ export function fitLinearModel({
     const ciUpper = Number.isFinite(tCrit) && Number.isFinite(seVal) ? bVal + tCrit * seVal : NaN;
 
     let stdBeta = null;
+    let stdBetaSE = null;
     let zeroOrder = null;
     let partialCorr = null;
     let partCorr = null;
@@ -612,10 +547,13 @@ export function fitLinearModel({
         ssXRaw += w[i] * xCol[i] * xCol[i];
       }
 
-      if (includeIntercept) {
-        stdBeta = ssYW > 0 && ssXCentered > 0 ? bVal * Math.sqrt(ssXCentered / ssYW) : NaN;
-      } else {
-        stdBeta = ssYW > 0 && ssXRaw > 0 ? bVal * Math.sqrt(ssXRaw / ssYW) : NaN;
+      const scaleFactor = includeIntercept
+        ? (ssYW > 0 && ssXCentered > 0 ? Math.sqrt(ssXCentered / ssYW) : NaN)
+        : (ssYW > 0 && ssXRaw > 0 ? Math.sqrt(ssXRaw / ssYW) : NaN);
+
+      if (Number.isFinite(scaleFactor)) {
+        stdBeta = bVal * scaleFactor;
+        stdBetaSE = Number.isFinite(seVal) ? seVal * scaleFactor : NaN;
       }
 
       zeroOrder = ssXCentered > 0 && ssYCentered > 0
@@ -627,7 +565,6 @@ export function fitLinearModel({
         partCorr = tOLS * Math.sqrt(Math.max(0, 1 - r2) / dfRes);
       }
 
-      // Exact VIF via diagonal of (X'WX)^(-1) * S_xx (for intercept-included models)
       if (includeIntercept && activeIdx !== undefined && ssXCentered > 0) {
         const rawVif = qr.XtXInvActive[activeIdx][activeIdx] * ssXCentered;
         vif = Math.max(1, rawVif);
@@ -636,6 +573,11 @@ export function fitLinearModel({
         const rawVif = qr.XtXInvActive[activeIdx][activeIdx] * ssXRaw;
         vif = Math.max(1, rawVif);
         tolerance = 1 / vif;
+      }
+
+      if (Number.isFinite(vif)) {
+        sumVif += vif;
+        countVif++;
       }
     }
 
@@ -647,6 +589,7 @@ export function fitLinearModel({
       se: seVal,
       seOLS,
       beta: stdBeta,
+      betaSE: stdBetaSE,
       t: tVal,
       p: pVal,
       ciLower,
@@ -659,7 +602,9 @@ export function fitLinearModel({
     });
   }
 
-  // Residual & Influence Vectors (Exact SPSS/JASP definitions)
+  const meanVif = countVif > 0 ? sumVif / countVif : NaN;
+
+  // Residual & Influence Vectors (Exact SPSS / JASP / R definitions)
   let ssPredW = 0;
   for (let i = 0; i < n; i++) {
     const dp = yPred[i] - yPredMeanW;
@@ -671,8 +616,10 @@ export function fitLinearModel({
   const zResid = new Array(n);
   const sResid = new Array(n);
   const sdResid = new Array(n);
+  const mahalanobis = new Array(n);
   const cooksD = new Array(n);
   const dffits = new Array(n);
+  const wScaleFactor = sumW > 0 ? n / sumW : 1;
 
   for (let i = 0; i < n; i++) {
     const hi = qr.hatDiag[i];
@@ -684,13 +631,19 @@ export function fitLinearModel({
     const sr = see > 0 ? ew[i] / (see * Math.sqrt(oneMinusH)) : 0;
     sResid[i] = sr;
 
-    // Studentized deleted residual (SDRESID)
     const denomDel = dfRes - sr * sr;
     if (dfRes > 1 && denomDel > 1e-12) {
       sdResid[i] = sr * Math.sqrt((dfRes - 1) / denomDel);
     } else {
       sdResid[i] = sr;
     }
+
+    // SPSS Mahalanobis Distance: (n - 1) * (h_i - 1/n) with intercept; n * h_i without intercept
+    const wNorm = w[i] * wScaleFactor;
+    const hUnscaled = wNorm > 1e-15 ? hi / wNorm : hi;
+    mahalanobis[i] = includeIntercept
+      ? Math.max(0, (n - 1) * (hUnscaled - 1 / n))
+      : Math.max(0, n * hUnscaled);
 
     cooksD[i] = p > 0 ? ((sr * sr) / p) * (hi / oneMinusH) : 0;
     dffits[i] = sdResid[i] * Math.sqrt(hi / oneMinusH);
@@ -733,7 +686,8 @@ export function fitLinearModel({
       aic,
       bic,
       aicc,
-      kParam
+      kParam,
+      meanVif
     },
     coefficients,
     covMatrix: selCovObj.cov,
@@ -757,6 +711,7 @@ export function fitLinearModel({
       sResid,
       sdResid,
       leverage: qr.hatDiag,
+      mahalanobis,
       cooksD,
       dffits
     }
@@ -764,13 +719,292 @@ export function fitLinearModel({
 }
 
 /* ============================================================================
- * 4. DESCRIPTIVES & PEARSON CORRELATION MATRIX
+ * 4. HIERARCHICAL MODEL COMPARISON (R² CHANGE & F-CHANGE) & VARIABLE SELECTION
  * ========================================================================== */
 
 /**
- * Computes descriptives (N, Mean, SD, SE, Min, Max) and Pearson correlation matrix
- * across [Y, X1, X2, ...] on the listwise-valid estimation sample.
+ * Computes SPSS/JASP sequential Model Change statistics (ΔR², F-Change, df1, df2, p)
+ * between nested models `prevModel` and `currModel` (handles baseline, addition, and removal).
  */
+export function computeModelComparison(prevModel, currModel) {
+  if (!prevModel) {
+    return {
+      r2Change: currModel.summary.r2,
+      fChange: currModel.summary.fOLS,
+      df1: currModel.dfReg,
+      df2: currModel.dfRes,
+      pFChange: currModel.summary.pFOLS
+    };
+  }
+
+  const r2Change = currModel.summary.r2 - prevModel.summary.r2;
+  const rankDiff = currModel.rank - prevModel.rank;
+
+  if (rankDiff > 0) {
+    // Predictors added
+    const df1 = rankDiff;
+    const df2 = currModel.dfRes;
+    const sseDiff = Math.max(0, prevModel.summary.sse - currModel.summary.sse);
+    const fChange = df2 > 0 && currModel.summary.mse > 0
+      ? (sseDiff / df1) / currModel.summary.mse
+      : NaN;
+    const pFChange = Number.isFinite(fChange) ? fPValue(fChange, df1, df2) : NaN;
+    return { r2Change, fChange, df1, df2, pFChange };
+  }
+
+  if (rankDiff < 0) {
+    // Predictors removed (Backward / Stepwise removal)
+    const df1 = -rankDiff;
+    const df2 = prevModel.dfRes;
+    const sseDiff = Math.max(0, currModel.summary.sse - prevModel.summary.sse);
+    const fChange = df2 > 0 && prevModel.summary.mse > 0
+      ? (sseDiff / df1) / prevModel.summary.mse
+      : NaN;
+    const pFChange = Number.isFinite(fChange) ? fPValue(fChange, df1, df2) : NaN;
+    return { r2Change, fChange, df1, df2, pFChange };
+  }
+
+  return { r2Change, fChange: NaN, df1: 0, df2: currModel.dfRes, pFChange: NaN };
+}
+
+/**
+ * Computes SPSS-style Excluded Variables statistics (Beta In, t, p, Partial r, Tolerance, VIF)
+ * for each predictor index in `excludedIndices` if added individually to `activeIndices`.
+ */
+export function computeExcludedVariables({
+  y,
+  allXcols,
+  allXNames,
+  yName,
+  activeIndices,
+  excludedIndices,
+  weights = null,
+  includeIntercept = true
+}) {
+  const results = [];
+  for (const candIdx of excludedIndices) {
+    const testIndices = [...activeIndices, candIdx];
+    const testModel = fitLinearModel({
+      y,
+      Xcols: testIndices.map((idx) => allXcols[idx]),
+      xNames: testIndices.map((idx) => allXNames[idx]),
+      yName,
+      weights,
+      includeIntercept,
+      seMethod: "OLS"
+    });
+    const coefIdx = includeIntercept ? testIndices.length : testIndices.length - 1;
+    const c = testModel.coefficients[coefIdx];
+    results.push({
+      index: candIdx,
+      term: allXNames[candIdx],
+      aliased: c.aliased,
+      betaIn: c.beta,
+      t: c.t,
+      p: c.p,
+      partialCorr: c.partialCorr,
+      tolerance: c.tolerance,
+      vif: c.vif
+    });
+  }
+  return results;
+}
+
+/**
+ * Runs SPSS/JASP-style Forward, Backward, or Stepwise variable selection using
+ * OLS partial F / t-test entry & removal criteria, keeping `lockedIndices` (Block 1) fixed.
+ */
+export function runVariableSelection({
+  y,
+  allXcols,
+  allXNames,
+  yName,
+  lockedIndices = [],
+  candidateIndices = [],
+  method = "stepwise",
+  pEnter = 0.05,
+  pRemove = 0.10,
+  weights = null,
+  includeIntercept = true,
+  seMethod = "OLS",
+  hacLag = null,
+  ciLevel = 95
+}) {
+  const lockedSet = new Set(lockedIndices);
+  const steps = [];
+
+  const fitWithIndices = (indices, useFinalSE = true) =>
+    fitLinearModel({
+      y,
+      Xcols: indices.map((idx) => allXcols[idx]),
+      xNames: indices.map((idx) => allXNames[idx]),
+      yName,
+      weights,
+      includeIntercept,
+      seMethod: useFinalSE ? seMethod : "OLS",
+      hacLag: useFinalSE ? hacLag : null,
+      ciLevel
+    });
+
+  let active = method === "backward"
+    ? [...lockedIndices, ...candidateIndices]
+    : [...lockedIndices];
+
+  const getExcluded = () => {
+    const actSet = new Set(active);
+    return candidateIndices.filter((idx) => !actSet.has(idx));
+  };
+
+  let prevModel = null;
+  const recordStep = (action, changedVar) => {
+    const model = fitWithIndices(active, true);
+    const comparison = computeModelComparison(prevModel, model);
+    steps.push({
+      stepNumber: steps.length + 1,
+      action,
+      changedVar,
+      activeIndices: active.slice(),
+      model,
+      comparison
+    });
+    prevModel = model;
+  };
+
+  // Initial baseline step if locked variables exist (Forward/Stepwise) or full model (Backward)
+  if (method === "backward") {
+    recordStep("Initial Full Model", "All predictors");
+  } else if (lockedIndices.length > 0) {
+    recordStep("Block 1 (Forced Entry)", lockedIndices.map((i) => allXNames[i]).join(", "));
+  }
+
+  const maxIter = Math.max(10, candidateIndices.length * 3 + 5);
+
+  if (method === "forward" || method === "stepwise") {
+    for (let iter = 0; iter < maxIter; iter++) {
+      const excluded = getExcluded();
+      if (excluded.length === 0) break;
+
+      const evals = computeExcludedVariables({
+        y,
+        allXcols,
+        allXNames,
+        yName,
+        activeIndices: active,
+        excludedIndices: excluded,
+        weights,
+        includeIntercept
+      }).filter((e) => !e.aliased && Number.isFinite(e.p));
+
+      if (evals.length === 0) break;
+      evals.sort((a, b) => a.p - b.p || Math.abs(b.t) - Math.abs(a.t));
+      const best = evals[0];
+
+      if (best.p <= pEnter) {
+        active.push(best.index);
+        recordStep("Entered", best.term);
+      } else {
+        break;
+      }
+
+      // Stepwise backward pruning pass
+      if (method === "stepwise") {
+        let pruned = true;
+        while (pruned) {
+          pruned = false;
+          const curOLS = fitWithIndices(active, false);
+          let worstPos = -1;
+          let worstP = -1;
+
+          for (let pos = 0; pos < active.length; pos++) {
+            const origIdx = active[pos];
+            if (lockedSet.has(origIdx)) continue;
+            const cIdx = includeIntercept ? pos + 1 : pos;
+            const c = curOLS.coefficients[cIdx];
+            const pVal = c.aliased || !Number.isFinite(c.p) ? 1.0 : c.p;
+            if (pVal > worstP) {
+              worstP = pVal;
+              worstPos = pos;
+            }
+          }
+
+          if (worstPos !== -1 && worstP >= pRemove && active.length > 1) {
+            const removedIdx = active[worstPos];
+            active.splice(worstPos, 1);
+            recordStep("Removed", allXNames[removedIdx]);
+            pruned = true;
+          }
+        }
+      }
+    }
+  } else if (method === "backward") {
+    for (let iter = 0; iter < maxIter; iter++) {
+      const removableCount = active.filter((idx) => !lockedSet.has(idx)).length;
+      if (removableCount === 0) break;
+      if (active.length <= 1 && !includeIntercept) break;
+
+      const curOLS = fitWithIndices(active, false);
+      let worstPos = -1;
+      let worstP = -1;
+
+      for (let pos = 0; pos < active.length; pos++) {
+        const origIdx = active[pos];
+        if (lockedSet.has(origIdx)) continue;
+        const cIdx = includeIntercept ? pos + 1 : pos;
+        const c = curOLS.coefficients[cIdx];
+        const pVal = c.aliased || !Number.isFinite(c.p) ? 1.0 : c.p;
+        if (pVal > worstP) {
+          worstP = pVal;
+          worstPos = pos;
+        }
+      }
+
+      if (worstPos !== -1 && worstP >= pRemove) {
+        // Prevent empty model if no intercept; allow intercept-only stop notice if 0 predictors left
+        if (active.length === 1 && lockedIndices.length === 0) {
+          const removedIdx = active[worstPos];
+          active.splice(worstPos, 1);
+          recordStep("Removed", allXNames[removedIdx]);
+          break;
+        }
+        const removedIdx = active[worstPos];
+        active.splice(worstPos, 1);
+        recordStep("Removed", allXNames[removedIdx]);
+      } else {
+        break;
+      }
+    }
+  }
+
+  const finalExcluded = getExcluded();
+  const finalExcludedStats = finalExcluded.length > 0
+    ? computeExcludedVariables({
+        y,
+        allXcols,
+        allXNames,
+        yName,
+        activeIndices: active,
+        excludedIndices: finalExcluded,
+        weights,
+        includeIntercept
+      })
+    : [];
+
+  return {
+    method,
+    pEnter,
+    pRemove,
+    steps,
+    emptySelection: steps.length === 0 || active.length === 0,
+    finalActiveIndices: active,
+    finalModel: steps.length > 0 ? steps[steps.length - 1].model : null,
+    finalExcludedStats
+  };
+}
+
+/* ============================================================================
+ * 5. DESCRIPTIVES & PEARSON CORRELATION MATRIX
+ * ========================================================================== */
+
 export function computeDescriptivesAndCorrelations(varNames, columns) {
   const m = varNames.length;
   const n = columns[0].length;
@@ -833,14 +1067,9 @@ export function computeDescriptivesAndCorrelations(varNames, columns) {
 }
 
 /* ============================================================================
- * 5. FORECASTING ENGINE (EVIEWS-STYLE STATIC & DYNAMIC, 1 TO 24 PERIODS)
+ * 6. FORECASTING ENGINE (RETAINED IN CORE FOR UPCOMING TIME SERIES MODULES)
  * ========================================================================== */
 
-/**
- * Helper: extrapolates a single predictor series X_j for horizons h = 1..H
- * using either "trend" (linear OLS on time), "ar1" (recursive AR(1) / drift),
- * "last" (LOCF), or "mean".
- */
 function extrapolateSeries(series, horizon, rule) {
   const n = series.length;
   const projected = new Array(horizon);
@@ -861,7 +1090,6 @@ function extrapolateSeries(series, horizon, rule) {
   }
 
   if (rule === "ar1" && n >= 4) {
-    // Fit X_t = c + phi * X_{t-1} + u_t
     let mxPrev = 0;
     let mxCurr = 0;
     const m = n - 1;
@@ -900,7 +1128,6 @@ function extrapolateSeries(series, horizon, rule) {
       }
       return { values: projected, variances: projVar, methodLabel: "AR(1) Recursive" };
     } else {
-      // Non-stationary fallback: Random walk with drift
       let drift = 0;
       for (let i = 1; i < n; i++) drift += series[i] - series[i - 1];
       drift /= m;
@@ -920,7 +1147,6 @@ function extrapolateSeries(series, horizon, rule) {
     }
   }
 
-  // Default: Linear time trend X_t = a + b * t (t = 1..n)
   const tMean = (n + 1) / 2;
   let xMean = 0;
   for (let i = 0; i < n; i++) xMean += series[i];
@@ -949,18 +1175,6 @@ function extrapolateSeries(series, horizon, rule) {
   return { values: projected, variances: projVar, methodLabel: "Linear Time Trend" };
 }
 
-/**
- * Computes EViews-style Forecast Evaluation Metrics (in-sample) and Static/Dynamic
- * out-of-sample forecasts for h = 1..horizon (1 to 24 periods).
- *
- * @param {Object} model - Output object returned by fitLinearModel()
- * @param {Object} opts
- * @param {string} [opts.mode="static"] - "static" | "dynamic"
- * @param {number} [opts.horizon=5] - Integer 1..24
- * @param {string} [opts.xRule="auto"] - "auto" | "trend" | "ar1" | "last" | "mean"
- * @param {number[][]} [opts.futureXRows=[]] - Optional trailing dataset rows where X is valid & Y is missing
- * @param {number} [opts.ciLevel=95]
- */
 export function computeForecast(model, {
   mode = "static",
   horizon = 5,
@@ -974,16 +1188,8 @@ export function computeForecast(model, {
   const e = model.diagnostics.residuals;
   const H = Math.max(1, Math.min(24, Math.round(horizon || 5)));
 
-  // 1. In-sample Forecast Evaluation Metrics (EViews standard)
-  let sumSqErr = 0;
-  let sumAbsErr = 0;
-  let sumApe = 0;
-  let countNzY = 0;
-  let sumSape = 0;
-  let sumY = 0;
-  let sumYHat = 0;
-  let sumYSq = 0;
-  let sumYHatSq = 0;
+  let sumSqErr = 0, sumAbsErr = 0, sumApe = 0, countNzY = 0, sumSape = 0;
+  let sumY = 0, sumYHat = 0, sumYSq = 0, sumYHatSq = 0;
 
   for (let i = 0; i < n; i++) {
     const err = yHat[i] - y[i];
@@ -1013,12 +1219,9 @@ export function computeForecast(model, {
   const rmsYHat = Math.sqrt(sumYHatSq / n);
   const theilU1 = (rmsY + rmsYHat) > 0 ? rmseIn / (rmsY + rmsYHat) : NaN;
 
-  // Theil U1 Decomposition (Population variance scaling so Bias + Variance + Covariance = 1.000)
   const meanY = sumY / n;
   const meanYHat = sumYHat / n;
-  let varYPop = 0;
-  let varYHatPop = 0;
-  let covYYHatPop = 0;
+  let varYPop = 0, varYHatPop = 0, covYYHatPop = 0;
   for (let i = 0; i < n; i++) {
     const dy = y[i] - meanY;
     const dh = yHat[i] - meanYHat;
@@ -1037,10 +1240,7 @@ export function computeForecast(model, {
   const varProp = mseIn > 0 ? Math.pow(sdYHatPop - sdYPop, 2) / mseIn : NaN;
   const covProp = mseIn > 0 ? (2 * (1 - rYYHat) * sdYHatPop * sdYPop) / mseIn : NaN;
 
-  // Theil U2 (Relative to naive random-walk no-change forecast)
-  let u2Num = 0;
-  let u2Den = 0;
-  let u2Valid = true;
+  let u2Num = 0, u2Den = 0, u2Valid = true;
   for (let i = 1; i < n; i++) {
     if (Math.abs(y[i - 1]) < 1e-12) {
       u2Valid = false;
@@ -1053,15 +1253,11 @@ export function computeForecast(model, {
   }
   const theilU2 = u2Valid && u2Den > 0 ? Math.sqrt(u2Num / u2Den) : NaN;
 
-  // 2. Estimate residual lag-1 autocorrelation rho1 for Dynamic multi-step propagation
-  let numRho = 0;
-  let denRho = 0;
+  let numRho = 0, denRho = 0;
   for (let i = 0; i < n; i++) denRho += e[i] * e[i];
   for (let i = 1; i < n; i++) numRho += e[i] * e[i - 1];
-  const rawRho1 = denRho > 0 ? numRho / denRho : 0;
-  const rho1 = Math.max(-0.98, Math.min(0.98, rawRho1));
+  const rho1 = Math.max(-0.98, Math.min(0.98, denRho > 0 ? numRho / denRho : 0));
 
-  // 3. Extrapolate predictors X_j when not supplied by trailing dataset rows
   const effectiveXRule = xRule === "auto"
     ? (mode === "dynamic" ? "ar1" : "trend")
     : xRule;
@@ -1072,7 +1268,6 @@ export function computeForecast(model, {
     extrapPreds[j] = extrapolateSeries(model.data.Xcols[j], H, effectiveXRule);
   }
 
-  // 4. Build Out-of-Sample Forecast Table (h = 1..H)
   const alpha = 1 - ciLevel / 100;
   const tCrit = model.dfRes > 0 ? studentTQuantile(1 - alpha / 2, model.dfRes) : 1.96;
   const mse = model.summary.mse;
@@ -1091,7 +1286,6 @@ export function computeForecast(model, {
     const periodIndex = n + step;
     const hasDatasetX = xRule === "auto" && h < futureXRows.length && Array.isArray(futureXRows[h]);
 
-    // Assemble full x vector (including intercept if present)
     const xFull = new Array(model.k);
     const xPredVals = {};
     let xExtraVar = 0;
@@ -1111,12 +1305,10 @@ export function computeForecast(model, {
       }
     }
 
-    // Active sub-vector for parameter uncertainty x_a' Cov(b) x_a
     const xAct = new Array(p);
     for (let a = 0; a < p; a++) xAct[a] = xFull[activeCols[a]];
     const paramVar = Math.max(0, dot(xAct, matVecMul(covActive, xAct)));
 
-    // Point forecast
     let yBase = 0;
     for (let j = 0; j < model.k; j++) {
       const bVal = model.coefficients[j].aliased ? 0 : model.coefficients[j].b;
@@ -1127,7 +1319,6 @@ export function computeForecast(model, {
     let forecastVar = mse + paramVar;
 
     if (mode === "dynamic") {
-      // Multi-step dynamic forecast with recursive AR(1) error persistence & cumulative variance
       const rhoPow = Math.pow(rho1, step);
       yForecast = yBase + rhoPow * lastResid;
       cumRhoSq += Math.pow(rho1, 2 * h);
@@ -1135,22 +1326,18 @@ export function computeForecast(model, {
     }
 
     const seForecast = Math.sqrt(Math.max(0, forecastVar));
-    const lowerPI = yForecast - tCrit * seForecast;
-    const upperPI = yForecast + tCrit * seForecast;
-
     forecasts.push({
       step,
       period: periodIndex,
       forecast: yForecast,
       se: seForecast,
-      lower: lowerPI,
-      upper: upperPI,
+      lower: yForecast - tCrit * seForecast,
+      upper: yForecast + tCrit * seForecast,
       xSource: hasDatasetX ? "Dataset X" : extrapPreds[0].methodLabel,
       xValues: xPredVals
     });
   }
 
-  // Also compute in-sample ±2 SE bands (exact EViews forecast band style)
   const inSampleSE = new Array(n);
   for (let i = 0; i < n; i++) {
     const xAct = model.data.XwActive[i];
