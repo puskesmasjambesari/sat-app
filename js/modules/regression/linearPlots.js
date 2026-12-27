@@ -1,5 +1,6 @@
 /**
- * linearPlots.js — Shared SVG Diagnostic, Stability (CUSUM/CUSUMSQ) & Forecast Plots
+ * linearPlots.js — Shared SVG Diagnostic, Stability (CUSUM/CUSUMSQ),
+ * Coefficient Forest Plot (STATA coefplot style) & Forecast Plots.
  * Designed for Simple Linear Regression and Multiple Linear Regression.
  * Zero DOM dependencies; outputs standalone APA/EViews-style SVG markup.
  */
@@ -16,6 +17,12 @@ import {
  * ========================================================================== */
 
 const FONT_FAMILY = "system-ui, -apple-system, 'Segoe UI', Roboto, Arial, sans-serif";
+let _svgClipSeq = 0;
+
+function nextClipId(prefix) {
+  _svgClipSeq += 1;
+  return `${prefix}_${_svgClipSeq}`;
+}
 
 function escXml(str) {
   return String(str ?? "")
@@ -24,6 +31,11 @@ function escXml(str) {
     .replace(/>/g, "&gt;")
     .replace(/"/g, "&quot;")
     .replace(/'/g, "&apos;");
+}
+
+function truncateLabel(str, maxLen = 22) {
+  const s = String(str ?? "");
+  return s.length > maxLen ? `${s.slice(0, maxLen - 1)}…` : s;
 }
 
 function niceStep(range, targetTicks = 5) {
@@ -109,14 +121,15 @@ function renderFrame({
   xLabel,
   yLabel,
   title,
-  subtitle = ""
+  subtitle = "",
+  xLabelY = null
 }) {
   const plotW = width - margin.left - margin.right;
   const plotH = height - margin.top - margin.bottom;
   const sx = createScaler(xAxis.min, xAxis.max, margin.left, margin.left + plotW);
   const sy = createScaler(yAxis.min, yAxis.max, margin.top + plotH, margin.top);
 
-  let parts = [];
+  const parts = [];
   parts.push(`<rect x="0" y="0" width="${width}" height="${height}" fill="#ffffff"/>`);
   parts.push(
     `<rect x="${margin.left}" y="${margin.top}" width="${plotW}" height="${plotH}" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1"/>`
@@ -150,7 +163,7 @@ function renderFrame({
     );
   }
 
-  // Crisp axes borders
+  // Axes borders
   parts.push(
     `<line x1="${margin.left}" y1="${margin.top + plotH}" x2="${margin.left + plotW}" y2="${margin.top + plotH}" stroke="#475569" stroke-width="1.2"/>`
   );
@@ -169,8 +182,9 @@ function renderFrame({
   }
 
   // Axis Labels
+  const finalXLabelY = xLabelY ?? height - 10;
   parts.push(
-    `<text x="${margin.left + plotW / 2}" y="${height - 10}" text-anchor="middle" font-family="${FONT_FAMILY}" font-size="11.5" font-weight="600" fill="#1e293b">${escXml(xLabel)}</text>`
+    `<text x="${margin.left + plotW / 2}" y="${finalXLabelY}" text-anchor="middle" font-family="${FONT_FAMILY}" font-size="11.5" font-weight="600" fill="#1e293b">${escXml(xLabel)}</text>`
   );
   const yLabelY = margin.top + plotH / 2;
   parts.push(
@@ -197,19 +211,19 @@ function pointRadius(n) {
 }
 
 /* ============================================================================
- * 1. SCATTER PLOT WITH FITTED LINE & CI BAND (SLR) OR OBSERVED VS PREDICTED (MLR)
+ * 1. SCATTER PLOT WITH FITTED LINE, CI & PI BANDS (SLR) / OBS VS PRED (MLR)
  * ========================================================================== */
 
-export function buildScatterFitSVG(model) {
-  const width = 560;
-  const height = 340;
-  const margin = { top: 46, right: 24, bottom: 48, left: 62 };
+export function buildScatterFitSVG(model, { showPI = true } = {}) {
+  const width = 580;
   const n = model.n;
   const y = model.data.y;
   const rPt = pointRadius(n);
 
-  // Simple Linear Regression mode: X vs Y + Fitted Line + CI Band
+  // Simple Linear Regression mode: X vs Y + Fitted Line + CI Band + PI Band
   if (model.xNames.length === 1) {
+    const height = 368;
+    const margin = { top: 46, right: 24, bottom: 72, left: 64 };
     const x = model.data.Xcols[0];
     let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
     for (let i = 0; i < n; i++) {
@@ -219,13 +233,17 @@ export function buildScatterFitSVG(model) {
       if (y[i] > maxY) maxY = y[i];
     }
 
-    const alpha = 1 - (model.ciLevel || 95) / 100;
+    const ciLevel = model.ciLevel || 95;
+    const alpha = 1 - ciLevel / 100;
     const tCrit = model.dfRes > 0 ? studentTQuantile(1 - alpha / 2, model.dfRes) : 1.96;
     const b0 = model.includeIntercept && !model.coefficients[0].aliased ? model.coefficients[0].b : 0;
     const slopeObj = model.includeIntercept ? model.coefficients[1] : model.coefficients[0];
     const b1 = slopeObj && !slopeObj.aliased ? slopeObj.b : 0;
 
-    // Sample smooth grid for fitted line and mean CI band
+    // Prediction Interval is exact for homoskedastic/unweighted OLS
+    const drawPI = showPI && !model.isWLS && Number.isFinite(model.summary.mse) && model.summary.mse > 0;
+    const mse = drawPI ? model.summary.mse : 0;
+
     const gridSteps = 50;
     const xSpan = maxX - minX > 1e-12 ? maxX - minX : 1;
     const gridPts = [];
@@ -236,15 +254,24 @@ export function buildScatterFitSVG(model) {
       const xAct = model.activeCols.map((c) => xFull[c]);
       const varMean = xAct.length > 0 ? Math.max(0, dot(xAct, matVecMul(model.covMatrix, xAct))) : 0;
       const halfCi = tCrit * Math.sqrt(varMean);
-      const lo = yg - halfCi;
-      const hi = yg + halfCi;
-      if (lo < minY) minY = lo;
-      if (hi > maxY) maxY = hi;
-      gridPts.push({ x: xg, y: yg, lo, hi });
+      const halfPi = drawPI ? tCrit * Math.sqrt(mse + varMean) : halfCi;
+
+      const ciLo = yg - halfCi;
+      const ciHi = yg + halfCi;
+      const piLo = yg - halfPi;
+      const piHi = yg + halfPi;
+
+      if (piLo < minY) minY = piLo;
+      if (piHi > maxY) maxY = piHi;
+      gridPts.push({ x: xg, y: yg, ciLo, ciHi, piLo, piHi });
     }
 
     const xAxis = computeAxisTicks(minX, maxX, 6, 0.05);
-    const yAxis = computeAxisTicks(minY, maxY, 6, 0.06);
+    const yAxis = computeAxisTicks(minY, maxY, 6, 0.05);
+    const bandTxt = drawPI
+      ? `${ciLevel}% CI & PI (${model.seMethod})`
+      : `${ciLevel}% CI (${model.seMethod})`;
+
     const frame = renderFrame({
       width,
       height,
@@ -254,43 +281,73 @@ export function buildScatterFitSVG(model) {
       xLabel: model.xNames[0],
       yLabel: model.yName,
       title: `Regression Fit: ${model.yName} vs. ${model.xNames[0]}`,
-      subtitle: `R² = ${model.summary.r2.toFixed(3)} | ${model.ciLevel}% Confidence Band (${model.seMethod})`
+      subtitle: `R² = ${model.summary.r2.toFixed(3)} | ${bandTxt}`,
+      xLabelY: height - 34
     });
 
     const { sx, sy } = frame;
-    const clipId = "clip_scatter_fit";
+    const clipId = nextClipId("clip_scatter_fit");
     let body = `<defs><clipPath id="${clipId}"><rect x="${margin.left}" y="${margin.top}" width="${frame.plotW}" height="${frame.plotH}"/></clipPath></defs>`;
     body += `<g clip-path="url(#${clipId})">`;
 
-    // Shaded CI Polygon
-    const upperPoly = gridPts.map((pt) => `${sx(pt.x).toFixed(2)},${sy(pt.hi).toFixed(2)}`).join(" ");
+    // Outer Prediction Interval dashed bounds
+    if (drawPI) {
+      const piUpD = gridPts.map((pt, i) => `${i === 0 ? "M" : "L"}${sx(pt.x).toFixed(2)},${sy(pt.piHi).toFixed(2)}`).join(" ");
+      const piLoD = gridPts.map((pt, i) => `${i === 0 ? "M" : "L"}${sx(pt.x).toFixed(2)},${sy(pt.piLo).toFixed(2)}`).join(" ");
+      body += `<path d="${piUpD}" fill="none" stroke="#ea580c" stroke-width="1.3" stroke-dasharray="6,4"/>`;
+      body += `<path d="${piLoD}" fill="none" stroke="#ea580c" stroke-width="1.3" stroke-dasharray="6,4"/>`;
+    }
+
+    // Inner Confidence Interval shaded band
+    const upperPoly = gridPts.map((pt) => `${sx(pt.x).toFixed(2)},${sy(pt.ciHi).toFixed(2)}`).join(" ");
     const lowerPoly = gridPts
       .slice()
       .reverse()
-      .map((pt) => `${sx(pt.x).toFixed(2)},${sy(pt.lo).toFixed(2)}`)
+      .map((pt) => `${sx(pt.x).toFixed(2)},${sy(pt.ciLo).toFixed(2)}`)
       .join(" ");
-    body += `<polygon points="${upperPoly} ${lowerPoly}" fill="#3b82f6" fill-opacity="0.16" stroke="none"/>`;
+    body += `<polygon points="${upperPoly} ${lowerPoly}" fill="#3b82f6" fill-opacity="0.18" stroke="none"/>`;
 
-    // CI Boundary dashed lines
-    const upPath = gridPts.map((pt, i) => `${i === 0 ? "M" : "L"}${sx(pt.x).toFixed(2)},${sy(pt.hi).toFixed(2)}`).join(" ");
-    const loPath = gridPts.map((pt, i) => `${i === 0 ? "M" : "L"}${sx(pt.x).toFixed(2)},${sy(pt.lo).toFixed(2)}`).join(" ");
-    body += `<path d="${upPath}" fill="none" stroke="#60a5fa" stroke-width="1" stroke-dasharray="4,3"/>`;
-    body += `<path d="${loPath}" fill="none" stroke="#60a5fa" stroke-width="1" stroke-dasharray="4,3"/>`;
+    const ciUpD = gridPts.map((pt, i) => `${i === 0 ? "M" : "L"}${sx(pt.x).toFixed(2)},${sy(pt.ciHi).toFixed(2)}`).join(" ");
+    const ciLoD = gridPts.map((pt, i) => `${i === 0 ? "M" : "L"}${sx(pt.x).toFixed(2)},${sy(pt.ciLo).toFixed(2)}`).join(" ");
+    body += `<path d="${ciUpD}" fill="none" stroke="#60a5fa" stroke-width="1" stroke-dasharray="3,2"/>`;
+    body += `<path d="${ciLoD}" fill="none" stroke="#60a5fa" stroke-width="1" stroke-dasharray="3,2"/>`;
 
-    // Data points
+    // Observed scatter points
     for (let i = 0; i < n; i++) {
-      body += `<circle cx="${sx(x[i]).toFixed(2)}" cy="${sy(y[i]).toFixed(2)}" r="${rPt}" fill="#1d4ed8" fill-opacity="0.65" stroke="#ffffff" stroke-width="0.6"/>`;
+      body += `<circle cx="${sx(x[i]).toFixed(2)}" cy="${sy(y[i]).toFixed(2)}" r="${rPt}" fill="#1d4ed8" fill-opacity="0.68" stroke="#ffffff" stroke-width="0.6"/>`;
     }
 
-    // Fitted regression line
+    // Fitted line
     const fitPath = `M${sx(gridPts[0].x).toFixed(2)},${sy(gridPts[0].y).toFixed(2)} L${sx(gridPts[gridSteps].x).toFixed(2)},${sy(gridPts[gridSteps].y).toFixed(2)}`;
     body += `<path d="${fitPath}" fill="none" stroke="#dc2626" stroke-width="2.2"/>`;
     body += `</g>`;
+
+    // Bottom horizontal legend
+    const legY = height - 12;
+    let curX = margin.left;
+    body += `<circle cx="${curX + 6}" cy="${legY - 3}" r="3.4" fill="#1d4ed8" fill-opacity="0.75"/>`;
+    body += `<text x="${curX + 15}" y="${legY}" font-family="${FONT_FAMILY}" font-size="10.2" fill="#334155">Observed</text>`;
+    curX += 76;
+
+    body += `<line x1="${curX}" y1="${legY - 3}" x2="${curX + 18}" y2="${legY - 3}" stroke="#dc2626" stroke-width="2.2"/>`;
+    body += `<text x="${curX + 23}" y="${legY}" font-family="${FONT_FAMILY}" font-size="10.2" fill="#334155">Fitted Line</text>`;
+    curX += 88;
+
+    body += `<rect x="${curX}" y="${legY - 8}" width="16" height="9" fill="#3b82f6" fill-opacity="0.22" stroke="#60a5fa" stroke-width="0.9"/>`;
+    body += `<text x="${curX + 21}" y="${legY}" font-family="${FONT_FAMILY}" font-size="10.2" fill="#334155">${ciLevel}% CI (Mean)</text>`;
+    curX += 112;
+
+    if (drawPI) {
+      body += `<line x1="${curX}" y1="${legY - 3}" x2="${curX + 18}" y2="${legY - 3}" stroke="#ea580c" stroke-width="1.5" stroke-dasharray="5,3"/>`;
+      body += `<text x="${curX + 23}" y="${legY}" font-family="${FONT_FAMILY}" font-size="10.2" fill="#334155">${ciLevel}% PI (Obs.)</text>`;
+    }
 
     return wrapSvg(width, height, frame.bgSvg + body);
   }
 
   // Multiple Linear Regression mode: Observed Y vs Predicted Y
+  const height = 340;
+  const margin = { top: 46, right: 24, bottom: 48, left: 64 };
   const yPred = model.diagnostics.yPred;
   let minV = Infinity, maxV = -Infinity;
   for (let i = 0; i < n; i++) {
@@ -358,7 +415,6 @@ export function buildZpredSresidSVG(model) {
   const { sx, sy } = frame;
   let body = "";
 
-  // Reference lines at 0 and ±2
   const y0 = sy(0);
   body += `<line x1="${margin.left}" y1="${y0.toFixed(2)}" x2="${margin.left + frame.plotW}" y2="${y0.toFixed(2)}" stroke="#334155" stroke-width="1.4" stroke-dasharray="5,4"/>`;
   for (const ref of [-2, 2]) {
@@ -393,7 +449,6 @@ export function buildQQPlotSVG(model) {
   let minV = -2.5;
   let maxV = 2.5;
   for (let i = 0; i < n; i++) {
-    // Blom's plotting position (SPSS / JASP standard)
     const p = (i + 1 - 0.375) / (n + 0.25);
     const q = normalQuantile(p);
     theo[i] = q;
@@ -418,7 +473,7 @@ export function buildQQPlotSVG(model) {
   });
 
   const { sx, sy } = frame;
-  const clipId = "clip_qq_plot";
+  const clipId = nextClipId("clip_qq_plot");
   const lineMin = Math.max(xAxis.min, yAxis.min);
   const lineMax = Math.min(xAxis.max, yAxis.max);
 
@@ -458,7 +513,6 @@ export function buildResidualHistogramSVG(model) {
   for (let i = 0; i < n; i++) ss += (z[i] - meanZ) * (z[i] - meanZ);
   const sdZ = n > 1 ? Math.sqrt(ss / (n - 1)) : 1;
 
-  // Adaptive bin count (Sturges / Freedman-Diaconis bounded to 7..18)
   const sorted = z.slice().sort((a, b) => a - b);
   const q1 = sorted[Math.floor(0.25 * (n - 1))];
   const q3 = sorted[Math.floor(0.75 * (n - 1))];
@@ -482,7 +536,6 @@ export function buildResidualHistogramSVG(model) {
     counts[idx]++;
   }
 
-  // Max frequency across bars and scaled Normal(0,1) curve peak
   const normalPeakFreq = n * binWidth * normalPDF(0);
   let maxFreq = normalPeakFreq;
   for (let b = 0; b < numBins; b++) {
@@ -509,7 +562,6 @@ export function buildResidualHistogramSVG(model) {
   const baseY = sy(0);
   let body = "";
 
-  // Bars
   for (let b = 0; b < numBins; b++) {
     const x0 = xLo + b * binWidth;
     const x1 = x0 + binWidth;
@@ -521,7 +573,6 @@ export function buildResidualHistogramSVG(model) {
     body += `<rect x="${(px0 + 0.75).toFixed(2)}" y="${py.toFixed(2)}" width="${barW.toFixed(2)}" height="${barH.toFixed(2)}" fill="#3b82f6" fill-opacity="0.65" stroke="#1d4ed8" stroke-width="0.9"/>`;
   }
 
-  // Standard Normal Density Curve scaled to frequency
   const curveSteps = 80;
   let pathD = "";
   for (let s = 0; s <= curveSteps; s++) {
@@ -639,7 +690,6 @@ export function buildCooksDistanceSVG(model, { usedIndices = null } = {}) {
 
   body += `<line x1="${margin.left}" y1="${cutY.toFixed(2)}" x2="${margin.left + frame.plotW}" y2="${cutY.toFixed(2)}" stroke="#dc2626" stroke-width="1.4" stroke-dasharray="5,3"/>`;
 
-  // Label at most top 5 flagged cases to keep SVG clutter-free
   const flagged = [];
   for (let i = 0; i < n; i++) {
     if (cooksD[i] > cutoff) flagged.push({ i, val: cooksD[i] });
@@ -664,7 +714,164 @@ export function buildCooksDistanceSVG(model, { usedIndices = null } = {}) {
 }
 
 /* ============================================================================
- * 7. CUSUM STABILITY TEST PLOT (EVIEWS STYLE)
+ * 7. COEFFICIENT FOREST PLOT (STATA COEFPLOT / R DOTWHISKER STYLE FOR MLR)
+ * ========================================================================== */
+
+/**
+ * Generates a horizontal forest plot of regression coefficients with CI error bars.
+ *
+ * @param {Object} model - Output from fitLinearModel()
+ * @param {Object} [opts]
+ * @param {boolean} [opts.standardized=true] - Plot standardized Beta (true) or unstandardized B (false)
+ * @param {boolean} [opts.includeIntercept=false] - Whether to include intercept term (only when standardized=false)
+ */
+export function buildCoefficientPlotSVG(model, {
+  standardized = true,
+  includeIntercept = false
+} = {}) {
+  const ciLevel = model.ciLevel || 95;
+  const alpha = 1 - ciLevel / 100;
+  const tCrit = model.dfRes > 0 ? studentTQuantile(1 - alpha / 2, model.dfRes) : 1.96;
+
+  const entries = [];
+  for (const c of model.coefficients) {
+    if (c.aliased) continue;
+    if (c.isIntercept && (standardized || !includeIntercept)) continue;
+    const est = standardized ? c.beta : c.b;
+    const se = standardized ? c.betaSE : c.se;
+    if (!Number.isFinite(est) || !Number.isFinite(se)) continue;
+    entries.push({
+      term: c.term,
+      est,
+      lo: est - tCrit * se,
+      hi: est + tCrit * se,
+      p: c.p,
+      sig: Number.isFinite(c.p) && c.p < 0.05
+    });
+  }
+
+  if (entries.length === 0) return "";
+
+  const width = 580;
+  const rowHeight = 32;
+  const maxLabelChars = Math.min(22, Math.max(8, ...entries.map((e) => e.term.length)));
+  const leftMargin = Math.max(105, Math.min(165, 22 + maxLabelChars * 6.5));
+  const margin = { top: 50, right: 92, bottom: 56, left: leftMargin };
+  const plotH = Math.max(110, entries.length * rowHeight + 16);
+  const height = margin.top + plotH + margin.bottom;
+  const plotW = width - margin.left - margin.right;
+
+  let minX = 0;
+  let maxX = 0;
+  for (const e of entries) {
+    if (e.lo < minX) minX = e.lo;
+    if (e.hi > maxX) maxX = e.hi;
+  }
+  const xAxis = computeAxisTicks(minX, maxX, 6, 0.1);
+  const sx = createScaler(xAxis.min, xAxis.max, margin.left, margin.left + plotW);
+
+  const parts = [];
+  parts.push(`<rect x="0" y="0" width="${width}" height="${height}" fill="#ffffff"/>`);
+  parts.push(
+    `<rect x="${margin.left}" y="${margin.top}" width="${plotW}" height="${plotH}" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1"/>`
+  );
+
+  // Title & Subtitle
+  const metricTitle = standardized ? "Standardized Coefficients (β)" : "Unstandardized Coefficients (B)";
+  parts.push(
+    `<text x="${width / 2}" y="20" text-anchor="middle" font-family="${FONT_FAMILY}" font-size="13" font-weight="600" fill="#0f172a">Coefficient Plot: ${escXml(metricTitle)}</text>`
+  );
+  parts.push(
+    `<text x="${width / 2}" y="35" text-anchor="middle" font-family="${FONT_FAMILY}" font-size="10.5" fill="#64748b">Dependent Variable: ${escXml(model.yName)} | ${ciLevel}% CI (${escXml(model.seMethod)})</text>`
+  );
+
+  // Vertical gridlines & X ticks
+  for (const t of xAxis.ticks) {
+    const px = sx(t);
+    parts.push(
+      `<line x1="${px.toFixed(2)}" y1="${margin.top}" x2="${px.toFixed(2)}" y2="${margin.top + plotH}" stroke="#e2e8f0" stroke-width="1"/>`
+    );
+    parts.push(
+      `<line x1="${px.toFixed(2)}" y1="${margin.top + plotH}" x2="${px.toFixed(2)}" y2="${margin.top + plotH + 4}" stroke="#64748b" stroke-width="1"/>`
+    );
+    parts.push(
+      `<text x="${px.toFixed(2)}" y="${margin.top + plotH + 16}" text-anchor="middle" font-family="${FONT_FAMILY}" font-size="10.5" fill="#475569">${escXml(formatTick(t))}</text>`
+    );
+  }
+
+  // Zero reference line
+  if (xAxis.min <= 0 && xAxis.max >= 0) {
+    const x0 = sx(0);
+    parts.push(
+      `<line x1="${x0.toFixed(2)}" y1="${margin.top}" x2="${x0.toFixed(2)}" y2="${margin.top + plotH}" stroke="#dc2626" stroke-width="1.4" stroke-dasharray="5,3"/>`
+    );
+  }
+
+  // Plot rows
+  const stepY = plotH / (entries.length + 0.5);
+  for (let i = 0; i < entries.length; i++) {
+    const e = entries[i];
+    const py = margin.top + stepY * (i + 0.75);
+    const xLo = sx(e.lo);
+    const xHi = sx(e.hi);
+    const xEst = sx(e.est);
+    const col = e.sig ? "#1d4ed8" : "#64748b";
+
+    // Subtle horizontal guide
+    parts.push(
+      `<line x1="${margin.left}" y1="${py.toFixed(2)}" x2="${margin.left + plotW}" y2="${py.toFixed(2)}" stroke="#eef2f7" stroke-width="1"/>`
+    );
+
+    // Term label on left
+    parts.push(
+      `<text x="${margin.left - 10}" y="${(py + 3.8).toFixed(2)}" text-anchor="end" font-family="${FONT_FAMILY}" font-size="11" font-weight="${e.sig ? "600" : "400"}" fill="#1e293b">${escXml(truncateLabel(e.term, 22))}</text>`
+    );
+
+    // CI Whisker & caps
+    parts.push(
+      `<line x1="${xLo.toFixed(2)}" y1="${py.toFixed(2)}" x2="${xHi.toFixed(2)}" y2="${py.toFixed(2)}" stroke="${col}" stroke-width="2.2"/>`
+    );
+    parts.push(
+      `<line x1="${xLo.toFixed(2)}" y1="${(py - 4.5).toFixed(2)}" x2="${xLo.toFixed(2)}" y2="${(py + 4.5).toFixed(2)}" stroke="${col}" stroke-width="1.6"/>`
+    );
+    parts.push(
+      `<line x1="${xHi.toFixed(2)}" y1="${(py - 4.5).toFixed(2)}" x2="${xHi.toFixed(2)}" y2="${(py + 4.5).toFixed(2)}" stroke="${col}" stroke-width="1.6"/>`
+    );
+
+    // Point estimate
+    parts.push(
+      `<circle cx="${xEst.toFixed(2)}" cy="${py.toFixed(2)}" r="4.3" fill="${col}" stroke="#ffffff" stroke-width="1.1"/>`
+    );
+
+    // Numeric annotation on right
+    const pTxt = !Number.isFinite(e.p) ? "" : (e.p < 0.001 ? " (p<.001)" : ` (p=${e.p.toFixed(3)})`);
+    parts.push(
+      `<text x="${margin.left + plotW + 8}" y="${(py + 3.5).toFixed(2)}" text-anchor="start" font-family="${FONT_FAMILY}" font-size="9.5" fill="${e.sig ? "#1e3a8a" : "#64748b"}">${e.est.toFixed(3)}${escXml(pTxt)}</text>`
+    );
+  }
+
+  // Bottom axis border & label
+  parts.push(
+    `<line x1="${margin.left}" y1="${margin.top + plotH}" x2="${margin.left + plotW}" y2="${margin.top + plotH}" stroke="#475569" stroke-width="1.2"/>`
+  );
+  parts.push(
+    `<text x="${margin.left + plotW / 2}" y="${margin.top + plotH + 34}" text-anchor="middle" font-family="${FONT_FAMILY}" font-size="11.2" font-weight="600" fill="#1e293b">${escXml(standardized ? "Standardized Estimate (β)" : "Unstandardized Estimate (B)")}</text>`
+  );
+
+  // Legend
+  const legY = height - 10;
+  parts.push(`<circle cx="${margin.left + 6}" cy="${legY - 3}" r="3.6" fill="#1d4ed8"/>`);
+  parts.push(`<text x="${margin.left + 15}" y="${legY}" font-family="${FONT_FAMILY}" font-size="10" fill="#334155">p &lt; .05</text>`);
+  parts.push(`<circle cx="${margin.left + 74}" cy="${legY - 3}" r="3.6" fill="#64748b"/>`);
+  parts.push(`<text x="${margin.left + 83}" y="${legY}" font-family="${FONT_FAMILY}" font-size="10" fill="#334155">p ≥ .05</text>`);
+  parts.push(`<line x1="${margin.left + 142}" y1="${legY - 3}" x2="${margin.left + 160}" y2="${legY - 3}" stroke="#dc2626" stroke-width="1.4" stroke-dasharray="4,2"/>`);
+  parts.push(`<text x="${margin.left + 165}" y="${legY}" font-family="${FONT_FAMILY}" font-size="10" fill="#334155">Null (0)</text>`);
+
+  return wrapSvg(width, height, parts.join(""));
+}
+
+/* ============================================================================
+ * 8. CUSUM STABILITY TEST PLOT (EVIEWS STYLE)
  * ========================================================================== */
 
 export function buildCusumSVG(cusumResult) {
@@ -702,10 +909,8 @@ export function buildCusumSVG(cusumResult) {
   const y0 = sy(0);
   let body = "";
 
-  // Zero reference line
   body += `<line x1="${margin.left}" y1="${y0.toFixed(2)}" x2="${margin.left + frame.plotW}" y2="${y0.toFixed(2)}" stroke="#94a3b8" stroke-width="1"/>`;
 
-  // Upper & lower 5% critical boundaries
   const upD = obs.map((o, j) => `${j === 0 ? "M" : "L"}${sx(o).toFixed(2)},${sy(c.upper[j]).toFixed(2)}`).join(" ");
   const loD = obs.map((o, j) => `${j === 0 ? "M" : "L"}${sx(o).toFixed(2)},${sy(c.lower[j]).toFixed(2)}`).join(" ");
   const pathD = obs.map((o, j) => `${j === 0 ? "M" : "L"}${sx(o).toFixed(2)},${sy(c.path[j]).toFixed(2)}`).join(" ");
@@ -714,7 +919,6 @@ export function buildCusumSVG(cusumResult) {
   body += `<path d="${loD}" fill="none" stroke="#dc2626" stroke-width="1.6" stroke-dasharray="6,4"/>`;
   body += `<path d="${pathD}" fill="none" stroke="#1d4ed8" stroke-width="2.1"/>`;
 
-  // Legend (top-left inside plot)
   const lx = margin.left + 12;
   const ly = margin.top + 14;
   body += `<rect x="${lx - 6}" y="${ly - 10}" width="166" height="36" rx="4" fill="#ffffff" fill-opacity="0.9" stroke="#e2e8f0"/>`;
@@ -727,7 +931,7 @@ export function buildCusumSVG(cusumResult) {
 }
 
 /* ============================================================================
- * 8. CUSUM OF SQUARES STABILITY TEST PLOT (EVIEWS STYLE)
+ * 9. CUSUM OF SQUARES STABILITY TEST PLOT (EVIEWS STYLE)
  * ========================================================================== */
 
 export function buildCusumSqSVG(cusumResult) {
@@ -772,7 +976,6 @@ export function buildCusumSqSVG(cusumResult) {
   body += `<path d="${loD}" fill="none" stroke="#dc2626" stroke-width="1.6" stroke-dasharray="6,4"/>`;
   body += `<path d="${pathD}" fill="none" stroke="#1d4ed8" stroke-width="2.1"/>`;
 
-  // Legend (top-left inside plot)
   const lx = margin.left + 12;
   const ly = margin.top + 14;
   body += `<rect x="${lx - 6}" y="${ly - 10}" width="176" height="36" rx="4" fill="#ffffff" fill-opacity="0.9" stroke="#e2e8f0"/>`;
@@ -785,7 +988,7 @@ export function buildCusumSqSVG(cusumResult) {
 }
 
 /* ============================================================================
- * 9. FORECAST PLOT (EVIEWS STYLE: ACTUAL + FITTED + OUT-OF-SAMPLE PI BAND)
+ * 10. FORECAST PLOT (RETAINED IN CORE FOR UPCOMING TIME SERIES MODULES)
  * ========================================================================== */
 
 export function buildForecastSVG(model, forecastResult) {
@@ -826,21 +1029,20 @@ export function buildForecastSVG(model, forecastResult) {
     xLabel: "Period / Observation",
     yLabel: model.yName,
     title: `${modeLabel} Forecast: ${model.yName} (Horizon = ${H})`,
-    subtitle: `RMSE = ${ev.rmse.toFixed(3)} | MAE = ${ev.mae.toFixed(3)} | Theil U1 = ${Number.isFinite(ev.theilU1) ? ev.theilU1.toFixed(3) : "—"} | ${forecastResult.ciLevel}% PI`
+    subtitle: `RMSE = ${ev.rmse.toFixed(3)} | MAE = ${ev.mae.toFixed(3)} | Theil U1 = ${Number.isFinite(ev.theilU1) ? ev.theilU1.toFixed(3) : "—"} | ${forecastResult.ciLevel}% PI`,
+    xLabelY: height - 34
   });
 
   const { sx, sy } = frame;
   const splitX = sx(n + 0.5);
-  const clipId = "clip_forecast_plot";
+  const clipId = nextClipId("clip_forecast_plot");
 
   let body = `<defs><clipPath id="${clipId}"><rect x="${margin.left}" y="${margin.top}" width="${frame.plotW}" height="${frame.plotH}"/></clipPath></defs>`;
   body += `<g clip-path="url(#${clipId})">`;
 
-  // Shaded forecast horizon zone
   body += `<rect x="${splitX.toFixed(2)}" y="${margin.top}" width="${Math.max(0, margin.left + frame.plotW - splitX).toFixed(2)}" height="${frame.plotH}" fill="#fff7ed" fill-opacity="0.7"/>`;
   body += `<line x1="${splitX.toFixed(2)}" y1="${margin.top}" x2="${splitX.toFixed(2)}" y2="${margin.top + frame.plotH}" stroke="#94a3b8" stroke-width="1.3" stroke-dasharray="4,3"/>`;
 
-  // Out-of-sample Prediction Interval polygon (anchored seamlessly from last in-sample fitted point)
   const polyUpper = [`${sx(n).toFixed(2)},${sy(yPred[n - 1]).toFixed(2)}`];
   const polyLower = [];
   for (let h = 0; h < H; h++) {
@@ -852,21 +1054,17 @@ export function buildForecastSVG(model, forecastResult) {
   polyLower.push(`${sx(n).toFixed(2)},${sy(yPred[n - 1]).toFixed(2)}`);
   body += `<polygon points="${polyUpper.join(" ")} ${polyLower.join(" ")}" fill="#f97316" fill-opacity="0.18" stroke="none"/>`;
 
-  // PI dashed bounds
   const upD = fc.map((f, h) => `${h === 0 ? "M" : "L"}${sx(f.period).toFixed(2)},${sy(f.upper).toFixed(2)}`).join(" ");
   const loD = fc.map((f, h) => `${h === 0 ? "M" : "L"}${sx(f.period).toFixed(2)},${sy(f.lower).toFixed(2)}`).join(" ");
   body += `<path d="${upD}" fill="none" stroke="#ea580c" stroke-width="1.2" stroke-dasharray="4,3"/>`;
   body += `<path d="${loD}" fill="none" stroke="#ea580c" stroke-width="1.2" stroke-dasharray="4,3"/>`;
 
-  // In-sample Fitted line
   const fitD = yPred.map((v, i) => `${i === 0 ? "M" : "L"}${sx(i + 1).toFixed(2)},${sy(v).toFixed(2)}`).join(" ");
   body += `<path d="${fitD}" fill="none" stroke="#64748b" stroke-width="1.4" stroke-dasharray="4,3"/>`;
 
-  // In-sample Actual line
   const actD = y.map((v, i) => `${i === 0 ? "M" : "L"}${sx(i + 1).toFixed(2)},${sy(v).toFixed(2)}`).join(" ");
   body += `<path d="${actD}" fill="none" stroke="#1d4ed8" stroke-width="1.9"/>`;
 
-  // Out-of-sample Forecast path (connected from last fitted point)
   let fcD = `M${sx(n).toFixed(2)},${sy(yPred[n - 1]).toFixed(2)} `;
   for (let h = 0; h < H; h++) {
     fcD += `L${sx(fc[h].period).toFixed(2)},${sy(fc[h].forecast).toFixed(2)} `;
@@ -877,8 +1075,7 @@ export function buildForecastSVG(model, forecastResult) {
   }
   body += `</g>`;
 
-  // Bottom horizontal legend
-  const legY = height - 26;
+  const legY = height - 12;
   const items = [
     { label: "Actual", color: "#1d4ed8", dash: "" },
     { label: "In-Sample Fit", color: "#64748b", dash: "4,3" },
@@ -887,8 +1084,8 @@ export function buildForecastSVG(model, forecastResult) {
   ];
   let curX = margin.left;
   for (const it of items) {
-    body += `<line x1="${curX}" y1="${legY}" x2="${curX + 20}" y2="${legY}" stroke="${it.color}" stroke-width="2" ${it.dash ? `stroke-dasharray="${it.dash}"` : ""}/>`;
-    body += `<text x="${curX + 25}" y="${legY + 3.5}" font-family="${FONT_FAMILY}" font-size="10.5" fill="#334155">${escXml(it.label)}</text>`;
+    body += `<line x1="${curX}" y1="${legY - 3}" x2="${curX + 20}" y2="${legY - 3}" stroke="${it.color}" stroke-width="2" ${it.dash ? `stroke-dasharray="${it.dash}"` : ""}/>`;
+    body += `<text x="${curX + 25}" y="${legY}" font-family="${FONT_FAMILY}" font-size="10.2" fill="#334155">${escXml(it.label)}</text>`;
     curX += 25 + it.label.length * 6.2 + 16;
   }
 
