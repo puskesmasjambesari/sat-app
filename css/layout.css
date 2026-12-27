@@ -550,9 +550,10 @@
 }
 
 .config-panel {
-  width: 360px;
-  min-width: 260px;
+  width: var(--sidebar-width, 30%);
+  min-width: 300px;
   max-width: 55%;
+  flex-shrink: 0;
   background: var(--bg-surface);
   border-right: 1px solid var(--border-color);
   overflow-y: auto;
