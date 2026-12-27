@@ -25,7 +25,7 @@ export const RIBBON_CATEGORIES = [
       { id: "anova-manova", name: "ANOVA, MANOVA, ANCOVA & MANCOVA", engine: "js-sync", status: "ready", path: "../modules/hypothesis/anovaManova.js" },
       { id: "rm-anova-manova", name: "Repeated Measures ANOVA & MANOVA", engine: "js-sync", status: "ready", path: "../modules/hypothesis/rmAnovaManova.js" },
       { id: "chi-square", name: "Chi-Square Test", engine: "js-sync", status: "ready", path: "../modules/hypothesis/chiSquare.js" },
-      { id: "spearman-kendall", name: "Spearman & Kendall's Tau", engine: "js-sync", status: "planned", path: "../modules/hypothesis/spearmanKendall.js" }
+      { id: "spearman-kendall", name: "Spearman & Kendall's Tau", engine: "js-sync", status: "ready", path: "../modules/hypothesis/spearmanKendall.js" }
     ]
   },
   {
