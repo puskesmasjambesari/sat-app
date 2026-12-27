@@ -8,11 +8,13 @@
  *   - Generalized Linear Models (binomial family: logit / probit / cloglog)
  *
  * Implements:
- *   - Design Matrix Builder (Covariates, Categorical Factors, Indicator/Simple/Deviation coding,
- *     SPSS-style Interactions A*B / A*B*C, optional Mean-Centering for continuous interactions)
+ *   - Design Matrix Builder with all 7 IBM SPSS Categorical Contrasts:
+ *       Indicator, Simple, Deviation, Difference (Reverse Helmert), Helmert, Repeated, Polynomial
+ *   - SPSS-style Interactions (A*B, A*B*C) with optional Mean-Centering for continuous covariates
  *   - Column-Pivoted Rank-Revealing MGS2 QR IRLS (Fisher Scoring) with Step-Halving
  *   - Separation / Quasi-Complete Separation Diagnostics
- *   - VCE Estimators: Conventional MLE, Huber-White HC0, STATA HC1 (N/(N-1)), Cluster-Robust (G/(G-1))
+ *   - Strictly Symmetric VCE Estimators: Conventional MLE, Huber-White HC0, STATA HC1 (N/(N-1)),
+ *     and Cluster-Robust (G/(G-1))
  *   - Exact Rao's Score Test, Lawless-Singhal Conditional Test, Likelihood Ratio Test, Multivariate Wald Test
  *   - 3-Block Hierarchical Engine with all 7 SPSS Binary Logistic methods per block:
  *       enter, forward_cond, forward_lr, forward_wald, backward_cond, backward_lr, backward_wald
@@ -25,7 +27,6 @@ import {
   transpose,
   matMul,
   matVecMul,
-  invertMatrix,
   solveLinear
 } from "../../core/math/linalg.js";
 import {
@@ -70,7 +71,6 @@ export const LINK_FUNCTIONS = {
       return p * (1 - p) * (1 - 2 * p);
     },
     logLikObs(y, eta) {
-      // Numerically exact log-likelihood without underflow for large |eta|
       const e = Math.max(-500, Math.min(500, eta));
       let logP, log1mP;
       if (e >= 0) {
@@ -149,7 +149,7 @@ export function getLinkFunction(linkName = "logit") {
 }
 
 /* ============================================================================
- * 2. NUMERIC LINEAR ALGEBRA HELPERS (Rank-Revealing QR, Safe Inversion, Det)
+ * 2. NUMERIC LINEAR ALGEBRA HELPERS (Rank-Revealing QR, Quadratic Form, LogDet)
  * ============================================================================ */
 
 export function safeChi2PValue(stat, df) {
@@ -161,12 +161,6 @@ export function safeChi2PValue(stat, df) {
 /**
  * Column-Pivoted Modified Gram-Schmidt (2-pass MGS2) QR for weighted least squares:
  *   min_d || A * d - b ||_2^2
- * Returns:
- *   - step: length p (aliased columns receive 0)
- *   - rank: numerical rank r
- *   - aliased: boolean[p]
- *   - covConv: p x p Fisher Information inverse (R11^-1 R11^-T unpermuted; 0 for aliased)
- *   - leverage: length n hat diagonal h_ii = ||Q_i||_2^2
  */
 export function qrSolveWeightedRankRevealing(A, b) {
   const n = A.length;
@@ -182,7 +176,6 @@ export function qrSolveWeightedRankRevealing(A, b) {
     };
   }
 
-  // Work in column-major layout for cache speed and zero row allocations
   const Q = new Array(p);
   const colNormSq = new Float64Array(p);
   const piv = new Int32Array(p);
@@ -205,7 +198,6 @@ export function qrSolveWeightedRankRevealing(A, b) {
   let maxDiag = 0;
 
   for (let k = 0; k < p; k++) {
-    // Column pivoting: select largest remaining norm
     let maxIdx = k;
     let maxVal = colNormSq[k];
     for (let j = k + 1; j < p; j++) {
@@ -224,7 +216,6 @@ export function qrSolveWeightedRankRevealing(A, b) {
       }
     }
 
-    // Recompute true norm of pivot column to avoid cancellation drift
     const qk = Q[k];
     let normSq = 0;
     for (let i = 0; i < n; i++) normSq += qk[i] * qk[i];
@@ -242,14 +233,12 @@ export function qrSolveWeightedRankRevealing(A, b) {
     for (let i = 0; i < n; i++) qk[i] *= invNorm;
     rank++;
 
-    // 2-pass Modified Gram-Schmidt orthogonalization against remaining columns
     for (let j = k + 1; j < p; j++) {
       const qj = Q[j];
       let rkj = 0;
       for (let i = 0; i < n; i++) rkj += qk[i] * qj[i];
       for (let i = 0; i < n; i++) qj[i] -= rkj * qk[i];
 
-      // Second re-orthogonalization pass
       let corr = 0;
       for (let i = 0; i < n; i++) corr += qk[i] * qj[i];
       for (let i = 0; i < n; i++) qj[i] -= corr * qk[i];
@@ -262,7 +251,6 @@ export function qrSolveWeightedRankRevealing(A, b) {
     }
   }
 
-  // Solve R11 * stepPiv = Q1^T * b
   const qb = new Float64Array(rank);
   for (let k = 0; k < rank; k++) {
     const qk = Q[k];
@@ -286,7 +274,6 @@ export function qrSolveWeightedRankRevealing(A, b) {
     aliased[origIdx] = false;
   }
 
-  // Invert upper triangular R11 (rank x rank) -> Rinv
   const Rinv = Array.from({ length: rank }, () => new Float64Array(rank));
   for (let i = rank - 1; i >= 0; i--) {
     Rinv[i][i] = 1 / R[i][i];
@@ -297,7 +284,6 @@ export function qrSolveWeightedRankRevealing(A, b) {
     }
   }
 
-  // Unpermuted Fisher Information Inverse H = (X^T W X)^-1
   const covConv = Array.from({ length: p }, () => new Array(p).fill(0));
   for (let a = 0; a < rank; a++) {
     const ia = piv[a];
@@ -313,7 +299,6 @@ export function qrSolveWeightedRankRevealing(A, b) {
     }
   }
 
-  // Hat / Leverage diagonal h_ii = sum_{k=0..rank-1} Q[k][i]^2
   const leverage = new Array(n).fill(0);
   for (let k = 0; k < rank; k++) {
     const qk = Q[k];
@@ -325,10 +310,6 @@ export function qrSolveWeightedRankRevealing(A, b) {
   return { step, rank, aliased, covConv, leverage };
 }
 
-/**
- * Symmetric Positive Semi-Definite Pseudoinverse via Pivoted Cholesky / Gauss-Jordan
- * Used for safe Quadratic Forms (Wald & Rao Score Tests) even when near-singular.
- */
 export function computeQuadraticForm(vec, mat, tolScale = 1e-10) {
   const d = vec.length;
   if (d === 0) return { stat: 0, df: 0, valid: false };
@@ -339,7 +320,6 @@ export function computeQuadraticForm(vec, mat, tolScale = 1e-10) {
     return { stat: (vec[0] * vec[0]) / v, df: 1, valid: true };
   }
 
-  // Extract maximal linearly independent subset via pivoted Cholesky
   const M = mat.map((row) => row.slice());
   let maxDiag = 0;
   for (let i = 0; i < d; i++) {
@@ -366,7 +346,6 @@ export function computeQuadraticForm(vec, mat, tolScale = 1e-10) {
     if (!Number.isFinite(bestVal) || bestVal <= tol) break;
 
     if (best !== k) {
-      // Swap rows & cols in M
       const tmpRow = M[k]; M[k] = M[best]; M[best] = tmpRow;
       for (let i = 0; i < d; i++) {
         const tmp = M[i][k]; M[i][k] = M[i][best]; M[i][best] = tmp;
@@ -390,7 +369,6 @@ export function computeQuadraticForm(vec, mat, tolScale = 1e-10) {
 
   if (rank === 0) return { stat: 0, df: 0, valid: false };
 
-  // Forward solve L11 * y = vec_piv[0..rank-1]; then stat = ||y||_2^2
   const y = new Array(rank).fill(0);
   let stat = 0;
   for (let i = 0; i < rank; i++) {
@@ -425,8 +403,119 @@ function matrixLogDetSPD(mat) {
 }
 
 /* ============================================================================
- * 3. CATEGORY SORTING & DESIGN MATRIX SPEC (Factors, Coding, Interactions)
+ * 3. ALL 7 IBM SPSS CATEGORICAL CONTRASTS & DESIGN MATRIX BUILDER
  * ============================================================================ */
+
+export const SPSS_CONTRASTS = [
+  { id: "indicator", label: "Indicator", hasRef: true, numericOnly: false },
+  { id: "simple", label: "Simple", hasRef: true, numericOnly: false },
+  { id: "deviation", label: "Deviation", hasRef: true, numericOnly: false },
+  { id: "difference", label: "Difference", hasRef: false, numericOnly: false },
+  { id: "helmert", label: "Helmert", hasRef: false, numericOnly: false },
+  { id: "repeated", label: "Repeated", hasRef: false, numericOnly: false },
+  { id: "polynomial", label: "Polynomial", hasRef: false, numericOnly: true }
+];
+
+export const CONTRASTS_WITH_REF = new Set(["indicator", "simple", "deviation"]);
+
+const POLY_DEGREE_NAMES = ["Linear", "Quadratic", "Cubic", "Quartic", "Quintic"];
+
+/**
+ * Computes exact K x (K-1) SPSS Parameter Coding Matrix X = L^T (L L^T)^-1
+ * matching IBM SPSS Statistics Algorithms Manual for LOGISTIC REGRESSION.
+ */
+export function buildSpssContrastMatrix(K, coding, refMode = "last") {
+  const df = Math.max(0, K - 1);
+  const contrastMat = Array.from({ length: K }, () => new Array(df).fill(0));
+  if (df === 0) {
+    return { contrastMat, refIdx: 0, nonRefIndices: [] };
+  }
+
+  const hasRef = CONTRASTS_WITH_REF.has(coding);
+  const refIdx = hasRef ? (refMode === "first" ? 0 : K - 1) : 0;
+  const nonRefIndices = [];
+  for (let k = 0; k < K; k++) {
+    if (k !== refIdx) nonRefIndices.push(k);
+  }
+
+  if (coding === "indicator") {
+    for (let m = 0; m < df; m++) {
+      contrastMat[nonRefIndices[m]][m] = 1;
+    }
+  } else if (coding === "simple") {
+    for (let m = 0; m < df; m++) {
+      const targetIdx = nonRefIndices[m];
+      for (let k = 0; k < K; k++) {
+        contrastMat[k][m] = k === targetIdx ? (K - 1) / K : -1 / K;
+      }
+    }
+  } else if (coding === "deviation") {
+    for (let m = 0; m < df; m++) {
+      const targetIdx = nonRefIndices[m];
+      contrastMat[targetIdx][m] = 1;
+      contrastMat[refIdx][m] = -1;
+    }
+  } else if (coding === "difference") {
+    // Reverse Helmert: each level (m+1) vs mean of previous levels (0..m)
+    for (let m = 0; m < df; m++) {
+      const denom = m + 2;
+      for (let k = 0; k <= m; k++) contrastMat[k][m] = -1 / denom;
+      contrastMat[m + 1][m] = (m + 1) / denom;
+    }
+  } else if (coding === "helmert") {
+    // Helmert: each level m vs mean of subsequent levels (m+1..K-1)
+    for (let m = 0; m < df; m++) {
+      const denom = K - m;
+      contrastMat[m][m] = (denom - 1) / denom;
+      for (let k = m + 1; k < K; k++) contrastMat[k][m] = -1 / denom;
+    }
+  } else if (coding === "repeated") {
+    // Repeated: each level m vs adjacent next level (m+1)
+    for (let m = 0; m < df; m++) {
+      for (let k = 0; k < K; k++) {
+        contrastMat[k][m] = k <= m ? (K - 1 - m) / K : -(m + 1) / K;
+      }
+    }
+  } else if (coding === "polynomial") {
+    // Orthonormal polynomials on equally spaced metric (1..K) via 2-pass MGS
+    const prevCols = [];
+    for (let deg = 1; deg <= df; deg++) {
+      const v = new Float64Array(K);
+      let mean = 0;
+      for (let k = 0; k < K; k++) {
+        v[k] = Math.pow(k, deg);
+        mean += v[k];
+      }
+      mean /= K;
+      for (let k = 0; k < K; k++) v[k] -= mean;
+
+      // 2-pass Gram-Schmidt against previous polynomial vectors
+      for (let pass = 0; pass < 2; pass++) {
+        let mVal = 0;
+        for (let k = 0; k < K; k++) mVal += v[k];
+        mVal /= K;
+        for (let k = 0; k < K; k++) v[k] -= mVal;
+
+        for (const prev of prevCols) {
+          let dp = 0;
+          for (let k = 0; k < K; k++) dp += v[k] * prev[k];
+          for (let k = 0; k < K; k++) v[k] -= dp * prev[k];
+        }
+      }
+
+      let ss = 0;
+      for (let k = 0; k < K; k++) ss += v[k] * v[k];
+      const norm = Math.sqrt(Math.max(ss, 1e-30));
+      for (let k = 0; k < K; k++) v[k] /= norm;
+
+      prevCols.push(v);
+      const colIdx = deg - 1;
+      for (let k = 0; k < K; k++) contrastMat[k][colIdx] = v[k];
+    }
+  }
+
+  return { contrastMat, refIdx, nonRefIndices };
+}
 
 export function sortUniqueValues(values) {
   const uniqMap = new Map();
@@ -447,10 +536,6 @@ export function sortUniqueValues(values) {
 
 /**
  * Builds encoding metadata for all base variables used across blocks.
- * Supports:
- *   - Covariates (numeric, optional mean-centering when used in interactions)
- *   - Categorical Factors with reference ("last" SPSS default | "first" R/JASP)
- *     and contrast coding ("indicator" | "simple" | "deviation")
  */
 export function buildVariableSpecs({
   dataContext,
@@ -458,7 +543,7 @@ export function buildVariableSpecs({
   rawColumns,
   usedIndices,
   weights,
-  factorMap = {},        // { varName: { isFactor: bool, reference: "last"|"first", coding: "indicator"|"simple"|"deviation" } }
+  factorMap = {},
   defaultReference = "last",
   defaultCoding = "indicator",
   centerInteractions = false,
@@ -484,18 +569,19 @@ export function buildVariableSpecs({
     if (isFactor) {
       const levels = sortUniqueValues(vals);
       const K = levels.length;
-      const refMode = cfg.reference || defaultReference || "last";
-      const coding = cfg.coding || defaultCoding || "indicator";
-      const refIdx = refMode === "first" ? 0 : Math.max(0, K - 1);
-      const refVal = levels[refIdx];
-      const refLabel = dataContext.formatValueLabel(varName, refVal);
-
-      const nonRefIndices = [];
-      for (let k = 0; k < K; k++) {
-        if (k !== refIdx) nonRefIndices.push(k);
+      let coding = cfg.coding || defaultCoding || "indicator";
+      // SPSS rule: Polynomial contrast is strictly for numeric variables
+      if (coding === "polynomial" && meta && meta.dataType === "string") {
+        coding = "indicator";
       }
+      const hasReference = CONTRASTS_WITH_REF.has(coding);
+      const refMode = hasReference ? (cfg.reference || defaultReference || "last") : "first";
 
-      // Compute weighted frequencies per level
+      const { contrastMat, refIdx, nonRefIndices } = buildSpssContrastMatrix(K, coding, refMode);
+      const levelLabels = levels.map((lv) => dataContext.formatValueLabel(varName, lv));
+      const refVal = levels[refIdx];
+      const refLabel = levelLabels[refIdx];
+
       const levelFreqs = new Array(K).fill(0);
       const levelKeyToIdx = new Map();
       levels.forEach((lv, idx) => levelKeyToIdx.set(String(lv), idx));
@@ -504,36 +590,43 @@ export function buildVariableSpecs({
         if (idx !== undefined) levelFreqs[idx] += weights[i];
       }
 
-      // Contrast matrix: K x (K-1)
-      const contrastMat = Array.from({ length: K }, () => new Array(Math.max(0, K - 1)).fill(0));
-      for (let m = 0; m < nonRefIndices.length; m++) {
-        const targetIdx = nonRefIndices[m];
-        for (let k = 0; k < K; k++) {
-          if (coding === "deviation") {
-            contrastMat[k][m] = k === targetIdx ? 1 : (k === refIdx ? -1 : 0);
-          } else if (coding === "simple") {
-            contrastMat[k][m] = k === targetIdx ? (K - 1) / K : -1 / K;
-          } else {
-            // indicator (dummy coding) — SPSS default
-            contrastMat[k][m] = k === targetIdx ? 1 : 0;
-          }
+      const df = Math.max(0, K - 1);
+      const colLabels = [];
+      const shortColLabels = [];
+
+      for (let m = 0; m < df; m++) {
+        if (coding === "indicator" || coding === "simple") {
+          const lbl = levelLabels[nonRefIndices[m]];
+          colLabels.push(`${varName}(${lbl} vs ${refLabel})`);
+          shortColLabels.push(`${varName}(${lbl})`);
+        } else if (coding === "deviation") {
+          const lbl = levelLabels[nonRefIndices[m]];
+          colLabels.push(`${varName}(${lbl})`);
+          shortColLabels.push(`${varName}(${lbl})`);
+        } else if (coding === "difference") {
+          colLabels.push(`${varName}(${levelLabels[m + 1]} vs prev)`);
+          shortColLabels.push(`${varName}(Diff ${m + 1})`);
+        } else if (coding === "helmert") {
+          colLabels.push(`${varName}(${levelLabels[m]} vs later)`);
+          shortColLabels.push(`${varName}(Helm ${m + 1})`);
+        } else if (coding === "repeated") {
+          colLabels.push(`${varName}(${levelLabels[m]} vs ${levelLabels[m + 1]})`);
+          shortColLabels.push(`${varName}(Rep ${m + 1})`);
+        } else if (coding === "polynomial") {
+          const degName = POLY_DEGREE_NAMES[m] || `Order ${m + 1}`;
+          colLabels.push(`${varName}(${degName})`);
+          shortColLabels.push(`${varName}(${degName.slice(0, 4)})`);
         }
       }
 
-      const levelLabels = levels.map((lv) => dataContext.formatValueLabel(varName, lv));
-      const colLabels = nonRefIndices.map((lvIdx, m) => {
-        const lbl = levelLabels[lvIdx];
-        if (coding === "deviation") {
-          return `${varName}(${lbl})`;
-        }
-        return `${varName}(${lbl} vs ${refLabel})`;
-      });
-      const shortColLabels = nonRefIndices.map((lvIdx) => `${varName}(${levelLabels[lvIdx]})`);
+      const contrastDef = SPSS_CONTRASTS.find((c) => c.id === coding) || SPSS_CONTRASTS[0];
 
       specs[varName] = {
         name: varName,
         isFactor: true,
         coding,
+        codingLabel: contrastDef.label,
+        hasReference,
         reference: refMode,
         refIdx,
         refVal,
@@ -544,12 +637,11 @@ export function buildVariableSpecs({
         levelKeyToIdx,
         nonRefIndices,
         contrastMat,
-        df: nonRefIndices.length,
+        df,
         colLabels,
         shortColLabels
       };
     } else {
-      // Numeric covariate
       let mean = 0;
       for (let i = 0; i < n; i++) mean += weights[i] * Number(vals[i]);
       mean = sumW > 0 ? mean / sumW : 0;
@@ -571,9 +663,6 @@ export function buildVariableSpecs({
   return specs;
 }
 
-/**
- * Evaluates a single base variable's column values for one observation value `val`.
- */
 function encodeBaseValue(spec, val) {
   if (!spec.isFactor) {
     const num = Number(val);
@@ -584,9 +673,6 @@ function encodeBaseValue(spec, val) {
   return spec.contrastMat[idx];
 }
 
-/**
- * Parses term string ("Age", "Gender", "Age*Gender", "A*B*C") into normalized parts.
- */
 export function parseTermParts(termId) {
   return String(termId)
     .split("*")
@@ -594,13 +680,8 @@ export function parseTermParts(termId) {
     .filter(Boolean);
 }
 
-/**
- * Expands a single term into columns (n x d_term) and column metadata.
- * Handles main effects and arbitrary k-way interactions (Kronecker product).
- */
 export function expandTermColumns(termId, varSpecs, obsMatrixObj, n) {
   const parts = parseTermParts(termId);
-  // Start with single constant vector [1, ..., 1]
   let cols = [new Float64Array(n).fill(1)];
   let labels = [""];
   let shortLabels = [""];
@@ -614,11 +695,9 @@ export function expandTermColumns(termId, varSpecs, obsMatrixObj, n) {
     const rawArr = obsMatrixObj[vName];
     const dPart = spec.df;
     if (dPart === 0) {
-      // Constant factor with only 1 level
       return { termId, parts, isInteraction: parts.length > 1, cols: [], colMeta: [] };
     }
 
-    // Build part columns
     const partCols = Array.from({ length: dPart }, () => new Float64Array(n));
     for (let i = 0; i < n; i++) {
       const enc = encodeBaseValue(spec, rawArr[i]);
@@ -666,9 +745,6 @@ export function expandTermColumns(termId, varSpecs, obsMatrixObj, n) {
   };
 }
 
-/**
- * Evaluates design row vector for observation i with optional variable overrides (for AME).
- */
 export function evaluateDesignRow(designSpec, obsMatrixObj, rowIdx, overrides = null) {
   const { includeConstant, terms, varSpecs } = designSpec;
   const row = [];
@@ -696,9 +772,6 @@ export function evaluateDesignRow(designSpec, obsMatrixObj, rowIdx, overrides = 
   return row;
 }
 
-/**
- * Constructs full Design Matrix X (n x p) and Term-to-Column index mapping.
- */
 export function assembleDesignMatrix(terms, varSpecs, obsMatrixObj, n, includeConstant = true) {
   const cols = [];
   const colMeta = [];
@@ -779,7 +852,6 @@ export function fitBinaryGlm({
   const n = y.length;
   const p = n > 0 && X[0] ? X[0].length : 0;
 
-  // Handle empty model (no constant & no predictors)
   if (p === 0) {
     const eta = new Array(n).fill(linkFn.eta0);
     const mu = eta.map((e) => linkFn.invLink(e));
@@ -813,7 +885,6 @@ export function fitBinaryGlm({
     };
   }
 
-  // Initial parameter vector: intercept = g(mean(y)), slopes = 0
   const beta = new Array(p).fill(0);
   if (includeConstant && colMeta[0]?.isIntercept) {
     let sumWY = 0;
@@ -837,7 +908,6 @@ export function fitBinaryGlm({
   let ll = computeLogLikelihood(y, eta, weights, linkFn);
   let converged = false;
   let iterations = 0;
-  let lastQr = null;
 
   for (let iter = 1; iter <= maxIter; iter++) {
     iterations = iter;
@@ -855,14 +925,11 @@ export function fitBinaryGlm({
       const rowA = new Array(p);
       for (let j = 0; j < p; j++) rowA[j] = sqrtW * xi[j];
       A[i] = rowA;
-      // b_i = sqrt(weight_i) * (y_i - mu_i) / sqrt(mu_i * (1 - mu_i))
       bVec[i] = Math.sqrt(weights[i]) * (y[i] - muI) / Math.sqrt(varI);
     }
 
     const qr = qrSolveWeightedRankRevealing(A, bVec);
-    lastQr = qr;
 
-    // Step-halving line search to guarantee monotonic ascent of Log-Likelihood
     let stepScale = 1.0;
     let betaNext = null;
     let etaNext = null;
@@ -895,7 +962,6 @@ export function fitBinaryGlm({
     }
 
     if (!betaNext) {
-      // Cannot improve further
       converged = true;
       break;
     }
@@ -916,7 +982,6 @@ export function fitBinaryGlm({
     }
   }
 
-  // Final evaluation of mu, dMu, IRLS weights, score residuals, and exact final Fisher Information
   const mu = new Array(n);
   const dMu = new Array(n);
   const irlsW = new Array(n);
@@ -946,7 +1011,6 @@ export function fitBinaryGlm({
 
   const finalQr = qrSolveWeightedRankRevealing(Afinal, bFinal);
 
-  // Detect Complete / Quasi-Complete Separation
   let maxAbsBeta = 0;
   let maxSE = 0;
   for (let j = 0; j < p; j++) {
@@ -982,7 +1046,7 @@ export function fitBinaryGlm({
 }
 
 /* ============================================================================
- * 5. VARIANCE-COVARIANCE ESTIMATORS (Conventional, HC0, HC1, Cluster-Robust)
+ * 5. STRICTLY SYMMETRIC VARIANCE-COVARIANCE ESTIMATORS (Conv, HC0, HC1, Cluster)
  * ============================================================================ */
 
 export function computeGlmVce({
@@ -1011,7 +1075,6 @@ export function computeGlmVce({
   let vceLabel = "Huber-White Robust (HC0)";
 
   if (vceType === "cluster" && clusterIds && clusterIds.length === n) {
-    // Group score vectors by cluster: U_g = sum_{i in g} x_i * scoreResid_i
     const clusterSums = new Map();
     for (let i = 0; i < n; i++) {
       const key = String(clusterIds[i]);
@@ -1041,7 +1104,7 @@ export function computeGlmVce({
     }
     vceLabel = `Cluster-Robust (${nClusters} clusters)`;
   } else {
-    // HC0 or HC1 (STATA logit, vce(robust) uses N / (N - 1))
+    // HC0 or STATA HC1 (N / (N - 1))
     scaleFactor = vceType === "hc1" && n > 1 ? n / (n - 1) : 1.0;
     vceLabel = vceType === "hc1" ? "Robust Sandwich (HC1 / STATA)" : "Huber-White Robust (HC0)";
 
@@ -1062,12 +1125,17 @@ export function computeGlmVce({
     }
   }
 
-  // Sandwich: V = scaleFactor * H * meat * H
+  // Strictly symmetric sandwich: V = scaleFactor * 0.5 * (Vraw + Vraw^T) into a fresh matrix
   const HM = matMul(H, meat);
-  const V = matMul(HM, H);
+  const Vraw = matMul(HM, H);
+  const V = Array.from({ length: p }, () => new Array(p).fill(0));
   for (let a = 0; a < p; a++) {
-    for (let b = 0; b < p; b++) {
-      V[a][b] = (fit.aliased[a] || fit.aliased[b]) ? 0 : scaleFactor * 0.5 * (V[a][b] + V[b][a]);
+    if (fit.aliased[a]) continue;
+    for (let b = a; b < p; b++) {
+      if (fit.aliased[b]) continue;
+      const val = scaleFactor * 0.5 * (Vraw[a][b] + Vraw[b][a]);
+      V[a][b] = val;
+      V[b][a] = val;
     }
   }
 
@@ -1083,10 +1151,6 @@ export function computeGlmVce({
  * 6. HYPOTHESIS TESTS: SCORE, CONDITIONAL (LAWLESS-SINGHAL), WALD, LR
  * ============================================================================ */
 
-/**
- * Rao's Score Test for adding candidate columns X2 (n x d) to a fitted model (X1, fit).
- * Exact SPSS parity for "Variables Not in the Equation" and Forward/Backward Entry.
- */
 export function computeRaoScoreTest(X1, fit, X2cols) {
   const n = fit.mu.length;
   const p1 = fit.beta.length;
@@ -1096,7 +1160,6 @@ export function computeRaoScoreTest(X1, fit, X2cols) {
   const irlsW = fit.irlsW;
   const scoreResid = fit.scoreResid;
 
-  // Score vector U2 = X2^T * scoreResid
   const U2 = new Array(d).fill(0);
   for (let a = 0; a < d; a++) {
     const colA = X2cols[a];
@@ -1105,7 +1168,6 @@ export function computeRaoScoreTest(X1, fit, X2cols) {
     U2[a] = s;
   }
 
-  // I22 = X2^T * W * X2
   const I22 = Array.from({ length: d }, () => new Array(d).fill(0));
   for (let a = 0; a < d; a++) {
     const colA = X2cols[a];
@@ -1120,7 +1182,6 @@ export function computeRaoScoreTest(X1, fit, X2cols) {
 
   let Ieff = I22;
   if (p1 > 0) {
-    // Non-aliased indices in X1
     const active1 = [];
     for (let j = 0; j < p1; j++) {
       if (!fit.aliased[j]) active1.push(j);
@@ -1128,7 +1189,6 @@ export function computeRaoScoreTest(X1, fit, X2cols) {
     const r1 = active1.length;
 
     if (r1 > 0) {
-      // I12 (r1 x d) = X1_active^T * W * X2
       const I12 = Array.from({ length: r1 }, () => new Array(d).fill(0));
       for (let i = 0; i < n; i++) {
         const wI = irlsW[i];
@@ -1141,12 +1201,10 @@ export function computeRaoScoreTest(X1, fit, X2cols) {
         }
       }
 
-      // H11 (r1 x r1) from fit.covConv
       const H11 = Array.from({ length: r1 }, (_, a) =>
         Array.from({ length: r1 }, (_, b) => fit.covConv[active1[a]][active1[b]])
       );
 
-      // Ieff = I22 - I12^T * H11 * I12
       const H11_I12 = matMul(H11, I12);
       const corr = matMul(transpose(I12), H11_I12);
       Ieff = Array.from({ length: d }, (_, a) =>
@@ -1163,9 +1221,6 @@ export function computeRaoScoreTest(X1, fit, X2cols) {
   };
 }
 
-/**
- * Multivariate Wald Test for a subset of column indices `colIndices`.
- */
 export function computeTermWaldTest(fit, covMatrix, colIndices) {
   const activeIdx = colIndices.filter((j) => !fit.aliased[j]);
   const d = activeIdx.length;
@@ -1181,11 +1236,6 @@ export function computeTermWaldTest(fit, covMatrix, colIndices) {
   };
 }
 
-/**
- * SPSS Lawless & Singhal (1978) Conditional Removal Statistic:
- * Computes one-step conditional estimate beta1_tilde = beta1 - Sigma12 * Sigma22^-1 * beta2
- * setting beta2 = 0, then evaluates -2 * (LL(beta_tilde) - LL(beta_hat)).
- */
 export function computeConditionalRemovalTest(X, y, weights, link, fit, colIndices) {
   const linkFn = getLinkFunction(link);
   const p = fit.beta.length;
@@ -1241,9 +1291,6 @@ export function computeConditionalRemovalTest(X, y, weights, link, fit, colIndic
   };
 }
 
-/**
- * Exact Likelihood Ratio Removal Test for dropping a term from the current term list.
- */
 export function computeLrRemovalTest({
   currentTerms,
   termToDrop,
@@ -1295,13 +1342,12 @@ export const SPSS_METHODS = [
 
 export function computePseudoR2(llNull, llModel, sumWeights, y, mu, weights) {
   const nEff = Math.max(sumWeights, 1);
-  const llRatio = llNull - llModel; // <= 0 when model improves
+  const llRatio = llNull - llModel;
   const coxSnell = Math.max(0, 1 - Math.exp((2 / nEff) * llRatio));
   const maxCS = 1 - Math.exp((2 / nEff) * llNull);
   const nagelkerke = maxCS > 1e-12 ? Math.min(1, coxSnell / maxCS) : 0;
   const mcFadden = Math.abs(llNull) > 1e-12 ? Math.max(0, 1 - llModel / llNull) : 0;
 
-  // Tjur's Coefficient of Discrimination: mean(p | Y=1) - mean(p | Y=0)
   let sumP1 = 0, w1 = 0, sumP0 = 0, w0 = 0;
   for (let i = 0; i < y.length; i++) {
     if (y[i] === 1) { sumP1 += weights[i] * mu[i]; w1 += weights[i]; }
@@ -1312,9 +1358,6 @@ export function computePseudoR2(llNull, llModel, sumWeights, y, mu, weights) {
   return { coxSnell, nagelkerke, mcFadden, tjur };
 }
 
-/**
- * Evaluates "Variables Not in the Equation" (per-term & simultaneous overall Rao's Score Test).
- */
 export function evaluateExcludedTerms(dmCurrent, fitCurrent, candidateTerms, varSpecs, obsMatrixObj, n) {
   const rows = [];
   const allCols = [];
@@ -1339,11 +1382,8 @@ export function evaluateExcludedTerms(dmCurrent, fitCurrent, candidateTerms, var
   return { rows, overall };
 }
 
-/**
- * Runs 3-Block Hierarchical Binary GLM supporting all 7 SPSS methods independently per block.
- */
 export function runHierarchicalBinaryGlm({
-  blocks,                  // [{ blockNumber: 1, method: "enter", terms: [...] }, ...]
+  blocks,
   varSpecs,
   obsMatrixObj,
   y,
@@ -1358,7 +1398,6 @@ export function runHierarchicalBinaryGlm({
   let sumW = 0;
   for (let i = 0; i < n; i++) sumW += weights[i];
 
-  // Block 0: Null Model
   const dmNull = assembleDesignMatrix([], varSpecs, obsMatrixObj, n, includeConstant);
   const fitNull = fitBinaryGlm({
     X: dmNull.X,
@@ -1371,7 +1410,6 @@ export function runHierarchicalBinaryGlm({
     includeConstant
   });
 
-  // Collect all unique candidate terms across all non-empty blocks for Block 0 Score Tests
   const allSpecifiedTerms = [];
   const seenAll = new Set();
   for (const blk of blocks) {
@@ -1406,7 +1444,6 @@ export function runHierarchicalBinaryGlm({
 
   for (const blk of blocks) {
     const method = blk.method || "enter";
-    // Filter out terms already locked from earlier blocks
     const lockedSet = new Set(lockedTerms);
     const blockPool = [];
     const seenBlk = new Set();
@@ -1474,7 +1511,6 @@ export function runHierarchicalBinaryGlm({
       if (mode === "cond") {
         const res = computeConditionalRemovalTest(curDm.X, y, weights, link, curFit, tb.colIndices);
         if (!res.fallbackRequired) return res;
-        // Fallback to LR if conditional covariance is singular
       }
       return computeLrRemovalTest({
         currentTerms: [...lockedTerms, ...activeTermsList],
@@ -1510,7 +1546,6 @@ export function runHierarchicalBinaryGlm({
       const maxSteps = Math.max(20, blockPool.length * 4);
 
       while (stepNum < maxSteps) {
-        // 1. Entry check via Rao's Score Test on terms in blockPool \ currentBlockActive
         const remaining = blockPool.filter((t) => !currentBlockActive.includes(t));
         let bestEnter = null;
         for (const cand of remaining) {
@@ -1540,7 +1575,6 @@ export function runHierarchicalBinaryGlm({
         currentDm = res.dm;
         currentFit = res.fit;
 
-        // 2. Removal check on currentBlockActive
         while (currentBlockActive.length > 0 && stepNum < maxSteps) {
           let worstRem = null;
           for (const cand of currentBlockActive) {
@@ -1574,7 +1608,6 @@ export function runHierarchicalBinaryGlm({
       currentBlockActive = blockPool.slice();
       const visited = new Set([currentBlockActive.slice().sort().join("|")]);
 
-      // Step 1: Fit all block terms
       const fullInitTerms = [...lockedTerms, ...currentBlockActive];
       const initRes = fitModelForTerms(fullInitTerms);
       let stepNum = 1;
@@ -1584,7 +1617,6 @@ export function runHierarchicalBinaryGlm({
 
       const maxSteps = Math.max(20, blockPool.length * 4);
       while (stepNum < maxSteps && currentBlockActive.length > 0) {
-        // 1. Removal check
         let worstRem = null;
         for (const cand of currentBlockActive) {
           const rm = evalRemovalCriterion(remMode, currentBlockActive, cand, currentDm, currentFit);
@@ -1611,7 +1643,6 @@ export function runHierarchicalBinaryGlm({
         currentDm = resRem.dm;
         currentFit = resRem.fit;
 
-        // 2. Re-entry check via Rao's Score Test on removed terms in this block
         while (stepNum < maxSteps) {
           const removedPool = blockPool.filter((t) => !currentBlockActive.includes(t));
           let bestReEnter = null;
@@ -1644,12 +1675,10 @@ export function runHierarchicalBinaryGlm({
       }
     }
 
-    // Excluded terms remaining from this block (and any unselected terms in current block)
     const excludedInBlock = blockPool.filter((t) => !currentBlockActive.includes(t));
     const finalTermsBlock = [...lockedTerms, ...currentBlockActive];
     const blockExcludedStats = evaluateExcludedTerms(currentDm, currentFit, excludedInBlock, varSpecs, obsMatrixObj, n);
 
-    // Block summary relative to previous block and null model
     const blockChi2 = -2 * (prevBlockFit.logLik - currentFit.logLik);
     const blockDf = currentFit.rank - prevBlockFit.rank;
     const blockP = blockDf !== 0 ? safeChi2PValue(Math.abs(blockChi2), Math.abs(blockDf)) : NaN;
@@ -1698,7 +1727,6 @@ export function runHierarchicalBinaryGlm({
   const finalFit = finalBlock ? finalBlock.fit : fitNull;
   const finalTerms = finalBlock ? finalBlock.cumulativeTerms : [];
 
-  // All excluded terms across all blocks at the final model
   const finalExcludedTerms = allSpecifiedTerms.filter((t) => !finalTerms.includes(t));
   const finalExcludedStats = evaluateExcludedTerms(finalDm, finalFit, finalExcludedTerms, varSpecs, obsMatrixObj, n);
 
@@ -1719,10 +1747,6 @@ export function runHierarchicalBinaryGlm({
  * 8. TYPE III (DROP-1) LIKELIHOOD RATIO TESTS, VIF/GVIF & AVERAGE MARGINAL EFFECTS
  * ============================================================================ */
 
-/**
- * Type III (Drop-1) Likelihood Ratio Test for every predictor term in the final model.
- * Immune to Hauck-Donner Effect and provides omnibus significance for multi-df factors.
- */
 export function computeTypeIIILrTests({
   finalTerms,
   finalFit,
@@ -1759,10 +1783,6 @@ export function computeTypeIIILrTests({
   return rows;
 }
 
-/**
- * Information-Weighted VIF & Generalized VIF (exact R car::vif() parity for GLMs).
- * Computed from the correlation matrix of non-intercept parameter estimates.
- */
 export function computeGlmVif(finalDm, finalFit) {
   const nonIntIndices = [];
   for (let j = 0; j < finalFit.beta.length; j++) {
@@ -1773,7 +1793,6 @@ export function computeGlmVif(finalDm, finalFit) {
   const m = nonIntIndices.length;
   if (m < 2) return [];
 
-  // Build correlation matrix R of non-intercept parameter covariance
   const H = finalFit.covConv;
   const se = nonIntIndices.map((j) => Math.sqrt(Math.max(1e-18, H[j][j])));
   const R = Array.from({ length: m }, (_, a) =>
@@ -1829,11 +1848,6 @@ export function computeGlmVif(finalDm, finalFit) {
   return results;
 }
 
-/**
- * Average Marginal Effects (AME) with exact Delta Method Standard Errors
- * Matches STATA `margins, dydx(*)` for both continuous covariates and categorical factors,
- * automatically accounting for interaction terms and active VCE (Conventional / Robust / Cluster).
- */
 export function computeAverageMarginalEffects({
   finalDm,
   finalFit,
@@ -1856,7 +1870,6 @@ export function computeAverageMarginalEffects({
 
   const zCrit = normalQuantile(1 - (1 - ciLevel / 100) / 2);
 
-  // Unique base variables present in the final model
   const baseVars = [];
   const seen = new Set();
   for (const t of terms) {
@@ -1874,7 +1887,6 @@ export function computeAverageMarginalEffects({
     const spec = varSpecs[vName];
 
     if (spec.isFactor) {
-      // Discrete change: P(Y=1 | X_v = level_c) - P(Y=1 | X_v = refLevel)
       const refVal = spec.refVal;
       for (let m = 0; m < spec.nonRefIndices.length; m++) {
         const targetIdx = spec.nonRefIndices[m];
@@ -1927,7 +1939,6 @@ export function computeAverageMarginalEffects({
         });
       }
     } else {
-      // Continuous covariate: dy/dx = f(eta) * d(eta)/dx
       const h = 1e-5;
       let sumME = 0;
       const grad = new Array(p).fill(0);
@@ -1997,7 +2008,6 @@ export function buildParameterTableRows({
   const showExpB = link === "logit" || link === "cloglog";
   const rows = [];
 
-  // Map col index -> termBlock for inserting SPSS-style multi-df overall factor header rows
   const blockStartMap = new Map();
   for (const tb of dm.termBlocks) {
     if (tb.colIndices.length > 1) {
@@ -2006,7 +2016,6 @@ export function buildParameterTableRows({
   }
 
   for (let j = 0; j < fit.beta.length; j++) {
-    // Insert omnibus multivariate Wald row before multi-df categorical/interaction block
     if (blockStartMap.has(j)) {
       const tb = blockStartMap.get(j);
       const omniW = computeTermWaldTest(fit, covMatrix, tb.colIndices);
