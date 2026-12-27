@@ -1,5 +1,5 @@
 /**
- * multipleLinear.js — Multiple Linear Regression with 3-Block Hierarchical Entry
+ * multipleLinear.js — Multiple Linear Regression with 3-Block Hierarchical Entry 
  * (Enter / Stepwise / Remove / Backward / Forward per block), Multicollinearity
  * Diagnostics (VIF, Tolerance, Mean VIF, Belsley-Kuh-Welsch per model), Excluded
  * Variables (with Minimum Tolerance per model), Coefficient Correlations & Covariances,
