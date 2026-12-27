@@ -1,6 +1,6 @@
 /**
- * simpleLinear.js — Simple Linear Regression with Classical Assumptions
- * and Parameter Stability Tests (CUSUM / CUSUMSQ).
+ * simpleLinear.js — Simple Linear Regression with Classical Assumptions,
+ * Lack of Fit Test, Parameter Stability (CUSUM / CUSUMSQ), and Influence Diagnostics.
  * Compliant with SAT SPEC.md v1.4 (100% English UI, APA Tables, Zero Narrative).
  */
 
@@ -11,6 +11,7 @@ import {
 
 import {
   computeRamseyReset,
+  computeLackOfFitTest,
   computeNormalityDiagnostics,
   computeHeteroskedasticityTests,
   computeAutocorrelationTests,
@@ -60,7 +61,7 @@ export default {
     category: "regression",
     engine: "js-sync",
     requiresData: true,
-    version: "1.0.0",
+    version: "1.1.0",
     customPanel: false
   },
 
@@ -191,6 +192,12 @@ export default {
           dependsOn: "ramseyReset"
         },
         {
+          id: "lackOfFit",
+          type: "checkbox",
+          label: "Lack of Fit test (Pure Error)",
+          default: false
+        },
+        {
           id: "normality",
           type: "checkbox",
           label: "Normality of residuals (SW, KS-Lilliefors, JB)",
@@ -273,7 +280,7 @@ export default {
         {
           id: "plotScatter",
           type: "checkbox",
-          label: "Scatter plot with fitted line & CI band",
+          label: "Scatter plot with fitted line, CI & PI bands",
           default: false
         },
         {
@@ -345,7 +352,6 @@ export default {
       return { valid: false, errors, warnings };
     }
 
-    // Check predictor variance & WLS positivity
     const yVals = mat.rows.map((r) => Number(r[0]));
     const xVals = mat.rows.map((r) => Number(r[1]));
 
@@ -685,7 +691,7 @@ export default {
     }
 
     // ------------------------------------------------------------------------
-    // BLOCK F: ASSUMPTION CHECKS (LINEARITY, NORMALITY, HETERO, AUTOCORR)
+    // BLOCK F: ASSUMPTION CHECKS (LINEARITY, LACK OF FIT, NORMALITY, HETERO, AUTO)
     // ------------------------------------------------------------------------
     if (opts.ramseyReset) {
       const resetRes = computeRamseyReset(model, Number(opts.resetPowers) || 2);
@@ -722,6 +728,61 @@ export default {
           type: "notice",
           level: "warning",
           message: `Ramsey RESET Test skipped: ${resetRes.reason}`
+        });
+      }
+    }
+
+    if (opts.lackOfFit) {
+      const lofRes = computeLackOfFitTest(model);
+      if (lofRes.valid) {
+        blocks.push({
+          id: "tbl_lack_of_fit",
+          type: "table",
+          title: "Lack of Fit Test (Pure Error Decomposition)",
+          columns: [
+            { key: "source", label: "Source", align: "left", format: "text" },
+            { key: "ss", label: "Sum of Squares", align: "right", format: "number", decimals: 3 },
+            { key: "df", label: "df", align: "right", format: "integer" },
+            { key: "ms", label: "Mean Square", align: "right", format: "number", decimals: 3 },
+            { key: "f", label: "F", align: "right", format: "number", decimals: 3 },
+            { key: "p", label: "p", align: "right", format: "pvalue", decimals: 3 }
+          ],
+          rows: [
+            {
+              source: "Lack of Fit",
+              ss: lofRes.ssLof,
+              df: lofRes.dfLof,
+              ms: lofRes.msLof,
+              f: lofRes.fStat,
+              p: lofRes.p
+            },
+            {
+              source: "Pure Error",
+              ss: lofRes.ssPe,
+              df: lofRes.dfPe,
+              ms: lofRes.msPe,
+              f: null,
+              p: null
+            },
+            {
+              source: "Total Residual",
+              ss: lofRes.sse,
+              df: lofRes.dfRes,
+              ms: model.summary.mse,
+              f: null,
+              p: null
+            }
+          ],
+          footnotes: [
+            `Note. Based on ${lofRes.distinctGroups} distinct values of ${xName} (${lofRes.replicatedGroups} replicated). Null hypothesis: linear model exhibits no lack of fit.`
+          ]
+        });
+      } else {
+        blocks.push({
+          id: "notice_lack_of_fit",
+          type: "notice",
+          level: "info",
+          message: `Lack of Fit Test skipped: ${lofRes.reason}`
         });
       }
     }
@@ -820,6 +881,33 @@ export default {
           "Note. Null hypothesis: homoskedastic residual variance. White auxiliary regression uses [1, X, X²] with rank-revealing QR."
         ]
       });
+
+      if (Array.isArray(hetRes.glejser.coefficients) && hetRes.glejser.coefficients.length > 0) {
+        blocks.push({
+          id: "tbl_glejser_coef",
+          type: "table",
+          title: "Glejser Test Coefficients (Dependent: |Residual|)",
+          columns: [
+            { key: "term", label: "Model Term", align: "left", format: "text" },
+            { key: "b", label: "Unstandardized B", align: "right", format: "number", decimals: 3 },
+            { key: "se", label: "Std. Error", align: "right", format: "number", decimals: 3 },
+            { key: "beta", label: "Standardized β", align: "right", format: "number", decimals: 3 },
+            { key: "t", label: "t", align: "right", format: "number", decimals: 3 },
+            { key: "p", label: "p", align: "right", format: "pvalue", decimals: 3 }
+          ],
+          rows: hetRes.glejser.coefficients.map((c) => ({
+            term: c.term,
+            b: c.b,
+            se: c.se,
+            beta: c.isIntercept ? null : c.beta,
+            t: c.t,
+            p: c.p
+          })),
+          footnotes: [
+            `Note. Auxiliary OLS regression of absolute residuals |e| on ${xName} (df = ${hetRes.glejser.dfRes}).`
+          ]
+        });
+      }
     }
 
     if (autoRes) {
@@ -975,6 +1063,10 @@ export default {
 
       if (opts.casewise) {
         const cw = resDiag.casewise;
+        const mahalCutTxt = Number.isFinite(cw.mahalanobisCutoff)
+          ? cw.mahalanobisCutoff.toFixed(3)
+          : "—";
+
         if (cw.flaggedCases.length > 0) {
           blocks.push({
             id: "tbl_casewise",
@@ -986,13 +1078,15 @@ export default {
               { key: "predicted", label: "Predicted", align: "right", format: "number", decimals: 3 },
               { key: "residual", label: "Residual", align: "right", format: "number", decimals: 3 },
               { key: "zResid", label: "ZRESID", align: "right", format: "number", decimals: 3 },
-              { key: "sResid", label: "SRESID", align: "right", format: "number", decimals: 3 },
+              { key: "sdResid", label: "SDRESID", align: "right", format: "number", decimals: 3 },
+              { key: "mahalanobis", label: "Mahalanobis", align: "right", format: "number", decimals: 3 },
               { key: "leverage", label: "Leverage (h)", align: "right", format: "number", decimals: 3 },
-              { key: "cooksD", label: "Cook's D", align: "right", format: "number", decimals: 3 }
+              { key: "cooksD", label: "Cook's D", align: "right", format: "number", decimals: 3 },
+              { key: "dffits", label: "DFFITS", align: "right", format: "number", decimals: 3 }
             ],
             rows: cw.flaggedCases,
             footnotes: [
-              `Note. Flagged outliers: ${cw.outlierCount}. High-leverage cases (h > 2p/n = ${cw.leverageCutoff.toFixed(3)}): ${cw.highLeverageCount}; Influential cases (Cook's D > 4/n = ${cw.cooksCutoff.toFixed(3)}): ${cw.highCooksCount}.`
+              `Note. Flagged outliers: ${cw.outlierCount}. High-leverage cases (h > 2p/n = ${cw.leverageCutoff.toFixed(3)}): ${cw.highLeverageCount}; High Mahalanobis (D² > χ²₀.₉₉₉ = ${mahalCutTxt}): ${cw.highMahalanobisCount}; Influential cases (Cook's D > 4/n = ${cw.cooksCutoff.toFixed(3)}): ${cw.highCooksCount}.`
             ]
           });
         } else {
@@ -1000,7 +1094,7 @@ export default {
             id: "notice_casewise",
             type: "notice",
             level: "info",
-            message: `Casewise Diagnostics: No observations exceeded |Std. Residual| > ${cw.threshold.toFixed(1)} (Max Cook's D = ${cw.maxCooksD.toFixed(3)}, cases with D > 4/n: ${cw.highCooksCount}; Max Leverage = ${cw.maxLeverage.toFixed(3)}, cases with h > 2p/n: ${cw.highLeverageCount}).`
+            message: `Casewise Diagnostics: No observations exceeded |Std. Residual| > ${cw.threshold.toFixed(1)} (Max Cook's D = ${cw.maxCooksD.toFixed(3)}, D > 4/n: ${cw.highCooksCount}; Max Leverage = ${cw.maxLeverage.toFixed(3)}, h > 2p/n: ${cw.highLeverageCount}; Max Mahalanobis = ${cw.maxMahalanobis.toFixed(3)}, D² > ${mahalCutTxt}: ${cw.highMahalanobisCount}).`
           });
         }
       }
@@ -1010,13 +1104,17 @@ export default {
     // BLOCK I: DIAGNOSTIC SVG PLOTS (OPTIONAL)
     // ------------------------------------------------------------------------
     if (opts.plotScatter) {
+      const piNote = model.isWLS
+        ? `Note. Shaded band represents ${ciLevel}% confidence interval for the conditional mean (PI band omitted under WLS).`
+        : `Note. Shaded inner band represents ${ciLevel}% confidence interval (mean); outer dashed lines represent ${ciLevel}% prediction interval (individual observations).`;
+
       blocks.push({
         id: "chart_scatter_fit",
         type: "chart",
         title: `Regression Fit Plot (${yName} vs. ${xName})`,
         renderType: "svg",
-        svg: buildScatterFitSVG(model),
-        footnotes: [`Note. Shaded band represents ${ciLevel}% confidence interval for the conditional mean.`]
+        svg: buildScatterFitSVG(model, { showPI: true }),
+        footnotes: [piNote]
       });
     }
 
