@@ -1,27 +1,30 @@
 /**
  * js/modules/regression/ivCore.js
- * Shared Instrumental Variables (IV) & GMM Core Engine for SAT
+ * Shared Instrumental Variables (IV) & GMM Core Engine for SAT (v1.1 — STATA 17 / R Aligned)
  *
  * Estimators:
  *   - 2SLS (Two-Stage Least Squares)
- *   - LIML (Limited Information Maximum Likelihood)
- *   - Fuller-k (Modified LIML, alpha > 0)
- *   - Two-Step Efficient GMM (IV-GMM)
+ *   - LIML (Limited Information Maximum Likelihood, k-class H^-1 VCE bread)
+ *   - Fuller-k (Modified LIML, alpha > 0, k-class H^-1 VCE bread)
+ *   - Two-Step Efficient GMM (IV-GMM, Step-2 Sandwich VCE & Hansen's J)
  *
  * VCE (Reusable for Panel / GLM / Dynamic GMM):
  *   - Conventional (Homoskedastic)
  *   - Heteroskedasticity-Robust: HC0 (White), HC1 (STATA/df), HC2, HC3
  *   - HAC Newey-West (Bartlett kernel, automatic or manual lag)
- *   - Cluster-Robust (One-way cluster)
+ *   - Cluster-Robust (One-way cluster; Small-sample G/(G-1)*(N-1)/(N-k) vs Asymptotic 1.0)
+ *
+ * Weighting:
+ *   - Analytical weights normalized to sum to N (mean weight = 1; STATA aweight / SPSS WLS)
  *
  * Diagnostics:
- *   - First-Stage Regressions, Partial R2, Shea's Partial R2 & Adj. Shea R2
+ *   - First-Stage Regressions (Weighted R2/Adj R2/RMSE), Partial R2, Shea's Partial R2 & STATA Adj. Shea R2
  *   - Cragg-Donald Wald F + Stock-Yogo (2005) Critical Values
  *   - Anderson Canonical Correlation LM (Underidentification)
- *   - Endogeneity: Durbin Score Chi2, Wu-Hausman F, Wooldridge Robust Score Chi2, Robust Regression F
+ *   - Endogeneity: Durbin Score Chi2, Wu-Hausman F, Wooldridge Robust Score Chi2 (weighted-exact), Robust Regression F
  *   - Overidentification: Sargan Chi2, Basmann Chi2, Wooldridge Robust Score Chi2,
- *     Anderson-Rubin Chi2 & Basmann F (LIML/Fuller), Hansen's J (2-Step GMM)
- *   - IV Heteroskedasticity: Pagan-Hall (All Instruments & Predicted Levels)
+ *     Anderson-Rubin n*(kappa-1) Chi2 & Basmann F (LIML/Fuller), Hansen's J (2-Step GMM)
+ *   - IV Heteroskedasticity: Pagan-Hall (All Instruments & Fitted Levels, guaranteed intercept)
  *   - OLS Baseline Comparison (matched VCE & weights)
  */
 
@@ -250,7 +253,6 @@ function symmetricEigen(A, maxIter = 120) {
 
 /**
  * Robust symmetric inverse / Moore-Penrose pseudoinverse for PSD/symmetric matrices.
- * Used when inverting VCE blocks or moment weighting matrices.
  */
 function symmetricPinverse(A, tol = 1e-10) {
   const direct = invertSquare(A, 1e-12);
@@ -276,7 +278,6 @@ function symmetricPinverse(A, tol = 1e-10) {
 /**
  * Symmetric generalized eigenvalue solver: det(A - lambda * B) = 0
  * where A is symmetric PSD and B is symmetric PD.
- * Returns sorted ascending eigenvalues of B^{-1/2} A B^{-1/2}.
  */
 function generalizedSymmetricEigenvalues(A, B) {
   const n = B.length;
@@ -285,7 +286,6 @@ function generalizedSymmetricEigenvalues(A, B) {
   const maxEv = Math.max(...eigB.eigenvalues, 1e-15);
   const floorEv = 1e-12 * maxEv;
 
-  // Compute B^{-1/2} = V * diag(ev^{-1/2}) * V'
   const BinvHalf = createZeros(n, n);
   for (let k = 0; k < n; k++) {
     const ev = Math.max(eigB.eigenvalues[k], floorEv);
@@ -303,16 +303,7 @@ function generalizedSymmetricEigenvalues(A, B) {
 }
 
 /**
- * Rank-Revealing Modified Gram-Schmidt with Re-orthogonalization (MGS2)
- * and column-norm tolerance. Preserves original column order for full-rank
- * columns while dropping strictly collinear columns cleanly.
- *
- * Returns:
- *   Q: n x rank orthonormal basis
- *   R: rank x rank upper triangular (for keptCols)
- *   rank: numerical rank
- *   keptCols: indices of linearly independent columns
- *   droppedCols: indices of collinear columns dropped
+ * Rank-Revealing Modified Gram-Schmidt with Re-orthogonalization (MGS2).
  */
 export function buildOrthonormalBasis(A, tol = 1e-10) {
   const n = A.length;
@@ -321,7 +312,6 @@ export function buildOrthonormalBasis(A, tol = 1e-10) {
     return { Q: createZeros(n, 0), R: [], rank: 0, keptCols: [], droppedCols: [] };
   }
 
-  // Extract columns
   const cols = new Array(p);
   const colNorms = new Array(p);
   for (let j = 0; j < p; j++) {
@@ -351,7 +341,6 @@ export function buildOrthonormalBasis(A, tol = 1e-10) {
     const v = cols[j].slice();
     const rCol = new Array(Qcols.length + 1).fill(0);
 
-    // Two passes of Modified Gram-Schmidt for machine-precision orthogonality
     for (let pass = 0; pass < 2; pass++) {
       for (let k = 0; k < Qcols.length; k++) {
         const qk = Qcols[k];
@@ -393,9 +382,6 @@ export function buildOrthonormalBasis(A, tol = 1e-10) {
   return { Q, R, rank, keptCols, droppedCols };
 }
 
-/**
- * Project matrix B onto column space of orthonormal Q: P_Q * B = Q * (Q' * B)
- */
 function projectMatrix(Q, B) {
   const n = B.length;
   const c = n > 0 ? B[0].length : 0;
@@ -405,9 +391,6 @@ function projectMatrix(Q, B) {
   return multiplyMat(Q, QtB);
 }
 
-/**
- * Residualize matrix B off column space of orthonormal Q: M_Q * B = B - Q * (Q' * B)
- */
 function residualizeMatrix(Q, B) {
   const n = B.length;
   const c = n > 0 ? B[0].length : 0;
@@ -421,9 +404,6 @@ function residualizeMatrix(Q, B) {
   return out;
 }
 
-/**
- * Residualize vector y off orthonormal Q: M_Q * y = y - Q * (Q' * y)
- */
 function residualizeVector(Q, y) {
   const n = y.length;
   const r = Q.length > 0 ? Q[0].length : 0;
@@ -438,9 +418,6 @@ function residualizeVector(Q, y) {
   return out;
 }
 
-/**
- * Solve upper-triangular system R * x = b
- */
 function backSubstitute(R, b) {
   const p = R.length;
   const x = new Array(p).fill(0);
@@ -452,10 +429,6 @@ function backSubstitute(R, b) {
   return x;
 }
 
-/**
- * Solve least squares min ||A * b - y||_2 using QR basis of A.
- * Returns { beta, residuals, fitted, rss, Q, R, rank, keptCols, droppedCols, XtXinv }.
- */
 function solveOLSQR(A, y) {
   const n = y.length;
   const basis = buildOrthonormalBasis(A);
@@ -471,7 +444,6 @@ function solveOLSQR(A, y) {
     rss += residuals[i] * residuals[i];
   }
 
-  // (R' R)^{-1} = R^{-1} (R^{-1})'
   const Rinv = invertSquare(R, 1e-13);
   const XtXinv = Rinv ? multiplyMat(Rinv, transposeMat(Rinv)) : symmetricPinverse(crossProdMat(A));
 
@@ -492,13 +464,12 @@ export function computeAutoHacLag(n) {
 
 /**
  * Reusable Sandwich / Robust / HAC / Cluster VCE calculator.
- * Works for OLS (Xhat = X), 2SLS (Xhat = P_Z X), and Panel/GLM models.
+ * Works for OLS (Xhat = X), 2SLS (Xhat = P_Z X), LIML/Fuller (breadInv = H^-1), and Panel/GLM.
  *
- * @param {number[][]} Xhat    - n x k bread design matrix (X for OLS, P_Z X for 2SLS)
- * @param {number[]}   u       - n x 1 structural residuals (weighted if WLS)
- * @param {number[][]} breadInv - k x k matrix (Xhat' Xhat)^{-1}
- * @param {object}     opts    - { vceType, smallSample, hacLag, clusterIds }
- * @returns {object}           - { vce, sigma2, dfResid, nClusters, hacLagUsed, scaleFactor }
+ * @param {number[][]} Xhat     - n x k score design matrix (X for OLS, P_Z X for IV)
+ * @param {number[]}   u        - n x 1 structural residuals (weighted if WLS)
+ * @param {number[][]} breadInv - k x k outer bread inverse ((Xhat' Xhat)^-1 for 2SLS, H^-1 for LIML/Fuller)
+ * @param {object}     opts     - { vceType, smallSample, hacLag, clusterIds, leverageBreadInv }
  */
 export function computeIvVce(Xhat, u, breadInv, opts = {}) {
   const n = u.length;
@@ -521,7 +492,7 @@ export function computeIvVce(Xhat, u, breadInv, opts = {}) {
     };
   }
 
-  // Cluster-Robust VCE
+  // Cluster-Robust VCE (STATA 17 aligned: small => G/(G-1)*(N-1)/(N-k); asymptotic => 1.0)
   if (vceType === "cluster") {
     const clusterIds = opts.clusterIds || [];
     const clusterMap = new Map();
@@ -545,12 +516,13 @@ export function computeIvVce(Xhat, u, breadInv, opts = {}) {
       }
     }
 
-    const gFactor = G > 1 ? G / (G - 1) : 1;
     const scaleFactor = smallSample
-      ? gFactor * ((n - 1) / dfModel)
-      : gFactor;
+      ? (G > 1 ? G / (G - 1) : 1) * ((n - 1) / dfModel)
+      : 1;
 
-    const scaledMeat = meat.map((row) => row.map((v) => v * scaleFactor));
+    const scaledMeat = scaleFactor !== 1
+      ? meat.map((row) => row.map((v) => v * scaleFactor))
+      : meat;
     const vce = multiplyMat(multiplyMat(breadInv, scaledMeat), breadInv);
 
     return {
@@ -569,7 +541,6 @@ export function computeIvVce(Xhat, u, breadInv, opts = {}) {
       ? Math.min(Math.floor(opts.hacLag), n - 1)
       : computeAutoHacLag(n);
 
-    // Score vectors e_t = xhat_t * u_t
     const E = new Array(n);
     for (let t = 0; t < n; t++) {
       const ut = u[t];
@@ -580,14 +551,12 @@ export function computeIvVce(Xhat, u, breadInv, opts = {}) {
     }
 
     const meat = createZeros(k, k);
-    // Lag 0
     for (let t = 0; t < n; t++) {
       const et = E[t];
       for (let a = 0; a < k; a++) {
         for (let b = 0; b < k; b++) meat[a][b] += et[a] * et[b];
       }
     }
-    // Lags 1..lag
     for (let l = 1; l <= lag; l++) {
       const w = 1 - l / (lag + 1);
       for (let t = l; t < n; t++) {
@@ -602,7 +571,9 @@ export function computeIvVce(Xhat, u, breadInv, opts = {}) {
     }
 
     const scaleFactor = smallSample ? n / dfModel : 1;
-    const scaledMeat = meat.map((row) => row.map((v) => v * scaleFactor));
+    const scaledMeat = scaleFactor !== 1
+      ? meat.map((row) => row.map((v) => v * scaleFactor))
+      : meat;
     const vce = multiplyMat(multiplyMat(breadInv, scaledMeat), breadInv);
 
     return {
@@ -618,13 +589,14 @@ export function computeIvVce(Xhat, u, breadInv, opts = {}) {
   // Heteroskedasticity-Robust HC0 / HC1 / HC2 / HC3
   let leverages = null;
   if (vceType === "hc2" || vceType === "hc3") {
+    const levBread = opts.leverageBreadInv || breadInv;
     leverages = new Array(n);
     for (let i = 0; i < n; i++) {
       const xi = Xhat[i];
       let h = 0;
       for (let a = 0; a < k; a++) {
         let s = 0;
-        for (let b = 0; b < k; b++) s += breadInv[a][b] * xi[b];
+        for (let b = 0; b < k; b++) s += levBread[a][b] * xi[b];
         h += xi[a] * s;
       }
       leverages[i] = Math.min(Math.max(h, 0), 1 - 1e-8);
@@ -660,8 +632,7 @@ export function computeIvVce(Xhat, u, breadInv, opts = {}) {
 }
 
 /**
- * Compute L x L moment covariance matrix S = (1/n) * Omega for GMM
- * given n x L orthonormal instrument matrix QZ and residuals u.
+ * Compute L x L moment covariance matrix S = (1/n) * Omega for Two-Step GMM.
  */
 function computeMomentCovarianceS(QZ, u, opts = {}) {
   const n = u.length;
@@ -751,11 +722,9 @@ function computeMomentCovarianceS(QZ, u, opts = {}) {
 
 /* ==========================================================================
  * 3. STOCK & YOGO (2005) CRITICAL VALUES TABLE
- *    Table 5.1 (2SLS Relative Bias) & Table 5.2 (2SLS / LIML Size Distortion)
  * ========================================================================== */
 
 const SY_2SLS_BIAS = {
-  // m = 1 endogenous regressor, keyed by excluded instrument count q (3..30)
   1: {
     3: [13.91, 9.08, 6.46, 5.39],
     4: [16.85, 10.27, 6.71, 5.34],
@@ -771,7 +740,6 @@ const SY_2SLS_BIAS = {
     25: [21.42, 11.38, 6.18, 4.36],
     30: [21.42, 11.32, 6.09, 4.29]
   },
-  // m = 2 endogenous regressors, q >= 4
   2: {
     4: [11.04, 7.56, 5.57, 4.73],
     5: [13.97, 8.78, 5.91, 4.79],
@@ -786,7 +754,6 @@ const SY_2SLS_BIAS = {
     25: [20.61, 11.05, 6.05, 4.30],
     30: [20.71, 11.04, 5.99, 4.24]
   },
-  // m = 3 endogenous regressors, q >= 5
   3: {
     5: [9.53, 6.61, 4.99, 4.30],
     6: [12.20, 7.77, 5.35, 4.40],
@@ -803,7 +770,6 @@ const SY_2SLS_BIAS = {
 };
 
 const SY_2SLS_SIZE = {
-  // [10%, 15%, 20%, 25%] nominal 5% Wald size distortion
   1: {
     1: [16.38, 8.96, 6.66, 5.53],
     2: [19.93, 11.59, 8.75, 7.25],
@@ -882,7 +848,6 @@ function lookupStockYogoRow(tableByM, m, q) {
   if (q < keys[0]) return null;
   if (byQ[q]) return byQ[q];
   if (q >= keys[keys.length - 1]) return byQ[keys[keys.length - 1]];
-  // Linear interpolation between nearest tabulated q values
   let lo = keys[0];
   let hi = keys[keys.length - 1];
   for (let i = 0; i < keys.length - 1; i++) {
@@ -984,14 +949,14 @@ function computeModelWaldTest(beta, vce, includeIntercept, smallSample, dfResid)
   };
 }
 
-function computeWeightedFitStats(yRaw, uWeighted, weights, includeIntercept, k, smallSample) {
+function computeWeightedFitStats(yRaw, uWeighted, wNorm, includeIntercept, k, smallSample) {
   const n = yRaw.length;
   const rss = vecDot(uWeighted, uWeighted);
 
   let sumW = 0;
   let sumWY = 0;
   for (let i = 0; i < n; i++) {
-    const w = weights ? weights[i] : 1;
+    const w = wNorm ? wNorm[i] : 1;
     sumW += w;
     sumWY += w * yRaw[i];
   }
@@ -1000,7 +965,7 @@ function computeWeightedFitStats(yRaw, uWeighted, weights, includeIntercept, k, 
   let tss = 0;
   let tssUncentered = 0;
   for (let i = 0; i < n; i++) {
-    const w = weights ? weights[i] : 1;
+    const w = wNorm ? wNorm[i] : 1;
     const d = yRaw[i] - yMean;
     tss += w * d * d;
     tssUncentered += w * yRaw[i] * yRaw[i];
@@ -1020,15 +985,12 @@ function computeWeightedFitStats(yRaw, uWeighted, weights, includeIntercept, k, 
  * 5. FIRST-STAGE REGRESSIONS & WEAK INSTRUMENT / UNDERIDENTIFICATION TESTS
  * ========================================================================== */
 
-function computeFirstStageDiagnostics(X1w, X2w, Z1w, QZ, zNames, endoNames, vceOpts) {
+function computeFirstStageDiagnostics(X1w, X1raw, X2w, Z1w, QZ, zNames, endoNames, wNorm, vceOpts) {
   const n = X1w.length;
   const m = endoNames.length;
   const k2 = X2w[0].length;
   const L = QZ[0].length;
-  const qr = L - k2; // number of linearly independent excluded instruments
 
-  // Full instrument matrix Z = [X2, Z1] reduced to QZ's kept columns is passed via Zfull
-  // Build Zfull = [X2w, Z1w]
   const Zfull = new Array(n);
   for (let i = 0; i < n; i++) Zfull[i] = X2w[i].concat(Z1w[i]);
 
@@ -1039,37 +1001,40 @@ function computeFirstStageDiagnostics(X1w, X2w, Z1w, QZ, zNames, endoNames, vceO
     Zkept[i] = zBasis.keptCols.map((idx) => Zfull[i][idx]);
   }
 
-  // Indices of excluded instruments inside Zkept
   const exclIdxInKept = [];
   for (let j = 0; j < zBasis.keptCols.length; j++) {
     if (zBasis.keptCols[j] >= k2) exclIdxInKept.push(j);
   }
   const qEff = exclIdxInKept.length;
 
-  // Orthonormal basis of X2 (for partialling out included exogenous)
+  // Partial out included exogenous X2
   const x2Basis = k2 > 0 ? buildOrthonormalBasis(X2w) : { Q: createZeros(n, 0), rank: 0 };
-  const A1 = residualizeMatrix(x2Basis.Q, X1w); // M_{X2} X1 (n x m)
-  const Z1tilde = residualizeMatrix(x2Basis.Q, Z1w); // M_{X2} Z1 (n x q)
+  const A1 = residualizeMatrix(x2Basis.Q, X1w);
+  const Z1tilde = residualizeMatrix(x2Basis.Q, Z1w);
   const z1tBasis = buildOrthonormalBasis(Z1tilde);
-  const A1Hat = projectMatrix(z1tBasis.Q, A1); // P_{\tilde{Z}_1} A1
-  const A1Resid = residualizeMatrix(z1tBasis.Q, A1); // M_{\tilde{Z}_1} A1 = M_Z X1
+  const A1Hat = projectMatrix(z1tBasis.Q, A1);
+  const A1Resid = residualizeMatrix(z1tBasis.Q, A1);
 
-  // Shea's Partial R2: diag((A1' A1)^{-1}) / diag((A1Hat' A1Hat)^{-1})
   const A1tA1Inv = symmetricPinverse(crossProdMat(A1));
   const A1HtA1HInv = symmetricPinverse(crossProdMat(A1Hat));
+  const hasIntercept = zNames.length > 0 && zNames[0] === "(Intercept)";
 
   const perEndogenous = [];
   const firstStageResids = createZeros(n, m);
   const firstStageFitted = createZeros(n, m);
 
   for (let j = 0; j < m; j++) {
-    const x1j = new Array(n);
-    for (let i = 0; i < n; i++) x1j[i] = X1w[i][j];
+    const x1jW = new Array(n);
+    const x1jRaw = new Array(n);
+    for (let i = 0; i < n; i++) {
+      x1jW[i] = X1w[i][j];
+      x1jRaw[i] = X1raw[i][j];
+    }
 
-    const ols = solveOLSQR(Zkept, x1j);
+    const ols = solveOLSQR(Zkept, x1jW);
     const vceInfo = computeIvVce(Zkept, ols.residuals, ols.XtXinv, {
       ...vceOpts,
-      smallSample: true // First-stage F always uses finite-sample F df = (qEff, n - L) or (qEff, G - 1)
+      smallSample: true
     });
 
     for (let i = 0; i < n; i++) {
@@ -1077,9 +1042,8 @@ function computeFirstStageDiagnostics(X1w, X2w, Z1w, QZ, zNames, endoNames, vceO
       firstStageFitted[i][j] = ols.fitted[i];
     }
 
-    // R2 and Adj R2 of first-stage regression
-    const hasIntercept = zNames.length > 0 && zNames[0] === "(Intercept)";
-    const fitStats = computeWeightedFitStats(x1j, ols.residuals, null, hasIntercept, L, true);
+    // Exact weighted First-Stage R2, Adj R2, and Root MSE (matches STATA & R)
+    const fitStats = computeWeightedFitStats(x1jRaw, ols.residuals, wNorm, hasIntercept, L, true);
 
     // Partial R2
     let ssA1 = 0;
@@ -1093,23 +1057,26 @@ function computeFirstStageDiagnostics(X1w, X2w, Z1w, QZ, zNames, endoNames, vceO
       ? 1 - (1 - partialR2) * ((n - k2) / (n - L))
       : NaN;
 
-    // Shea's Partial R2
+    // Shea's Partial R2 & STATA-exact Adjusted Shea's Partial R2
     const sheaDen = A1HtA1HInv[j][j];
     const sheaR2 = (m === 1)
       ? partialR2
       : (sheaDen > 0 ? Math.min(1, Math.max(0, A1tA1Inv[j][j] / sheaDen)) : NaN);
+
+    const sheaAdjFactor = hasIntercept
+      ? (n - 1) / Math.max(1, n - L + 1)
+      : n / Math.max(1, n - L);
     const adjSheaR2 = Number.isFinite(sheaR2) && n > L
-      ? 1 - (1 - sheaR2) * ((n - k2) / (n - L))
+      ? 1 - (1 - sheaR2) * sheaAdjFactor
       : NaN;
 
-    // Joint Wald F-test on excluded instruments (respecting chosen VCE!)
+    // Joint Wald F-test on excluded instruments (respecting chosen VCE)
     let fStat = NaN;
     let fP = NaN;
     const df1 = qEff;
     const df2 = vceInfo.dfResid;
     if (qEff > 0 && df2 > 0) {
       if (vceOpts.vceType === "conventional") {
-        // Exact conventional partial F = (partialR2 / qEff) / ((1 - partialR2) / (n - L))
         const denom = Math.max(1e-15, 1 - partialR2);
         fStat = (partialR2 / qEff) / (denom / (n - L));
       } else {
@@ -1162,7 +1129,6 @@ function computeFirstStageDiagnostics(X1w, X2w, Z1w, QZ, zNames, endoNames, vceO
     ? ((n - L) / qEff) * minEig
     : NaN;
 
-  // Squared minimum canonical correlation: r_min^2 = minEig / (1 + minEig)
   const rMinSq = Number.isFinite(minEig) ? minEig / (1 + minEig) : NaN;
   const underidDf = qEff - m + 1;
   const andersonLM = (Number.isFinite(rMinSq) && underidDf > 0) ? n * rMinSq : NaN;
@@ -1204,11 +1170,9 @@ function computeEndogeneityTests(yw, Xw, firstStageResids, vceOpts) {
   const m = firstStageResids[0].length;
   const vceType = vceOpts.vceType || "conventional";
 
-  // OLS of y on X (restricted under H0: exogenous)
   const olsRestricted = solveOLSQR(Xw, yw);
   const ssr0 = olsRestricted.rss;
 
-  // Augmented regression: y on [X, V1_hat]
   const Xaug = new Array(n);
   for (let i = 0; i < n; i++) Xaug[i] = Xw[i].concat(firstStageResids[i]);
   const olsAug = solveOLSQR(Xaug, yw);
@@ -1218,11 +1182,9 @@ function computeEndogeneityTests(yw, Xw, firstStageResids, vceOpts) {
   const deltaSSR = Math.max(0, ssr0 - ssr1);
 
   if (vceType === "conventional") {
-    // Durbin (score) chi2(m) = n * (SSR0 - SSR1) / SSR0
     const durbinChi2 = ssr0 > 0 ? n * (deltaSSR / ssr0) : NaN;
     const durbinP = Number.isFinite(durbinChi2) ? chiSquarePValue(durbinChi2, m) : NaN;
 
-    // Wu-Hausman F(m, n - k - m)
     const whF = (ssr1 > 0 && dfF2 > 0) ? (deltaSSR / m) / (ssr1 / dfF2) : NaN;
     const whP = (Number.isFinite(whF) && dfF2 > 0) ? fPValue(whF, m, dfF2) : NaN;
 
@@ -1248,7 +1210,6 @@ function computeEndogeneityTests(yw, Xw, firstStageResids, vceOpts) {
   }
 
   // Robust / HAC / Cluster Case
-  // 1. Robust Regression-Based F-test on V1_hat coefficients in augmented OLS
   const vceAug = computeIvVce(
     Xaug.map((row) => olsAug.keptCols.map((c) => row[c])),
     olsAug.residuals,
@@ -1256,7 +1217,6 @@ function computeEndogeneityTests(yw, Xw, firstStageResids, vceOpts) {
     { ...vceOpts, smallSample: true }
   );
 
-  // Locate coefficients belonging to firstStageResids (original column index >= k)
   const vIdxInKept = [];
   for (let j = 0; j < olsAug.keptCols.length; j++) {
     if (olsAug.keptCols[j] >= k) vIdxInKept.push(j);
@@ -1274,12 +1234,10 @@ function computeEndogeneityTests(yw, Xw, firstStageResids, vceOpts) {
     robFP = fPValue(robF, robDf1, robDf2);
   }
 
-  // 2. Wooldridge (1995) Robust Score chi2(m)
-  // Residualize V1_hat on X -> Rhat = M_X * V1_hat (n x m)
+  // Wooldridge (1995) Robust Score chi2(m) — exact weighted alignment with STATA aweight
   const Rhat = residualizeMatrix(olsRestricted.Q, firstStageResids);
   const eOls = olsRestricted.residuals;
 
-  // Form score matrix P (n x m): P_ij = eOls_i * Rhat_ij
   const P = createZeros(n, m);
   for (let i = 0; i < n; i++) {
     for (let j = 0; j < m; j++) P[i][j] = eOls[i] * Rhat[i][j];
@@ -1311,13 +1269,14 @@ function computeEndogeneityTests(yw, Xw, firstStageResids, vceOpts) {
 
 /**
  * Compute quadratic score chi2 = (sum p_i)' * Omega^{-1} * (sum p_i)
- * for n x q zero-mean score matrix P under HC, HAC, or Cluster covariance.
+ * for n x q zero-mean score matrix P under HC (including aweight), HAC, or Cluster covariance.
  */
 function computeRobustZeroMeanChi2(P, vceOpts) {
   const n = P.length;
   const q = n > 0 ? P[0].length : 0;
   if (n === 0 || q === 0) return NaN;
   const vceType = vceOpts.vceType || "hc0";
+  const wNorm = vceOpts.wNorm || null;
 
   const sumP = new Array(q).fill(0);
   for (let i = 0; i < n; i++) {
@@ -1346,25 +1305,28 @@ function computeRobustZeroMeanChi2(P, vceOpts) {
       ? Math.min(Math.floor(vceOpts.hacLag), n - 1)
       : computeAutoHacLag(n);
     for (let t = 0; t < n; t++) {
+      const invW = wNorm ? (1 / wNorm[t]) : 1;
       for (let a = 0; a < q; a++) {
-        for (let b = 0; b < q; b++) Omega[a][b] += P[t][a] * P[t][b];
+        for (let b = 0; b < q; b++) Omega[a][b] += invW * P[t][a] * P[t][b];
       }
     }
     for (let l = 1; l <= lag; l++) {
       const w = 1 - l / (lag + 1);
       for (let t = l; t < n; t++) {
+        const invW = wNorm ? (1 / Math.sqrt(wNorm[t] * wNorm[t - l])) : 1;
         for (let a = 0; a < q; a++) {
           for (let b = 0; b < q; b++) {
-            Omega[a][b] += w * (P[t][a] * P[t - l][b] + P[t - l][a] * P[t][b]);
+            Omega[a][b] += w * invW * (P[t][a] * P[t - l][b] + P[t - l][a] * P[t][b]);
           }
         }
       }
     }
   } else {
-    // HC
+    // HC (for aweight: sum(wNorm * p_raw * p_raw') = sum(P * P' / wNorm))
     for (let i = 0; i < n; i++) {
+      const invW = wNorm ? (1 / wNorm[i]) : 1;
       for (let a = 0; a < q; a++) {
-        for (let b = 0; b < q; b++) Omega[a][b] += P[i][a] * P[i][b];
+        for (let b = 0; b < q; b++) Omega[a][b] += invW * P[i][a] * P[i][b];
       }
     }
   }
@@ -1394,7 +1356,8 @@ function computeOveridTests({
     return {
       applicable: false,
       df: 0,
-      tests: []
+      tests: [],
+      caveat: null
     };
   }
 
@@ -1413,14 +1376,15 @@ function computeOveridTests({
           df2: null,
           p: chiSquarePValue(stat, df)
         }
-      ]
+      ],
+      caveat: null
     };
   }
 
-  // LIML / Fuller -> Anderson-Rubin chi2 & Basmann F
+  // LIML / Fuller -> STATA-aligned Anderson-Rubin n*(kappa - 1) & Basmann F
   if (estimator === "liml" || estimator === "fuller") {
     const kap = Math.max(1, kappaLiml);
-    const arChi2 = n * Math.log(kap);
+    const arChi2 = n * (kap - 1);
     const arP = chiSquarePValue(arChi2, df);
     const df2 = n - L;
     const basmannF = df2 > 0 ? (kap - 1) * (df2 / df) : NaN;
@@ -1446,7 +1410,10 @@ function computeOveridTests({
           df2,
           p: basmannP
         }
-      ]
+      ],
+      caveat: (vceOpts.vceType && vceOpts.vceType !== "conventional")
+        ? "Anderson-Rubin and Basmann overidentification tests for LIML/Fuller assume i.i.d. (homoskedastic) errors."
+        : null
     };
   }
 
@@ -1484,12 +1451,12 @@ function computeOveridTests({
           df2: null,
           p: basmannP
         }
-      ]
+      ],
+      caveat: null
     };
   }
 
   // Robust / HAC / Cluster 2SLS -> Wooldridge (1995) Robust Score Overid Test
-  // Find orthonormal basis Q_perp (n x df) of col(Z) orthogonal to col(Xhat)
   const xhatBasis = buildOrthonormalBasis(Xhat);
   const Zortho = residualizeMatrix(xhatBasis.Q, QZ);
   const orthoBasis = buildOrthonormalBasis(Zortho);
@@ -1497,7 +1464,7 @@ function computeOveridTests({
   const dfEff = orthoBasis.rank;
 
   if (dfEff === 0) {
-    return { applicable: false, df: 0, tests: [] };
+    return { applicable: false, df: 0, tests: [], caveat: null };
   }
 
   const M = createZeros(n, dfEff);
@@ -1520,17 +1487,21 @@ function computeOveridTests({
         df2: null,
         p: scoreP
       }
-    ]
+    ],
+    caveat: vceType === "cluster"
+      ? "Wooldridge's overidentification score is computed with cluster-adjusted score covariance."
+      : null
   };
 }
 
 /* ==========================================================================
  * 8. PAGAN-HALL (1983) IV HETEROSKEDASTICITY TEST
+ *    Uses raw structural residuals u_raw^2 & unweighted instruments with guaranteed constant 1.
  * ========================================================================== */
 
-function computePaganHallTests(u, Zfull, fittedIV, includeIntercept) {
-  const n = u.length;
-  const u2 = u.map((v) => v * v);
+function computePaganHallTests(uRaw, ZrawAll, fittedIV, includeIntercept) {
+  const n = uRaw.length;
+  const u2 = uRaw.map((v) => v * v);
   const meanU2 = u2.reduce((a, b) => a + b, 0) / n;
   let tssU2 = 0;
   for (let i = 0; i < n; i++) {
@@ -1538,21 +1509,20 @@ function computePaganHallTests(u, Zfull, fittedIV, includeIntercept) {
     tssU2 += d * d;
   }
 
-  // Test 1: Pagan-Hall (All instruments Z + constant)
+  // Always guarantee an explicit constant column of 1s in auxiliary regression
   const Ztest = includeIntercept
-    ? Zfull
-    : Zfull.map((row) => [1].concat(row));
+    ? ZrawAll
+    : ZrawAll.map((row) => [1].concat(row));
   const olsZ = solveOLSQR(Ztest, u2);
   const dfZ = Math.max(1, olsZ.rank - 1);
-  const r2Z = tssU2 > 0 ? Math.max(0, 1 - olsZ.rss / tssU2) : 0;
+  const r2Z = tssU2 > 0 ? Math.min(1, Math.max(0, 1 - olsZ.rss / tssU2)) : 0;
   const phZStat = n * r2Z;
   const phZP = chiSquarePValue(phZStat, dfZ);
 
-  // Test 2: Pagan-Hall Levels (IV predicted values yHat, yHat^2)
   const YhatMat = fittedIV.map((yh) => [1, yh, yh * yh]);
   const olsY = solveOLSQR(YhatMat, u2);
   const dfY = Math.max(1, olsY.rank - 1);
-  const r2Y = tssU2 > 0 ? Math.max(0, 1 - olsY.rss / tssU2) : 0;
+  const r2Y = tssU2 > 0 ? Math.min(1, Math.max(0, 1 - olsY.rss / tssU2)) : 0;
   const phYStat = n * r2Y;
   const phYP = chiSquarePValue(phYStat, dfY);
 
@@ -1576,26 +1546,6 @@ function computePaganHallTests(u, Zfull, fittedIV, includeIntercept) {
  * 9. MAIN MASTER ENGINE: fitIvModel()
  * ========================================================================== */
 
-/**
- * Fit an Instrumental Variables model (2SLS, LIML, Fuller-k, or 2-Step GMM).
- *
- * @param {object} data
- *   - y: number[] (n)
- *   - endogenous: number[][] (n x m)
- *   - instruments: number[][] (n x q)
- *   - exogenous: number[][] (n x pExo, may be n x 0)
- *   - weights: number[] | null
- *   - clusterIds: (string|number)[] | null
- *   - names: { dependent, endogenous[], instruments[], exogenous[] }
- * @param {object} config
- *   - estimator: "2sls" | "liml" | "fuller" | "gmm"
- *   - fullerAlpha: number (default 1)
- *   - includeIntercept: boolean (default true)
- *   - vceType: "conventional" | "hc0" | "hc1" | "hc2" | "hc3" | "hac" | "cluster"
- *   - hacLag: number (0 = auto)
- *   - smallSample: boolean (true = t & F / df = n-k; false = z & Wald chi2)
- *   - ciLevel: number (default 95)
- */
 export function fitIvModel(data, config = {}) {
   const {
     y,
@@ -1620,8 +1570,17 @@ export function fitIvModel(data, config = {}) {
   const pExo = names.exogenous.length;
   const qExcl = names.instruments.length;
 
-  // Weight square roots (WLS / W2SLS)
-  const sqrtW = weights ? weights.map((w) => Math.sqrt(w)) : null;
+  // Normalize analytical weights so sum(wNorm) = n (STATA aweight / SPSS WLS convention)
+  let wNorm = null;
+  let sqrtW = null;
+  let rawWeightSum = null;
+  if (weights && weights.length === n) {
+    rawWeightSum = weights.reduce((acc, val) => acc + val, 0);
+    const normFactor = rawWeightSum > 0 ? n / rawWeightSum : 1;
+    wNorm = weights.map((w) => w * normFactor);
+    sqrtW = wNorm.map((w) => Math.sqrt(w));
+  }
+
   const yw = new Array(n);
   for (let i = 0; i < n; i++) yw[i] = sqrtW ? sqrtW[i] * y[i] : y[i];
 
@@ -1664,10 +1623,16 @@ export function fitIvModel(data, config = {}) {
 
   // Build Z1 (excluded instruments)
   const Z1w = new Array(n);
+  const Z1raw = new Array(n);
   for (let i = 0; i < n; i++) {
     const sw = sqrtW ? sqrtW[i] : 1;
+    const rawRow = new Array(qExcl);
     const wRow = new Array(qExcl);
-    for (let j = 0; j < qExcl; j++) wRow[j] = sw * instruments[i][j];
+    for (let j = 0; j < qExcl; j++) {
+      rawRow[j] = instruments[i][j];
+      wRow[j] = sw * instruments[i][j];
+    }
+    Z1raw[i] = rawRow;
     Z1w[i] = wRow;
   }
 
@@ -1699,7 +1664,11 @@ export function fitIvModel(data, config = {}) {
   // Full instrument matrix Z = [X2, Z1]
   const zNamesAll = x2Names.concat(names.instruments);
   const ZwAll = new Array(n);
-  for (let i = 0; i < n; i++) ZwAll[i] = X2w[i].concat(Z1w[i]);
+  const ZrawAll = new Array(n);
+  for (let i = 0; i < n; i++) {
+    ZwAll[i] = X2w[i].concat(Z1w[i]);
+    ZrawAll[i] = X2raw[i].concat(Z1raw[i]);
+  }
 
   // Rank-revealing QR on Z
   const zBasis = buildOrthonormalBasis(ZwAll);
@@ -1739,7 +1708,7 @@ export function fitIvModel(data, config = {}) {
     );
   }
 
-  // 2SLS Solution via QR of A: min ||A * beta - bProj||
+  // 2SLS Solution via QR of A
   const Qtb = crossProdVec(aBasis.Q, bProj);
   const beta2sls = backSubstitute(aBasis.R, Qtb);
   const RinvA = invertSquare(aBasis.R, 1e-13);
@@ -1747,8 +1716,9 @@ export function fitIvModel(data, config = {}) {
     ? multiplyMat(RinvA, transposeMat(RinvA))
     : symmetricPinverse(crossProdMat(A));
 
-  // Choose Estimator
+  // Estimator Dispatch
   let beta = beta2sls;
+  let vceBreadInv = XtPzXInv;
   let kappaLiml = 1;
   let kappaUsed = 1;
   let hansenJ = 0;
@@ -1756,7 +1726,6 @@ export function fitIvModel(data, config = {}) {
   let effectiveVceType = vceType;
 
   if (estimator === "liml" || estimator === "fuller") {
-    // Build Y_liml = [yw, X1w] (n x (1 + m))
     const Yliml = new Array(n);
     for (let i = 0; i < n; i++) Yliml[i] = [yw[i]].concat(X1w[i]);
 
@@ -1773,7 +1742,7 @@ export function fitIvModel(data, config = {}) {
       ? kappaLiml - fullerAlpha / (n - L)
       : kappaLiml;
 
-    // k-class normal equations: [X' P_Z X + (1 - kappa) X' M_Z X] beta = X' P_Z y + (1 - kappa) X' M_Z y
+    // k-class normal equations: H_k = X' P_Z X + (1 - kappa) X' M_Z X
     const XmZ = residualizeMatrix(QZ, Xw);
     const ymZ = residualizeVector(QZ, yw);
     const XtPzX = crossProdMat(A);
@@ -1792,12 +1761,12 @@ export function fitIvModel(data, config = {}) {
     }
     const HkInv = symmetricPinverse(Hk);
     beta = multiplyMatVec(HkInv, rhsK);
+    // STATA-aligned k-class VCE bread: H_k^{-1}
+    vceBreadInv = HkInv;
   } else if (estimator === "gmm") {
-    // Step 1 residuals from 2SLS
     const u1 = new Array(n);
     for (let i = 0; i < n; i++) u1[i] = yw[i] - vecDot(Xw[i], beta2sls);
 
-    // For 2-step efficient GMM, if user left VCE at "conventional", use White HC0 moment weighting
     effectiveVceType = vceType === "conventional" ? "hc0" : vceType;
 
     const s1Info = computeMomentCovarianceS(QZ, u1, {
@@ -1807,31 +1776,27 @@ export function fitIvModel(data, config = {}) {
     });
     const W1 = symmetricPinverse(s1Info.S);
 
-    // Step 2 GMM: beta = (A' W1 A)^{-1} (A' W1 bProj)
     const AtW1 = multiplyMat(transposeMat(A), W1);
     const AtW1A = multiplyMat(AtW1, A);
     const AtW1AInv = symmetricPinverse(AtW1A);
     const AtW1b = multiplyMatVec(AtW1, bProj);
     beta = multiplyMatVec(AtW1AInv, AtW1b);
 
-    // Step 2 residuals
     const u2 = new Array(n);
     for (let i = 0; i < n; i++) u2[i] = yw[i] - vecDot(Xw[i], beta);
 
-    // Hansen's J = n * g2' * W1 * g2 where g2 = (1/n) QZ' u2
+    // Hansen's J = n * g2' * W1 * g2
     const Qtu2 = crossProdVec(QZ, u2);
     const g2 = Qtu2.map((v) => v / n);
     hansenJ = Math.max(0, n * vecDot(g2, multiplyMatVec(W1, g2)));
 
-    // Step 2 VCE using updated S2
+    // Step 2 Sandwich VCE (matches STATA ivregress gmm ..., wmatrix(robust) vce(robust))
     const s2Info = computeMomentCovarianceS(QZ, u2, {
       vceType: effectiveVceType,
       hacLag,
       clusterIds
     });
 
-    // Sandwich: n * (A' W1 A)^{-1} * (A' W1 S2 W1 A) * (A' W1 A)^{-1}
-    // Note: since G = (1/n) A, (1/n)(G' W G)^{-1}(G' W S2 W G)(G' W G)^{-1} = n * (A' W A)^{-1}(A' W S2 W A)(A' W A)^{-1}
     const mid = multiplyMat(multiplyMat(AtW1, s2Info.S), transposeMat(AtW1));
     let rawVce = multiplyMat(multiplyMat(AtW1AInv, mid), AtW1AInv)
       .map((row) => row.map((v) => v * n));
@@ -1841,8 +1806,9 @@ export function fitIvModel(data, config = {}) {
     let scaleFactor = 1;
     if (effectiveVceType === "cluster" && s2Info.nClusters) {
       const G = s2Info.nClusters;
-      const gFactor = G > 1 ? G / (G - 1) : 1;
-      scaleFactor = smallSample ? gFactor * ((n - 1) / dfModel) : gFactor;
+      scaleFactor = smallSample
+        ? (G > 1 ? G / (G - 1) : 1) * ((n - 1) / dfModel)
+        : 1;
       dfResid = Math.max(1, G - 1);
     } else if (smallSample) {
       scaleFactor = n / dfModel;
@@ -1863,7 +1829,7 @@ export function fitIvModel(data, config = {}) {
     };
   }
 
-  // Structural fitted values & residuals (both raw & weighted)
+  // Structural fitted values & residuals (raw & normalized-weighted)
   const fittedRaw = new Array(n);
   const residualsRaw = new Array(n);
   const residualsWeighted = new Array(n);
@@ -1880,10 +1846,12 @@ export function fitIvModel(data, config = {}) {
     smallSample,
     hacLag,
     clusterIds,
-    ciLevel
+    ciLevel,
+    wNorm,
+    leverageBreadInv: XtPzXInv
   };
 
-  const vceResult = gmmVceResult || computeIvVce(Xhat, residualsWeighted, XtPzXInv, vceOpts);
+  const vceResult = gmmVceResult || computeIvVce(Xhat, residualsWeighted, vceBreadInv, vceOpts);
 
   const endogenousSet = new Set(names.endogenous);
   const coefficients = buildInferenceTable(xNames, beta, vceResult.vce, {
@@ -1904,7 +1872,7 @@ export function fitIvModel(data, config = {}) {
   const fit = computeWeightedFitStats(
     y,
     residualsWeighted,
-    weights,
+    wNorm,
     includeIntercept && xNames[0] === "(Intercept)",
     k,
     smallSample
@@ -1913,11 +1881,13 @@ export function fitIvModel(data, config = {}) {
   // First-Stage & Weak Instrument Diagnostics
   const firstStage = computeFirstStageDiagnostics(
     X1w,
+    X1raw,
     X2w,
     Z1w,
     QZ,
     zNamesAll,
     names.endogenous,
+    wNorm,
     vceOpts
   );
 
@@ -1942,17 +1912,20 @@ export function fitIvModel(data, config = {}) {
     vceOpts
   });
 
-  // Pagan-Hall IV Heteroskedasticity Tests
+  // Pagan-Hall IV Heteroskedasticity Tests (raw residuals & unweighted instruments with guaranteed constant)
   const paganHall = computePaganHallTests(
-    residualsWeighted,
-    ZwAll,
+    residualsRaw,
+    ZrawAll,
     fittedRaw,
     includeIntercept
   );
 
   // Matched OLS Baseline for Comparison Table
   const olsSol = solveOLSQR(Xw, yw);
-  const olsVce = computeIvVce(Xw, olsSol.residuals, olsSol.XtXinv, vceOpts);
+  const olsVce = computeIvVce(Xw, olsSol.residuals, olsSol.XtXinv, {
+    ...vceOpts,
+    leverageBreadInv: olsSol.XtXinv
+  });
   const olsCoefficients = buildInferenceTable(xNames, olsSol.betaKept, olsVce.vce, {
     smallSample,
     dfResid: olsVce.dfResid,
@@ -1962,7 +1935,7 @@ export function fitIvModel(data, config = {}) {
   const olsFit = computeWeightedFitStats(
     y,
     olsSol.residuals,
-    weights,
+    wNorm,
     includeIntercept && xNames[0] === "(Intercept)",
     k,
     smallSample
@@ -1986,7 +1959,8 @@ export function fitIvModel(data, config = {}) {
       dfResid: vceResult.dfResid,
       nClusters: vceResult.nClusters,
       hacLagUsed: vceResult.hacLagUsed,
-      weighted: Boolean(weights),
+      weighted: Boolean(wNorm),
+      rawWeightSum,
       droppedRegressors,
       droppedInstruments
     },
