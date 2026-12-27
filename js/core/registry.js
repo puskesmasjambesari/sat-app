@@ -37,7 +37,7 @@ export const RIBBON_CATEGORIES = [
       { id: "simple-linear-regression", name: "Simple Linear Regression", group: "Linear & IV", engine: "js-sync", status: "ready", path: "../modules/regression/simpleLinear.js" },
       { id: "multiple-linear-regression", name: "Multiple Linear Regression", group: "Linear & IV", engine: "js-sync", status: "ready", path: "../modules/regression/multipleLinear.js" },
       { id: "curve-estimation", name: "Curve Estimation", group: "Linear & IV", engine: "js-sync", status: "ready", path: "../modules/regression/curveEstimation.js" },
-      { id: "tsls-2sls", name: "Two-Stage Least Squares (2SLS)", group: "Linear & IV", engine: "js-sync", status: "planned", path: "../modules/regression/tsls2sls.js" },
+      { id: "tsls-2sls", name: "Two-Stage Least Squares (2SLS)", group: "Linear & IV", engine: "js-sync", status: "ready", path: "../modules/regression/tsls2sls.js" },
 
       { id: "binary-logistic", name: "Binary Logistic Regression", group: "Categorical & Limited", engine: "js-sync", status: "planned", path: "../modules/regression/binaryLogistic.js" },
       { id: "ordinal-regression", name: "Ordinal Regression", group: "Categorical & Limited", engine: "js-worker", status: "planned", path: "../modules/regression/ordinalRegression.js" },
