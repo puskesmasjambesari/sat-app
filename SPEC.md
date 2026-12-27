@@ -1,4 +1,4 @@
-# SPEC.md — Statistikian Analytic Tools (SAT) v1.4
+# SPEC.md — Statistikian Analytic Tools (SAT) v1.5
 
 Dokumen ini adalah kontrak arsitektur tunggal (*Single Source of Truth*) untuk pengembangan, integrasi 35 modul analitik, pengujian di GitHub Pages, dan migrasi hosting **SAT (Statistikian Analytic Tools)**. Seluruh sesi pengembangan lintas percakapan wajib mematuhi spesifikasi ini.
 
@@ -16,13 +16,13 @@ Dokumen ini adalah kontrak arsitektur tunggal (*Single Source of Truth*) untuk p
 
 ---
 
-## 2. Struktur Direktori Proyek (Baseline Terverifikasi v1.4)
+## 2. Struktur Direktori Proyek (Baseline Terverifikasi v1.5)
 
 ```text
 sat-app/
 ├── .nojekyll                        # Wajib: menonaktifkan filter Jekyll di GitHub Pages
 ├── index.html                       # Entry point tunggal (App Shell bergaya JASP + CTA Banner)
-├── SPEC.md                          # Dokumen kontrak arsitektur ini (v1.4)
+├── SPEC.md                          # Dokumen kontrak arsitektur ini (v1.5)
 ├── css/
 │   ├── tokens.css                   # Variabel warna, tipografi, dimensi layout
 │   ├── layout.css                   # Top Bar, Ribbon, Dropdown Groups, Welcome, Modal
@@ -74,6 +74,11 @@ sat-app/
         │   ├── chiSquare.js         # status: "ready" (Chi-Square & Nominal Crosstabs + Layer/CMH/Kappa/McNemar)
         │   └── spearmanKendall.js   # status: "ready" (Spearman, Kendall tau-a/b/c, Gamma, Somers' d, J-T, Bubble SVG)
         ├── regression/
+        │   ├── linearCore.js        # Shared Linear Engine (QR, OLS/WLS, HC0-HC4/HAC, 3-Block Hierarchical, Forecast)
+        │   ├── linearDiagnostics.js # Shared Diagnostics (RESET, Lack of Fit, Normality, Hetero/Glejser, BKW, DW/BG, CUSUM/SQ)
+        │   ├── linearPlots.js       # Shared SVG Plots (Scatter+CI+PI, CoefPlot, ZPRED/SRESID, Q-Q, Hist, Cook's D, CUSUM/SQ, Forecast)
+        │   ├── simpleLinear.js      # status: "ready" (SLR + WLS + HC0-HC4/HAC + Assumptions + Lack of Fit + CUSUM/SQ)
+        │   └── multipleLinear.js    # status: "ready" (MLR + 3-Block Enter/Stepwise/Remove/Backward/Forward + Collinearity + Assumptions + CUSUM/SQ)
         ├── panel/
         ├── timeseries/
         ├── multivariate/
@@ -98,9 +103,13 @@ Modul baru dilarang menduplikasi fungsi inversi matriks atau distribusi probabil
 - **`js/core/math/distributions.js`:** `logGamma`, `regularizedGammaP`, `regularizedIncompleteBeta(x, a, b)` *(perhatikan urutan argumen: `x` di posisi pertama, bukan ketiga)*, `normalPDF`, `normalCDF`, `normalQuantile`, `studentTCDF`, `studentTPValueTwoTailed`, `studentTQuantile`, `chiSquareCDF`, `chiSquarePValue`, `chiSquareQuantile`, `fCDF`, `fPValue`, `fQuantile`.
 - **`js/core/math/optimizers.js`:** `createSeededRNG`, `nelderMead`, `runIRLS`, `runBootstrap`.
 - **Reusable Hypothesis/GLM Modules (`js/modules/hypothesis/`):**
-  - `glmCore.js`: `qrRankRevealing`, `fitMultivariateQR` (OLS/WLS), `computeRobustSE` (HC0–HC4), `noncentralFCDF`, `computeObservedPower`, `computeMultivariateTests` — siap dipakai ulang untuk rumpun **Regression** dan **Multivariate**.
+  - `glmCore.js`: `qrRankRevealing`, `fitMultivariateQR` (OLS/WLS), `computeRobustSE` (HC0–HC4), `noncentralFCDF`, `computeObservedPower`, `computeMultivariateTests`.
   - `glmDiagnostics.js`: `shapiroWilkTest`, `computeModifiedBreuschPagan`, `computeWhiteTest`, `computeBoxMTest`, `computeBartlettSphericity`, `studentizedRangePValue`, `studentizedRangeQuantile`.
   - `chiSquareCore.js`: `buildContingencyTable`, `compactContingencyTable`, `sortCategories`, `isCategoryValueNumeric`, `computeChiSquareTests`, `computeMonteCarloExact`, `computeMantelHaenszel`, `buildClusteredBarSVG`.
+- **Reusable Regression Modules (`js/modules/regression/`):**
+  - `linearCore.js`: `qrSolveRankRevealing`, `computeCovarianceMatrix` (OLS, HC0–HC4, HAC Newey-West), `fitLinearModel` (OLS/WLS dengan exact SPSS Centered Leverage, Mahalanobis, SE Predicted, Adjusted Predicted, Deleted Residual, VIF/Tolerance/Mean VIF, Part/Partial), `computeModelComparison`, `computeExcludedVariables` (termasuk `minTolerance`), `runHierarchicalBlocks` (multi-block `enter`/`stepwise`/`remove`/`backward`/`forward`), `computeDescriptivesAndCorrelations` (termasuk bobot WLS), serta `computeForecast` *(disimpan siap pakai untuk rumpun Time Series)*.
+  - `linearDiagnostics.js`: `computeRamseyReset`, `computeLackOfFitTest`, `computeNormalityDiagnostics` (SW, KS-Lilliefors, JB), `computeHeteroskedasticityTests` (BP Koenker, Modified BP, White, Glejser + koefisien per-prediktor), `computeCollinearityDiagnostics` (Belsley-Kuh-Welsch), `computeAutocorrelationTests` (DW + p-value Beta, BG LM), `computeCusumTests` (CUSUM & CUSUMSQ dengan p-value/batas kritis Pyke/Durbin eksak), dan `computeResidualsSummaryAndCasewise`.
+  - `linearPlots.js`: `buildScatterFitSVG` (SLR CI+PI / MLR Obs vs Pred), `buildCoefficientPlotSVG`, `buildZpredSresidSVG`, `buildQQPlotSVG`, `buildResidualHistogramSVG`, `buildOutlierIndexSVG`, `buildCooksDistanceSVG`, `buildCusumSVG`, `buildCusumSqSVG`, serta `buildForecastSVG` *(disimpan siap pakai untuk rumpun Time Series)*.
 
 ### 3.3 Spesifikasi Teknis WebR (`js/core/webrRuntime.js`)
 - Dikunci secara eksplisit ke **`ChannelType.PostMessage`** agar stabil 100% di GitHub Pages dan hosting standar tanpa header `COOP`/`COEP` (`SharedArrayBuffer`) dan tanpa `coi-serviceworker`.
@@ -118,7 +127,7 @@ Modul baru dilarang menduplikasi fungsi inversi matriks atau distribusi probabil
 
 ## 5. Taksonomi Menu Top Ribbon (8 Kategori — 35 Modul)
 
-Seluruh kategori Ribbon berstatus *disabled* sebelum dataset dimuat, kecuali kategori bertanda `requiresData: false` (**Utilities**). Progress saat ini: **9 / 35 modul `ready`** (kategori **Descriptives** & **Hypothesis** 100% selesai).
+Seluruh kategori Ribbon berstatus *disabled* sebelum dataset dimuat, kecuali kategori bertanda `requiresData: false` (**Utilities**). Progress saat ini: **11 / 35 modul `ready`** (kategori **Descriptives** 3/3, **Hypothesis** 6/6, **Regression** 2/10).
 
 | Kategori | Sub-Menu Analisis (ID Modul) | Path Target (`js/modules/...`) | Target Engine | Status |
 |---|---|---|---|---|
@@ -131,8 +140,8 @@ Seluruh kategori Ribbon berstatus *disabled* sebelum dataset dimuat, kecuali kat
 | | Repeated Measures ANOVA & MANOVA (`rm-anova-manova`) | `hypothesis/rmAnovaManova.js` | `js-sync` | `ready` |
 | | Chi-Square & Crosstabs (`chi-square`) | `hypothesis/chiSquare.js` | `js-sync` | `ready` |
 | | Spearman & Kendall's Tau (`spearman-kendall`) | `hypothesis/spearmanKendall.js` | `js-sync` | `ready` |
-| **Regression** | *Linear & IV:* Simple Linear Regression (`simple-linear-regression`) | `regression/simpleLinear.js` | `js-sync` | `planned` |
-| | *Linear & IV:* Multiple Linear Regression (`multiple-linear-regression`) | `regression/multipleLinear.js` | `js-sync` | `planned` |
+| **Regression** | *Linear & IV:* Simple Linear Regression (`simple-linear-regression`) | `regression/simpleLinear.js` | `js-sync` | `ready` |
+| | *Linear & IV:* Multiple Linear Regression (`multiple-linear-regression`) | `regression/multipleLinear.js` | `js-sync` | `ready` |
 | | *Linear & IV:* Curve Estimation (`curve-estimation`) | `regression/curveEstimation.js` | `js-sync` | `planned` |
 | | *Linear & IV:* Two-Stage Least Squares / 2SLS (`tsls-2sls`) | `regression/tsls2sls.js` | `js-sync` | `planned` |
 | | *Categorical & Limited:* Binary Logistic Regression (`binary-logistic`) | `regression/binaryLogistic.js` | `js-sync` | `planned` |
@@ -339,8 +348,8 @@ Setiap fungsi `run()` wajib mengembalikan larik `blocks` yang hanya terdiri dari
 ## 10. Protokol Sesi Migrasi ST Engine (Untuk Sesi Chat Baru)
 
 Setiap kali membuka sesi chat baru untuk migrasi modul ST Engine:
-1. **Lampirkan file `SPEC.md` v1.4 ini** bersama kode ST Engine lama (1 modul per giliran agar presisi rumus terjaga).
-2. **Konversi ke Vanilla JS First:** Buang seluruh UI lama, pembaca CSV lama, tombol ekspor lama, serta blok teks kesimpulan/keterangan/penjelasan; manfaatkan `js/core/math/` dan pustaka reusable (`glmCore.js`, `glmDiagnostics.js`, `glmPlots.js`, `chiSquareCore.js`) atau `js-worker` sebelum mempertimbangkan WebR.
+1. **Lampirkan file `SPEC.md` v1.5 ini** bersama kode ST Engine lama (1 modul per giliran agar presisi rumus terjaga).
+2. **Konversi ke Vanilla JS First:** Buang seluruh UI lama, pembaca CSV lama, tombol ekspor lama, serta blok teks kesimpulan/keterangan/penjelasan; manfaatkan `js/core/math/` dan pustaka reusable (`glmCore.js`, `glmDiagnostics.js`, `glmPlots.js`, `chiSquareCore.js`, `linearCore.js`, `linearDiagnostics.js`, `linearPlots.js`) atau `js-worker` sebelum mempertimbangkan WebR.
 3. **Gunakan `dataContext.formatValueLabel()`** untuk setiap variabel kategori/grup/faktor agar SPSS-style Value Labels otomatis tampil pada output.
 4. **Aktifkan di `js/core/registry.js`:** Ubah `status: "planned"` menjadi `status: "ready"` (dan sesuaikan `engine` bila berubah).
-5. **Verifikasi Paritas Numerik:** Uji modul di SAT melawan SPSS/JASP/ST Engine lama menggunakan dataset yang sama hingga presisi 3–4 digit di belakang koma sebelum berlanjut ke modul berikutnya.
+5. **Verifikasi Paritas Numerik:** Uji modul di SAT melawan SPSS/JASP/EViews/STATA/ST Engine lama menggunakan dataset yang sama hingga presisi 3–4 digit di belakang koma sebelum berlanjut ke modul berikutnya.
