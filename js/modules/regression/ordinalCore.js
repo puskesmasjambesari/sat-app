@@ -1,11 +1,11 @@
 /**
  * ordinalCore.js
- * Shared Cumulative Link / Ordinal Regression Core Engine for SAT
+ * Shared Cumulative Link / Ordinal Regression Core Engine for SAT (v1.1)
  *
  * Parity Targets:
- *  - IBM SPSS PLUM (5 Link Functions, Ascending/Descending, 7 Contrasts, Observed Hessian)
- *  - STATA ologit / oprobit (vce(robust) N/(N-1), vce(cluster) G/(G-1), margins dydx AME)
- *  - R ordinal::clm / MASS::polr / car::vif
+ *  - IBM SPSS PLUM (5 Link Functions, Ascending/Descending, 7 Contrasts, Expected Fisher Info)
+ *  - STATA ologit / oprobit (Observed Hessian, vce(robust) N/(N-1), vce(cluster) G/(G-1), margins dydx AME)
+ *  - R ordinal::clm / MASS::polr / car::vif & Python statsmodels OrderedModel
  *
  * Reusable across upcoming modules: Multinomial Regression, Probit/Tobit, and GLM.
  */
@@ -67,7 +67,6 @@ export const ORDINAL_LINKS = {
       if (etaU === Infinity && etaL === -Infinity) return 1;
       if (etaU === Infinity) return safeSigmoid(-etaL);
       if (etaL === -Infinity) return safeSigmoid(etaU);
-      // Avoid 1 - 1 catastrophic cancellation in right tail
       if (etaL > 0 && etaU > 0) {
         return safeSigmoid(-etaL) - safeSigmoid(-etaU);
       }
@@ -311,7 +310,6 @@ export function buildContrastMatrix(levels, contrastType = 'indicator_last', for
       labels.push(`${rawLabels[j + 1]} vs. Mean`);
     }
   } else if (contrastType === 'difference') {
-    // Compare each level (2..L) with mean of previous levels (exact SPSS inverse of contrast matrix)
     const K = zeros(L, L);
     for (let j = 0; j < L; j++) K[0][j] = 1 / L;
     for (let r = 1; r < L; r++) {
@@ -324,7 +322,6 @@ export function buildContrastMatrix(levels, contrastType = 'indicator_last', for
     }
     for (let j = 0; j < df; j++) labels.push(`${rawLabels[j + 1]} vs. Prev`);
   } else if (contrastType === 'helmert') {
-    // Compare each level (1..L-1) with mean of subsequent levels
     const K = zeros(L, L);
     for (let j = 0; j < L; j++) K[0][j] = 1 / L;
     for (let r = 0; r < df; r++) {
@@ -338,7 +335,6 @@ export function buildContrastMatrix(levels, contrastType = 'indicator_last', for
     }
     for (let j = 0; j < df; j++) labels.push(`${rawLabels[j]} vs. Later`);
   } else if (contrastType === 'repeated') {
-    // Compare each level k with k+1
     const K = zeros(L, L);
     for (let j = 0; j < L; j++) K[0][j] = 1 / L;
     for (let r = 0; r < df; r++) {
@@ -351,7 +347,6 @@ export function buildContrastMatrix(levels, contrastType = 'indicator_last', for
     }
     for (let j = 0; j < df; j++) labels.push(`${rawLabels[j]} vs. ${rawLabels[j + 1]}`);
   } else if (contrastType === 'polynomial') {
-    // Orthonormal polynomial contrasts via Gram-Schmidt on 1..L
     const polyNames = ['Linear', 'Quadratic', 'Cubic', '4th', '5th', '6th'];
     const basis = [];
     for (let deg = 0; deg <= df; deg++) {
@@ -381,10 +376,6 @@ export function buildContrastMatrix(levels, contrastType = 'indicator_last', for
 // 3. RANK-REVEALING COLUMN-PIVOTED MGS2 QR (Collinearity / Redundancy Guard)
 // ============================================================================
 
-/**
- * Identifies linearly independent columns of X (including implicit intercept check).
- * Returns kept column indices and redundant column indices.
- */
 export function detectCollinearColumns(X, weights = null, tol = 1e-10) {
   const n = X.length;
   const p = n > 0 ? X[0].length : 0;
@@ -398,7 +389,6 @@ export function detectCollinearColumns(X, weights = null, tol = 1e-10) {
     sumW += wi;
   }
 
-  // Orthogonalize against intercept first (cumulative models always have thresholds/intercepts)
   const q0 = new Float64Array(n);
   const invSqrtSumW = 1 / Math.sqrt(Math.max(sumW, 1e-15));
   for (let i = 0; i < n; i++) q0[i] = sqrtW[i] * invSqrtSumW;
@@ -421,7 +411,6 @@ export function detectCollinearColumns(X, weights = null, tol = 1e-10) {
       continue;
     }
 
-    // Two-pass Modified Gram-Schmidt for numerical stability
     for (let pass = 0; pass < 2; pass++) {
       for (let k = 0; k < Q.length; k++) {
         const qk = Q[k];
@@ -451,16 +440,12 @@ export function detectCollinearColumns(X, weights = null, tol = 1e-10) {
 // 4. DESIGN MATRIX ASSEMBLY (Factors, Covariates, Interactions, Centering)
 // ============================================================================
 
-/**
- * Extracts valid listwise rows and builds the design matrix X (without intercept),
- * term metadata, and coding evaluator function (used by AME and Probability Plots).
- */
 export function prepareOrdinalDataset(dataContext, spec) {
   const {
     dependent,
     factors = [],
     covariates = [],
-    interactions = [], // Array of arrays of variable names, e.g. [["X1", "X2"]]
+    interactions = [],
     weightVar = null,
     clusterVar = null,
     descendingY = false,
@@ -491,7 +476,6 @@ export function prepareOrdinalDataset(dataContext, spec) {
     }
     if (!ok) continue;
 
-    // Covariates must be strictly numeric
     for (const c of covariates) {
       const num = Number(cols[c][i]);
       if (!Number.isFinite(num)) {
@@ -515,7 +499,6 @@ export function prepareOrdinalDataset(dataContext, spec) {
   const n = validIndices.length;
   const nExcluded = totalRows - n;
 
-  // Ordered dependent levels
   const yRawValid = validIndices.map(idx => cols[dependent][idx]);
   const yLevels = sortUniqueValues(yRawValid, descendingY);
   const yLevelMap = new Map(yLevels.map((lvl, idx) => [String(lvl), idx]));
@@ -537,7 +520,6 @@ export function prepareOrdinalDataset(dataContext, spec) {
     if (clusterVar) clusters[i] = String(cols[clusterVar][rIdx]);
   }
 
-  // Variable specifications for factors & covariates
   const varSpecs = {};
   for (const f of factors) {
     const rawVals = validIndices.map(idx => cols[f][idx]);
@@ -587,7 +569,6 @@ export function prepareOrdinalDataset(dataContext, spec) {
     };
   }
 
-  // Helper to encode a single variable value for a given observation record
   function encodeVarValue(varName, rawVal) {
     const sp = varSpecs[varName];
     if (sp.type === 'covariate') {
@@ -607,7 +588,6 @@ export function prepareOrdinalDataset(dataContext, spec) {
     return sp.contrastLabels.map(lbl => `[${varName} = ${lbl}]`);
   }
 
-  // Build ordered list of model terms: Main Effects (Covariates then Factors, matching SPSS PLUM) + Interactions
   const terms = [];
   for (const c of covariates) terms.push({ id: c, label: c, vars: [c], order: 1, type: 'covariate' });
   for (const f of factors) terms.push({ id: f, label: f, vars: [f], order: 1, type: 'factor' });
@@ -619,7 +599,6 @@ export function prepareOrdinalDataset(dataContext, spec) {
     terms.push({ id, label: id, vars: validVars, order: validVars.length, type: 'interaction' });
   }
 
-  // Expand columns per term (tensor product for interactions)
   const columnsMeta = [];
   const termColRanges = [];
 
@@ -667,7 +646,6 @@ export function prepareOrdinalDataset(dataContext, spec) {
     });
   }
 
-  // Build row evaluator for arbitrary observation values (reused by AME and Predicted Probabilities)
   const rawRecords = new Array(n);
   const X = new Array(n);
   for (let i = 0; i < n; i++) {
@@ -720,10 +698,6 @@ export function prepareOrdinalDataset(dataContext, spec) {
 // 5. CUMULATIVE LINK MLE SOLVER (Reparameterized Newton-LM + Direct Polish)
 // ============================================================================
 
-/**
- * Evaluates Log-Likelihood, Score Vector (grad), Exact Observed Information (-Hess),
- * and optionally per-observation Score Matrix S (n x q) in theta = [alpha_0..M-1, beta_0..p-1].
- */
 function evalCumLinkDerivatives(yCodes, X, weights, alphas, betas, link, needHess = true, needScores = false) {
   const n = yCodes.length;
   const M = alphas.length;
@@ -750,7 +724,7 @@ function evalCumLinkDerivatives(yCodes, X, weights, alphas, betas, link, needHes
     const etaU = hasU ? (alphas[k] - lin) : Infinity;
     const etaL = hasL ? (alphas[k - 1] - lin) : -Infinity;
 
-    let prob = link.diffCdf(etaU, etaL);
+    const prob = link.diffCdf(etaU, etaL);
     if (!Number.isFinite(prob) || prob <= 0) {
       return { valid: false, logLik: -Infinity, grad, info, scores, minProb: 0 };
     }
@@ -782,7 +756,6 @@ function evalCumLinkDerivatives(yCodes, X, weights, alphas, betas, link, needHes
       const hU = hasU ? (link.dpdf(etaU) / safeP) : 0;
       const hL = hasL ? (link.dpdf(etaL) / safeP) : 0;
 
-      // Threshold - Threshold block (exact Observed Information = -Hess)
       if (hasU) info[k][k] += wi * (gU * gU - hU);
       if (hasL) info[k - 1][k - 1] += wi * (gL * gL + hL);
       if (hasU && hasL) {
@@ -791,7 +764,6 @@ function evalCumLinkDerivatives(yCodes, X, weights, alphas, betas, link, needHes
         info[k - 1][k] += cross;
       }
 
-      // Threshold - Slope block
       if (p > 0) {
         if (hasU) {
           const cU = wi * (hU - gU * d);
@@ -810,7 +782,6 @@ function evalCumLinkDerivatives(yCodes, X, weights, alphas, betas, link, needHes
           }
         }
 
-        // Slope - Slope block
         const wBB = wi * (d * d - (hU - hL));
         for (let j = 0; j < p; j++) {
           const wXj = wBB * xi[j];
@@ -825,6 +796,84 @@ function evalCumLinkDerivatives(yCodes, X, weights, alphas, betas, link, needHes
   }
 
   return { valid: true, logLik, grad, info, scores, minProb };
+}
+
+/**
+ * Computes exact Expected Fisher Information in standardized Z-space:
+ *   I_exp = sum_i w_i * sum_{k=0}^{K-1} p_{ik} * s_{ik} * s_{ik}^T
+ * Matches IBM SPSS PLUM conventional asymptotic covariance matrix.
+ */
+function computeExpectedFisherInfoZ(Z, weights, alphasZ, betasZ, link) {
+  const n = weights.length;
+  const M = alphasZ.length;
+  const K = M + 1;
+  const p = betasZ.length;
+  const q = M + p;
+
+  const info = zeros(q, q);
+  const etas = new Float64Array(M);
+  const pdfs = new Float64Array(M);
+  const probs = new Float64Array(K);
+
+  for (let i = 0; i < n; i++) {
+    const wi = weights[i];
+    const zi = p > 0 ? Z[i] : null;
+    let lin = 0;
+    for (let j = 0; j < p; j++) lin += zi[j] * betasZ[j];
+
+    for (let m = 0; m < M; m++) {
+      etas[m] = alphasZ[m] - lin;
+      pdfs[m] = link.pdf(etas[m]);
+    }
+    for (let k = 0; k < K; k++) {
+      const eU = k < K - 1 ? etas[k] : Infinity;
+      const eL = k > 0 ? etas[k - 1] : -Infinity;
+      probs[k] = Math.max(link.diffCdf(eU, eL), EPS_PROB);
+    }
+
+    if (p > 0) {
+      let wBB = 0;
+      for (let k = 0; k < K; k++) {
+        const fU = k < K - 1 ? pdfs[k] : 0;
+        const fL = k > 0 ? pdfs[k - 1] : 0;
+        const dfk = fU - fL;
+        wBB += (dfk * dfk) / probs[k];
+      }
+      const wiBB = wi * wBB;
+      for (let j = 0; j < p; j++) {
+        const wzj = wiBB * zi[j];
+        for (let r = j; r < p; r++) {
+          const val = wzj * zi[r];
+          info[M + j][M + r] += val;
+          if (r !== j) info[M + r][M + j] += val;
+        }
+      }
+    }
+
+    for (let m = 0; m < M; m++) {
+      const fm = pdfs[m];
+      const fPrev = m > 0 ? pdfs[m - 1] : 0;
+      const fNext = m < M - 1 ? pdfs[m + 1] : 0;
+
+      info[m][m] += wi * fm * fm * (1 / probs[m] + 1 / probs[m + 1]);
+      if (m > 0) {
+        const cross = -wi * fm * fPrev / probs[m];
+        info[m][m - 1] += cross;
+        info[m - 1][m] += cross;
+      }
+
+      if (p > 0) {
+        const cM = wi * fm * ((fNext - fm) / probs[m + 1] - (fm - fPrev) / probs[m]);
+        for (let j = 0; j < p; j++) {
+          const val = cM * zi[j];
+          info[m][M + j] += val;
+          info[M + j][m] += val;
+        }
+      }
+    }
+  }
+
+  return info;
 }
 
 function psiToTheta(psi, M, p) {
@@ -850,10 +899,6 @@ function thetaToPsi(alphas, betas) {
   return psi;
 }
 
-/**
- * Fits a Cumulative Link Model on X (which may contain redundant columns).
- * Internally standardizes active columns for numerical stability and maps back exactly.
- */
 export function fitOrdinalModel(yCodes, Xfull, weights, K, options = {}) {
   const {
     linkId = 'logit',
@@ -875,7 +920,6 @@ export function fitOrdinalModel(yCodes, Xfull, weights, K, options = {}) {
     counts[yCodes[i]] += weights[i];
   }
 
-  // 1. Detect collinear columns
   let keptIndices = [];
   let redundantIndices = [];
   if (pFull > 0) {
@@ -890,7 +934,6 @@ export function fitOrdinalModel(yCodes, Xfull, weights, K, options = {}) {
   const p = keptIndices.length;
   const q = M + p;
 
-  // 2. Standardize active X columns for rock-solid conditioning
   const colMeans = new Float64Array(p);
   const colSDs = new Float64Array(p);
   const Z = p > 0 ? new Array(n) : null;
@@ -919,7 +962,6 @@ export function fitOrdinalModel(yCodes, Xfull, weights, K, options = {}) {
     }
   }
 
-  // 3. Empirical initialization of thresholds (strictly increasing)
   const initAlphas = new Float64Array(M);
   let cumW = 0;
   for (let m = 0; m < M; m++) {
@@ -933,7 +975,6 @@ export function fitOrdinalModel(yCodes, Xfull, weights, K, options = {}) {
   const initBetas = new Float64Array(p);
   let psi = thetaToPsi(initAlphas, initBetas);
 
-  // 4. Stage A: Unconstrained reparameterized Newton with Levenberg-Marquardt damping
   let cur = psiToTheta(psi, M, p);
   let evalRes = evalCumLinkDerivatives(yCodes, Z, weights, cur.alphas, cur.betas, link, true, false);
   let converged = false;
@@ -949,7 +990,6 @@ export function fitOrdinalModel(yCodes, Xfull, weights, K, options = {}) {
       break;
     }
 
-    // Build Jacobian J = d(theta)/d(psi) (size q x q)
     const J = zeros(q, q);
     for (let m = 0; m < M; m++) J[m][0] = 1;
     for (let r = 1; r < M; r++) {
@@ -958,7 +998,6 @@ export function fitOrdinalModel(yCodes, Xfull, weights, K, options = {}) {
     }
     for (let j = 0; j < p; j++) J[M + j][M + j] = 1;
 
-    // Gradient in psi-space: gPsi = J^T * grad
     const gPsi = new Float64Array(q);
     for (let c = 0; c < q; c++) {
       let s = 0;
@@ -966,7 +1005,6 @@ export function fitOrdinalModel(yCodes, Xfull, weights, K, options = {}) {
       gPsi[c] = s;
     }
 
-    // Exact Observed Info in psi-space: H_psi = J^T * info * J - diag(0, e^delta_r * sum_{m>=r} grad_m, 0...)
     const JT = transpose(J);
     const HpsiBase = matMul(matMul(JT, evalRes.info), J);
     for (let r = 1; r < M; r++) {
@@ -976,7 +1014,6 @@ export function fitOrdinalModel(yCodes, Xfull, weights, K, options = {}) {
       HpsiBase[r][r] -= ed * tailGrad;
     }
 
-    // Solve damped system until ascent direction found
     let step = null;
     let stepOk = false;
     let damp = lambda;
@@ -1002,11 +1039,9 @@ export function fitOrdinalModel(yCodes, Xfull, weights, K, options = {}) {
     }
 
     if (!stepOk) {
-      // Fallback: steepest ascent direction
       step = Array.from(gPsi);
     }
 
-    // Cap extreme step lengths in delta/beta space
     let maxRawStep = 0;
     for (let a = 0; a < q; a++) maxRawStep = Math.max(maxRawStep, Math.abs(step[a]));
     if (maxRawStep > 10) {
@@ -1014,7 +1049,6 @@ export function fitOrdinalModel(yCodes, Xfull, weights, K, options = {}) {
       for (let a = 0; a < q; a++) step[a] *= sc;
     }
 
-    // Backtracking line search
     let alphaStep = 1.0;
     let accepted = false;
     let nextPsi = null;
@@ -1034,7 +1068,6 @@ export function fitOrdinalModel(yCodes, Xfull, weights, K, options = {}) {
     }
 
     if (!accepted) {
-      // Check if already at stationary point
       if (maxGrad < 1e-5) converged = true;
       break;
     }
@@ -1055,7 +1088,6 @@ export function fitOrdinalModel(yCodes, Xfull, weights, K, options = {}) {
     }
   }
 
-  // 5. Stage B: Direct theta-space Newton polish (up to 12 steps) for exact 1e-11 precision
   for (let pol = 0; pol < 12; pol++) {
     let maxG = 0;
     for (let a = 0; a < q; a++) maxG = Math.max(maxG, Math.abs(evalRes.grad[a]));
@@ -1096,15 +1128,15 @@ export function fitOrdinalModel(yCodes, Xfull, weights, K, options = {}) {
     if (!accepted) break;
   }
 
-  // 6. Final exact Hessian & Score matrix on standardized Z
+  // 6. Final exact Observed Hessian, Expected Fisher Info & Score matrix on standardized Z
   const finalZ = evalCumLinkDerivatives(yCodes, Z, weights, cur.alphas, cur.betas, link, true, true);
+  const expInfoZ = computeExpectedFisherInfoZ(Z, weights, cur.alphas, cur.betas, link);
 
-  // Invert standardized Observed Information
+  // Invert standardized Observed Information (STATA / R / Python)
   let covZ = invertMatrix(finalZ.info);
   let singularHessian = false;
   if (!covZ) {
     singularHessian = true;
-    // Slight ridge fallback only if Hessian is numerically singular (quasi-separation)
     const Hreg = zeros(q, q);
     for (let a = 0; a < q; a++) {
       for (let b = 0; b < q; b++) Hreg[a][b] = finalZ.info[a][b];
@@ -1113,9 +1145,18 @@ export function fitOrdinalModel(yCodes, Xfull, weights, K, options = {}) {
     covZ = invertMatrix(Hreg) || zeros(q, q);
   }
 
+  // Invert standardized Expected Fisher Information (IBM SPSS PLUM)
+  let covExpZ = invertMatrix(expInfoZ);
+  if (!covExpZ) {
+    const Freg = zeros(q, q);
+    for (let a = 0; a < q; a++) {
+      for (let b = 0; b < q; b++) Freg[a][b] = expInfoZ[a][b];
+      Freg[a][a] += 1e-8;
+    }
+    covExpZ = invertMatrix(Freg) || covZ;
+  }
+
   // 7. Exact back-transformation to original X scale via linear map theta_orig = T * theta_Z
-  //    alpha_orig_k = alpha_Z_k + sum_j (mu_j / sd_j) * beta_Z_j
-  //    beta_orig_j  = (1 / sd_j) * beta_Z_j
   const T = zeros(q, q);
   for (let m = 0; m < M; m++) {
     T[m][m] = 1;
@@ -1134,14 +1175,13 @@ export function fitOrdinalModel(yCodes, Xfull, weights, K, options = {}) {
 
   const TT = transpose(T);
   const covConventional = symmetrizeMatrix(matMul(matMul(T, covZ), TT));
+  const covExpected = symmetrizeMatrix(matMul(matMul(T, covExpZ), TT));
 
-  // Map full betas (inserting 0 for redundant columns)
   const betasFull = new Float64Array(pFull);
   const isRedundant = new Array(pFull).fill(false);
   for (const rIdx of redundantIndices) isRedundant[rIdx] = true;
   for (let j = 0; j < p; j++) betasFull[keptIndices[j]] = betasOrig[j];
 
-  // Separation / quasi-separation heuristic check
   let maxAbsBetaZ = 0;
   for (let j = 0; j < p; j++) maxAbsBetaZ = Math.max(maxAbsBetaZ, Math.abs(cur.betas[j]));
   let maxGradFinal = 0;
@@ -1170,7 +1210,7 @@ export function fitOrdinalModel(yCodes, Xfull, weights, K, options = {}) {
     quasiSeparation,
     singularHessian,
     covConventional,
-    // Kept for exact Score-Based Sandwich VCE (HC0 / HC1 / Cluster)
+    covExpected,
     _covZ: covZ,
     _scoresZ: finalZ.scores,
     _transformT: T,
@@ -1197,19 +1237,19 @@ export function symmetrizeMatrix(A) {
 // 6. GENERIC SCORE-BASED SANDWICH VCE (Reusable: Ordinal, Multinomial, GLM)
 // ============================================================================
 
-/**
- * Computes strictly symmetric VCE matrix from bread = I_obs^-1 and per-obs scores S.
- * Supports:
- *  - 'conventional': Observed Hessian inverse (SPSS PLUM / STATA default)
- *  - 'hc0': Huber-White unadjusted sandwich
- *  - 'hc1': STATA ML vce(robust) with N / (N - 1) finite-sample scaling
- *  - 'cluster': STATA ML vce(cluster) with G / (G - 1) cluster scaling
- */
-export function computeScoreSandwichVce(fit, vceType = 'conventional', clusters = null) {
+export function computeScoreSandwichVce(fit, vceType = 'expected_fisher', clusters = null) {
+  if (vceType === 'expected_fisher') {
+    return {
+      vceType: 'expected_fisher',
+      vceLabel: 'Conventional (Expected Fisher — SPSS PLUM)',
+      cov: fit.covExpected || fit.covConventional,
+      numClusters: null
+    };
+  }
   if (vceType === 'conventional') {
     return {
       vceType: 'conventional',
-      vceLabel: 'Conventional (Observed Hessian)',
+      vceLabel: 'Conventional (Observed Hessian — STATA / R / Python)',
       cov: fit.covConventional,
       numClusters: null
     };
@@ -1363,10 +1403,6 @@ export function computeCategoricalFitMetrics(llNull, llFull, sumW, pFree, qFree)
   };
 }
 
-/**
- * Type III Likelihood Ratio Tests (drop each term's columns and refit).
- * Matches SPSS GENLIN / R ordinal::drop1 / car::Anova Type III LR.
- */
 export function computeOrdinalTypeIIILrTests(dataset, fullFit) {
   const results = [];
   const { yCodes, X, weights, yLevels, terms } = dataset;
@@ -1376,7 +1412,6 @@ export function computeOrdinalTypeIIILrTests(dataset, fullFit) {
     const dropSet = new Set();
     for (let c = term.startCol; c < term.endCol; c++) dropSet.add(c);
 
-    // Count active columns belonging to this term
     const activeDropped = fullFit.keptIndices.filter(idx => dropSet.has(idx));
     if (activeDropped.length === 0) {
       results.push({
@@ -1414,16 +1449,11 @@ export function computeOrdinalTypeIIILrTests(dataset, fullFit) {
   return results;
 }
 
-/**
- * Computes Generalized VIF (GVIF, GVIF^(1/(2*df)), Tolerance) from the slope covariance matrix.
- * Matches R car::vif() for GLM / clm / polr models.
- */
 export function computeOrdinalVif(dataset, fullFit, covMatrix) {
   const M = fullFit.M;
   const p = fullFit.pFree;
   if (p <= 1) return [];
 
-  // Extract slope covariance submatrix V_beta (p x p) and convert to correlation matrix R
   const V = zeros(p, p);
   const sd = new Float64Array(p);
   for (let i = 0; i < p; i++) {
@@ -1438,7 +1468,6 @@ export function computeOrdinalVif(dataset, fullFit, covMatrix) {
   const Rinv = invertMatrix(R);
   const detR = matrixDeterminant(R);
 
-  // Map original column index -> active slope index
   const origToActive = new Map();
   for (let i = 0; i < p; i++) origToActive.set(fullFit.keptIndices[i], i);
 
@@ -1494,7 +1523,6 @@ function matrixDeterminant(A) {
   const n = A.length;
   if (n === 0) return 1;
   if (n === 1) return A[0][0];
-  // Gaussian elimination with partial pivoting
   const M = A.map(row => row.slice());
   let det = 1;
   for (let i = 0; i < n; i++) {
@@ -1522,12 +1550,6 @@ function matrixDeterminant(A) {
   return det;
 }
 
-/**
- * Computes Average Marginal Effects (AME) per outcome category k = 0..K-1 with Delta-Method SE.
- * Matches STATA `margins, dydx(*) predict(outcome(#k))`:
- *  - Covariates: weighted average of analytical derivative dP(Y=k)/dX_j (incorporating interactions)
- *  - Factors: weighted average discrete difference P(Y=k | F=level) - P(Y=k | F=refLevel)
- */
 export function computeOrdinalAME(dataset, fullFit, covMatrix, ciLevel = 95) {
   const { n, sumW, weights, yLevels, yLabels, rawRecords, varSpecs, covariates, factors, evaluateRow } = dataset;
   const K = yLevels.length;
@@ -1537,7 +1559,6 @@ export function computeOrdinalAME(dataset, fullFit, covMatrix, ciLevel = 95) {
   const link = getOrdinalLink(fullFit.linkId);
   const zCrit = normalQuantile(0.5 + (ciLevel / 100) / 2);
 
-  // Build active parameter vector theta = [alphas (M), betas (p)]
   const theta0 = new Float64Array(q);
   for (let m = 0; m < M; m++) theta0[m] = fullFit.alphas[m];
   for (let j = 0; j < p; j++) theta0[M + j] = fullFit.betas[j];
@@ -1556,9 +1577,8 @@ export function computeOrdinalAME(dataset, fullFit, covMatrix, ciLevel = 95) {
 
   const results = [];
 
-  // Helper: Delta-Method gradient via central difference on theta (step = 1e-6)
   function deltaSE(evalVectorFn) {
-    const base = evalVectorFn(theta0); // Float64Array(K)
+    const base = evalVectorFn(theta0);
     const grads = Array.from({ length: K }, () => new Float64Array(q));
     const h = 1e-6;
     const thPlus = new Float64Array(theta0);
@@ -1591,7 +1611,6 @@ export function computeOrdinalAME(dataset, fullFit, covMatrix, ciLevel = 95) {
     return { est: base, se: ses };
   }
 
-  // 1. Covariates: exact derivative dL/dx_j per row (computed via central diff on x_j for interaction generality)
   for (const covName of covariates) {
     const sp = varSpecs[covName];
     const hX = Math.max(1e-5, sp.sd * 1e-5);
@@ -1623,7 +1642,6 @@ export function computeOrdinalAME(dataset, fullFit, covMatrix, ciLevel = 95) {
         for (let k = 0; k < K; k++) {
           const fU = k < K - 1 ? link.pdf(a[k] - lin) : 0;
           const fL = k > 0 ? link.pdf(a[k - 1] - lin) : 0;
-          // d/dx [F(alpha_k - L) - F(alpha_{k-1} - L)] = (fL - fU) * dL/dx
           out[k] += wi * (fL - fU) * dLin;
         }
       }
@@ -1649,7 +1667,6 @@ export function computeOrdinalAME(dataset, fullFit, covMatrix, ciLevel = 95) {
     }
   }
 
-  // 2. Factors: discrete first difference vs reference level
   for (const facName of factors) {
     const sp = varSpecs[facName];
     if (sp.levels.length < 2) continue;
@@ -1713,16 +1730,11 @@ export function computeOrdinalAME(dataset, fullFit, covMatrix, ciLevel = 95) {
 // 8. LIGHTWEIGHT BINARY LOGIT HELPER (Used by Brant Test in ordinalDiagnostics)
 // ============================================================================
 
-/**
- * Fits binary logistic regression P(Z = 1 | X) = sigmoid(b0 + X * b) via IRLS + step halving.
- * Returns intercept, slopes, predicted probabilities pi, and full covariance (X_int^T W X_int)^-1.
- */
 export function fitBinaryLogitForBrant(zBin, Xactive, weights, maxIter = 50) {
   const n = zBin.length;
   const p = Xactive[0].length;
   const q = p + 1;
 
-  // Design matrix with intercept in column 0
   const Xint = new Array(n);
   for (let i = 0; i < n; i++) {
     const row = new Float64Array(q);
@@ -1815,7 +1827,6 @@ export function fitBinaryLogitForBrant(zBin, Xactive, weights, maxIter = 50) {
     if (!accepted || converged) break;
   }
 
-  // Final probabilities and Fisher Information
   const pi = new Float64Array(n);
   const Hfinal = zeros(q, q);
   for (let i = 0; i < n; i++) {
