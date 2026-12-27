@@ -1,16 +1,14 @@
 /**
- * multipleLinear.js — Multiple Linear Regression with Hierarchical Blocks,
- * Variable Selection (Enter / Forward / Backward / Stepwise), Multicollinearity
- * Diagnostics (VIF, Tolerance, Mean VIF, Belsley-Kuh-Welsch), Classical Assumptions,
- * Parameter Stability (CUSUM / CUSUMSQ), and Influence Diagnostics.
+ * multipleLinear.js — Multiple Linear Regression with 3-Block Hierarchical Entry
+ * (Enter / Stepwise / Remove / Backward / Forward per block), Multicollinearity
+ * Diagnostics (VIF, Tolerance, Mean VIF, Belsley-Kuh-Welsch per model), Excluded
+ * Variables (with Minimum Tolerance per model), Coefficient Correlations & Covariances,
+ * Classical Assumptions, Parameter Stability (CUSUM / CUSUMSQ), and Influence Diagnostics.
  * Compliant with SAT SPEC.md v1.4 (100% English UI, APA Tables, Zero Narrative).
  */
 
 import {
-  fitLinearModel,
-  computeModelComparison,
-  computeExcludedVariables,
-  runVariableSelection,
+  runHierarchicalBlocks,
   computeDescriptivesAndCorrelations
 } from "./linearCore.js";
 
@@ -41,6 +39,14 @@ import {
  * INTERNAL HELPERS
  * ========================================================================== */
 
+const BLOCK_METHOD_CHOICES = [
+  { value: "enter", label: "Enter" },
+  { value: "stepwise", label: "Stepwise" },
+  { value: "remove", label: "Remove" },
+  { value: "backward", label: "Backward" },
+  { value: "forward", label: "Forward" }
+];
+
 function getSingleSlotVar(slots, slotId) {
   if (!slots) return null;
   const val = slots[slotId];
@@ -69,7 +75,22 @@ function methodDisplayName(method) {
   if (method === "forward") return "Forward";
   if (method === "backward") return "Backward";
   if (method === "stepwise") return "Stepwise";
+  if (method === "remove") return "Remove";
   return "Enter";
+}
+
+function deduplicateOrdered(arrays) {
+  const seen = new Set();
+  const out = [];
+  for (const arr of arrays) {
+    for (const v of arr) {
+      if (!seen.has(v)) {
+        seen.add(v);
+        out.push(v);
+      }
+    }
+  }
+  return out;
 }
 
 /* ============================================================================
@@ -83,7 +104,7 @@ export default {
     category: "regression",
     engine: "js-sync",
     requiresData: true,
-    version: "1.0.0",
+    version: "1.1.0",
     customPanel: false
   },
 
@@ -97,16 +118,24 @@ export default {
       allowedMeasures: ["scale"]
     },
     {
-      id: "independent",
-      label: "Independent Variables (X)",
+      id: "block1",
+      label: "Block 1: Independent Variables",
       multiple: true,
       required: true,
       minItems: 1,
       allowedMeasures: ["scale", "ordinal"]
     },
     {
-      id: "controls",
-      label: "Block 1 / Control Variables (Optional)",
+      id: "block2",
+      label: "Block 2: Independent Variables (Optional)",
+      multiple: true,
+      required: false,
+      minItems: 0,
+      allowedMeasures: ["scale", "ordinal"]
+    },
+    {
+      id: "block3",
+      label: "Block 3: Independent Variables (Optional)",
       multiple: true,
       required: false,
       minItems: 0,
@@ -124,25 +153,34 @@ export default {
 
   options: [
     {
-      group: "Model",
+      group: "Model & Hierarchical Blocks",
       collapsed: false,
       items: [
         {
-          id: "entryMethod",
+          id: "block1Method",
           type: "select",
-          label: "Variable Entry Method",
+          label: "Block 1 Method",
           default: "enter",
-          choices: [
-            { value: "enter", label: "Enter (Forced Entry)" },
-            { value: "forward", label: "Forward Selection" },
-            { value: "backward", label: "Backward Elimination" },
-            { value: "stepwise", label: "Stepwise Selection" }
-          ]
+          choices: BLOCK_METHOD_CHOICES
+        },
+        {
+          id: "block2Method",
+          type: "select",
+          label: "Block 2 Method",
+          default: "enter",
+          choices: BLOCK_METHOD_CHOICES
+        },
+        {
+          id: "block3Method",
+          type: "select",
+          label: "Block 3 Method",
+          default: "enter",
+          choices: BLOCK_METHOD_CHOICES
         },
         {
           id: "pEnter",
           type: "number",
-          label: "Selection entry criterion (p ≤)",
+          label: "Selection entry criterion (PIN ≤)",
           default: 0.05,
           min: 0.001,
           max: 0.50,
@@ -151,7 +189,7 @@ export default {
         {
           id: "pRemove",
           type: "number",
-          label: "Selection removal criterion (p ≥)",
+          label: "Selection removal criterion (POUT ≥)",
           default: 0.10,
           min: 0.002,
           max: 0.90,
@@ -242,7 +280,7 @@ export default {
         {
           id: "covMatrix",
           type: "checkbox",
-          label: "Coefficient covariance matrix",
+          label: "Coefficient correlations & covariance matrix",
           default: false
         }
       ]
@@ -426,46 +464,66 @@ export default {
     const opts = config?.options || {};
 
     const yName = getSingleSlotVar(slots, "dependent");
-    const indepVars = getMultiSlotVars(slots, "independent");
-    const controlVars = getMultiSlotVars(slots, "controls");
+    const b1Vars = getMultiSlotVars(slots, "block1");
+    const b2Vars = getMultiSlotVars(slots, "block2");
+    const b3Vars = getMultiSlotVars(slots, "block3");
     const wName = getSingleSlotVar(slots, "weights");
 
+    const m1 = opts.block1Method || "enter";
+    const m2 = opts.block2Method || "enter";
+    const m3 = opts.block3Method || "enter";
+
     if (!yName) errors.push("Please assign a Dependent Variable (Y).");
-    if (indepVars.length === 0) {
-      errors.push("Please assign at least one Independent Variable (X).");
+    if (b1Vars.length === 0) {
+      errors.push("Please assign at least one predictor to Block 1.");
+    }
+    if (b1Vars.length > 0 && m1 === "remove") {
+      errors.push("Block 1 cannot use 'Remove' because no variables have entered the model yet.");
     }
 
-    const indepSet = new Set(indepVars);
-    const controlSet = new Set(controlVars);
+    const allPredNames = deduplicateOrdered([b1Vars, b2Vars, b3Vars]);
+    const allPredSet = new Set(allPredNames);
 
-    if (yName && (indepSet.has(yName) || controlSet.has(yName))) {
-      errors.push("Dependent Variable (Y) cannot also be assigned as a predictor or control variable.");
+    if (yName && allPredSet.has(yName)) {
+      errors.push("Dependent Variable (Y) cannot also be assigned to any predictor block.");
+    }
+    if (wName && (wName === yName || allPredSet.has(wName))) {
+      errors.push("WLS Weight variable must be different from Y and predictor variables.");
     }
 
-    const overlap = indepVars.filter((v) => controlSet.has(v));
-    if (overlap.length > 0) {
-      errors.push(`Variable(s) assigned to both Block 1 Controls and Independent Variables: ${overlap.join(", ")}.`);
+    // Validate Remove blocks reference at least one variable from earlier blocks
+    if (b2Vars.length > 0 && m2 === "remove") {
+      const prevSet = new Set(b1Vars);
+      if (!b2Vars.some((v) => prevSet.has(v))) {
+        warnings.push("Block 2 is set to 'Remove', but none of its variables appear in Block 1.");
+      }
+    }
+    if (b3Vars.length > 0 && m3 === "remove") {
+      const prevSet = new Set([...b1Vars, ...b2Vars]);
+      if (!b3Vars.some((v) => prevSet.has(v))) {
+        warnings.push("Block 3 is set to 'Remove', but none of its variables appear in Block 1 or Block 2.");
+      }
     }
 
-    if (wName && (wName === yName || indepSet.has(wName) || controlSet.has(wName))) {
-      errors.push("WLS Weight variable must be different from Y, predictors, and control variables.");
-    }
+    // Validate PIN / POUT if any active block uses Forward, Backward, or Stepwise
+    const activeMethods = [m1];
+    if (b2Vars.length > 0) activeMethods.push(m2);
+    if (b3Vars.length > 0) activeMethods.push(m3);
 
-    const entryMethod = opts.entryMethod || "enter";
+    const usesEnterCrit = activeMethods.some((m) => m === "forward" || m === "stepwise");
+    const usesRemoveCrit = activeMethods.some((m) => m === "backward" || m === "stepwise");
+    const usesStepwise = activeMethods.includes("stepwise");
     const pEnter = Number(opts.pEnter);
     const pRemove = Number(opts.pRemove);
-    if (entryMethod === "forward" || entryMethod === "stepwise") {
-      if (!Number.isFinite(pEnter) || pEnter <= 0 || pEnter >= 1) {
-        errors.push("Selection entry criterion (p ≤) must be between 0.001 and 0.99.");
-      }
+
+    if (usesEnterCrit && (!Number.isFinite(pEnter) || pEnter <= 0 || pEnter >= 1)) {
+      errors.push("Selection entry criterion (PIN ≤) must be between 0.001 and 0.99.");
     }
-    if (entryMethod === "backward" || entryMethod === "stepwise") {
-      if (!Number.isFinite(pRemove) || pRemove <= 0 || pRemove >= 1) {
-        errors.push("Selection removal criterion (p ≥) must be between 0.002 and 0.99.");
-      }
+    if (usesRemoveCrit && (!Number.isFinite(pRemove) || pRemove <= 0 || pRemove >= 1)) {
+      errors.push("Selection removal criterion (POUT ≥) must be between 0.002 and 0.99.");
     }
-    if (entryMethod === "stepwise" && Number.isFinite(pEnter) && Number.isFinite(pRemove) && pRemove <= pEnter) {
-      errors.push("In Stepwise selection, removal criterion (p ≥) must be strictly greater than entry criterion (p ≤).");
+    if (usesStepwise && Number.isFinite(pEnter) && Number.isFinite(pRemove) && pRemove <= pEnter) {
+      errors.push("In Stepwise selection, removal criterion (POUT ≥) must be strictly greater than entry criterion (PIN ≤).");
     }
 
     if (opts.ci) {
@@ -479,7 +537,6 @@ export default {
       return { valid: false, errors, warnings };
     }
 
-    const allPredNames = [...controlVars, ...indepVars];
     const reqVars = wName ? [yName, ...allPredNames, wName] : [yName, ...allPredNames];
     const mat = dataContext.getMatrix(reqVars, { missing: "listwise" });
     const includeIntercept = opts.includeIntercept !== false;
@@ -488,12 +545,11 @@ export default {
 
     if (mat.nUsed < minObs) {
       errors.push(
-        `At least ${minObs} complete observations are required for ${allPredNames.length} predictor(s) (found ${mat.nUsed}).`
+        `At least ${minObs} complete observations are required for ${allPredNames.length} unique predictor(s) (found ${mat.nUsed}).`
       );
       return { valid: false, errors, warnings };
     }
 
-    // Verify numeric integrity & zero-variance checks
     for (let c = 0; c < reqVars.length; c++) {
       let minV = Infinity;
       let maxV = -Infinity;
@@ -529,7 +585,6 @@ export default {
     if (allPredNames.length === 1) {
       warnings.push("Only 1 predictor assigned; collinearity metrics (VIF/Tolerance) are trivial (VIF = 1.000).");
     }
-
     if (mat.nExcluded > 0) {
       warnings.push(`${mat.nExcluded} case(s) with missing values were excluded listwise.`);
     }
@@ -542,11 +597,15 @@ export default {
     const opts = config?.options || {};
 
     const yName = getSingleSlotVar(slots, "dependent");
-    const indepVars = getMultiSlotVars(slots, "independent");
-    const controlVars = getMultiSlotVars(slots, "controls");
+    const b1Vars = getMultiSlotVars(slots, "block1");
+    const b2Vars = getMultiSlotVars(slots, "block2");
+    const b3Vars = getMultiSlotVars(slots, "block3");
     const wName = getSingleSlotVar(slots, "weights");
 
-    const entryMethod = opts.entryMethod || "enter";
+    const m1 = opts.block1Method || "enter";
+    const m2 = opts.block2Method || "enter";
+    const m3 = opts.block3Method || "enter";
+
     const pEnter = Number.isFinite(Number(opts.pEnter)) ? Number(opts.pEnter) : 0.05;
     const pRemove = Number.isFinite(Number(opts.pRemove)) ? Number(opts.pRemove) : 0.10;
     const includeIntercept = opts.includeIntercept !== false;
@@ -557,7 +616,33 @@ export default {
       : null;
     const ciLevel = Number.isFinite(Number(opts.ciLevel)) ? Number(opts.ciLevel) : 95;
 
-    const allPredNames = [...controlVars, ...indepVars];
+    const allPredNames = deduplicateOrdered([b1Vars, b2Vars, b3Vars]);
+    const varToIdx = new Map();
+    allPredNames.forEach((nm, idx) => varToIdx.set(nm, idx));
+
+    const blocksConfig = [];
+    if (b1Vars.length > 0) {
+      blocksConfig.push({
+        blockNumber: 1,
+        method: m1,
+        indices: deduplicateOrdered([b1Vars]).map((v) => varToIdx.get(v))
+      });
+    }
+    if (b2Vars.length > 0) {
+      blocksConfig.push({
+        blockNumber: 2,
+        method: m2,
+        indices: deduplicateOrdered([b2Vars]).map((v) => varToIdx.get(v))
+      });
+    }
+    if (b3Vars.length > 0) {
+      blocksConfig.push({
+        blockNumber: 3,
+        method: m3,
+        indices: deduplicateOrdered([b3Vars]).map((v) => varToIdx.get(v))
+      });
+    }
+
     const reqVars = wName ? [yName, ...allPredNames, wName] : [yName, ...allPredNames];
     const mat = dataContext.getMatrix(reqVars, { missing: "listwise" });
 
@@ -565,18 +650,19 @@ export default {
     const allXcols = allPredNames.map((_, j) => mat.rows.map((r) => Number(r[j + 1])));
     const weights = wName ? mat.rows.map((r) => Number(r[reqVars.length - 1])) : null;
 
-    const lockedIndices = controlVars.map((_, i) => i);
-    const candidateIndices = indepVars.map((_, i) => controlVars.length + i);
-
     const blocks = [];
 
     // ------------------------------------------------------------------------
-    // BLOCK A: DESCRIPTIVES & MULTIVARIATE PEARSON CORRELATION MATRIX
+    // BLOCK A: DESCRIPTIVES & PEARSON CORRELATION MATRIX (WLS-WEIGHTED WHEN WLS)
     // ------------------------------------------------------------------------
     if (opts.descriptives) {
       const descVarNames = [yName, ...allPredNames];
       const descCols = [y, ...allXcols];
-      const desc = computeDescriptivesAndCorrelations(descVarNames, descCols);
+      const desc = computeDescriptivesAndCorrelations(descVarNames, descCols, weights);
+
+      const descNote = desc.isWLS
+        ? `Note. Weighted Least Squares (WLS) descriptive statistics weighted by ${wName} (N = ${mat.nUsed}; SPSS convention).`
+        : `Note. Listwise estimation sample (N = ${mat.nUsed}).`;
 
       blocks.push({
         id: "tbl_descriptives",
@@ -592,7 +678,7 @@ export default {
           { key: "max", label: "Max", align: "right", format: "number", decimals: 3 }
         ],
         rows: desc.stats,
-        footnotes: [`Note. Listwise estimation sample (N = ${mat.nUsed}).`]
+        footnotes: [descNote]
       });
 
       const corrCols = [
@@ -619,7 +705,11 @@ export default {
         title: "Pearson Correlations (r)",
         columns: corrCols,
         rows: corrRows,
-        footnotes: [`Note. Listwise N = ${mat.nUsed}.`]
+        footnotes: [
+          desc.isWLS
+            ? `Note. WLS-weighted Pearson correlations (Weight: ${wName}; N = ${mat.nUsed}).`
+            : `Note. Listwise N = ${mat.nUsed}.`
+        ]
       });
 
       const pCols = [
@@ -651,136 +741,51 @@ export default {
     }
 
     // ------------------------------------------------------------------------
-    // BUILD MODEL SEQUENCE (ENTER / HIERARCHICAL BLOCKS / VARIABLE SELECTION)
+    // EXECUTE MULTI-BLOCK HIERARCHICAL ENGINE
     // ------------------------------------------------------------------------
-    let modelSteps = [];
-    let excludedByModel = [];
-    let emptySelection = false;
+    const hierRes = runHierarchicalBlocks({
+      y,
+      allXcols,
+      allXNames: allPredNames,
+      yName,
+      blocksConfig,
+      pEnter,
+      pRemove,
+      weights,
+      includeIntercept,
+      seMethod,
+      hacLag,
+      ciLevel
+    });
 
-    if (entryMethod === "enter") {
-      if (lockedIndices.length > 0) {
-        // Hierarchical 2-Block Entry: Model 1 (Controls) -> Model 2 (Controls + Independents)
-        const m1 = fitLinearModel({
-          y,
-          Xcols: lockedIndices.map((idx) => allXcols[idx]),
-          xNames: lockedIndices.map((idx) => allPredNames[idx]),
-          yName,
-          weights,
-          includeIntercept,
-          seMethod,
-          hacLag,
-          ciLevel
-        });
-        const m2 = fitLinearModel({
-          y,
-          Xcols: allXcols,
-          xNames: allPredNames,
-          yName,
-          weights,
-          includeIntercept,
-          seMethod,
-          hacLag,
-          ciLevel
-        });
+    const modelSteps = hierRes.steps;
+    const isMultiModel = modelSteps.length > 1 ||
+      blocksConfig.length > 1 ||
+      blocksConfig.some((b) => b.method !== "enter");
 
-        modelSteps = [
-          {
-            stepNumber: 1,
-            action: "Block 1 (Enter)",
-            changedVar: controlVars.join(", "),
-            activeIndices: lockedIndices.slice(),
-            model: m1,
-            comparison: computeModelComparison(null, m1)
-          },
-          {
-            stepNumber: 2,
-            action: "Block 2 (Enter)",
-            changedVar: indepVars.join(", "),
-            activeIndices: [...lockedIndices, ...candidateIndices],
-            model: m2,
-            comparison: computeModelComparison(m1, m2)
-          }
-        ];
-
-        const exclM1 = computeExcludedVariables({
-          y,
-          allXcols,
-          allXNames: allPredNames,
-          yName,
-          activeIndices: lockedIndices,
-          excludedIndices: candidateIndices,
-          weights,
-          includeIntercept
-        });
-        if (exclM1.length > 0) {
-          excludedByModel.push({ modelLabel: "1", stats: exclM1 });
-        }
-      } else {
-        // Standard single-block Multiple Linear Regression
-        const m1 = fitLinearModel({
-          y,
-          Xcols: allXcols,
-          xNames: allPredNames,
-          yName,
-          weights,
-          includeIntercept,
-          seMethod,
-          hacLag,
-          ciLevel
-        });
-        modelSteps = [
-          {
-            stepNumber: 1,
-            action: "Enter",
-            changedVar: allPredNames.join(", "),
-            activeIndices: allPredNames.map((_, idx) => idx),
-            model: m1,
-            comparison: computeModelComparison(null, m1)
-          }
-        ];
-      }
-    } else {
-      const sel = runVariableSelection({
-        y,
-        allXcols,
-        allXNames: allPredNames,
-        yName,
-        lockedIndices,
-        candidateIndices,
-        method: entryMethod,
-        pEnter,
-        pRemove,
-        weights,
-        includeIntercept,
-        seMethod,
-        hacLag,
-        ciLevel
-      });
-      modelSteps = sel.steps;
-      emptySelection = sel.emptySelection;
-      if (sel.finalExcludedStats.length > 0) {
-        const lbl = modelSteps.length > 0 ? String(modelSteps.length) : "0";
-        excludedByModel.push({ modelLabel: lbl, stats: sel.finalExcludedStats });
-      }
-    }
-
-    const isMultiModel = modelSteps.length > 1 || entryMethod !== "enter";
     const finalStep = modelSteps.length > 0 ? modelSteps[modelSteps.length - 1] : null;
     const finalModel = finalStep ? finalStep.model : null;
     const hasFinalPredictors = !!(finalStep && finalStep.activeIndices.length > 0 && finalModel);
 
+    // Emit any block-level notices
+    if (hierRes.notices.length > 0) {
+      hierRes.notices.forEach((msg, idx) => {
+        blocks.push({
+          id: `notice_block_${idx}`,
+          type: "notice",
+          level: "info",
+          message: msg
+        });
+      });
+    }
+
     // ------------------------------------------------------------------------
-    // BLOCK B: VARIABLES ENTERED / REMOVED (HIERARCHICAL OR SELECTION MODES)
+    // BLOCK B: VARIABLES ENTERED / REMOVED
     // ------------------------------------------------------------------------
     if (isMultiModel && modelSteps.length > 0) {
-      const stepNotes = [`Note. Dependent variable: ${yName}; Selection method: ${methodDisplayName(entryMethod)}.`];
-      if (entryMethod === "forward") {
-        stepNotes.push(`Criterion: Probability-of-F-to-enter ≤ ${pEnter}.`);
-      } else if (entryMethod === "backward") {
-        stepNotes.push(`Criterion: Probability-of-F-to-remove ≥ ${pRemove}.`);
-      } else if (entryMethod === "stepwise") {
-        stepNotes.push(`Criteria: Probability-of-F-to-enter ≤ ${pEnter}, Probability-of-F-to-remove ≥ ${pRemove}.`);
-      }
+      const blockSummary = blocksConfig
+        .map((b) => `Block ${b.blockNumber}: ${methodDisplayName(b.method)}`)
+        .join(" → ");
 
       blocks.push({
         id: "tbl_variables_entered",
@@ -790,24 +795,26 @@ export default {
           { key: "model", label: "Model", align: "left", format: "text" },
           { key: "entered", label: "Variables Entered", align: "left", format: "text" },
           { key: "removed", label: "Variables Removed", align: "left", format: "text" },
-          { key: "method", label: "Method / Step", align: "left", format: "text" }
+          { key: "method", label: "Method", align: "left", format: "text" }
         ],
         rows: modelSteps.map((s) => ({
           model: String(s.stepNumber),
-          entered: s.action === "Removed" ? "—" : s.changedVar,
-          removed: s.action === "Removed" ? s.changedVar : "—",
-          method: s.action
+          entered: s.enteredNames.length > 0 ? s.enteredNames.join(", ") : "—",
+          removed: s.removedNames.length > 0 ? s.removedNames.join(", ") : "—",
+          method: s.methodLabel
         })),
-        footnotes: stepNotes
+        footnotes: [
+          `Note. Dependent variable: ${yName}. Block sequence: ${blockSummary}.`
+        ]
       });
     }
 
-    if (emptySelection) {
+    if (hierRes.emptySelection) {
       blocks.push({
         id: "notice_empty_selection",
         type: "notice",
         level: "warning",
-        message: `${methodDisplayName(entryMethod)} selection produced a final model with no active predictors under the specified criteria (p-enter ≤ ${pEnter}, p-remove ≥ ${pRemove}). Review the Excluded Variables table below or relax the selection threshold.`
+        message: `The hierarchical/selection procedure resulted in a final model with no active predictors under the specified criteria (PIN ≤ ${pEnter}, POUT ≥ ${pRemove}).`
       });
     }
 
@@ -913,7 +920,7 @@ export default {
     }
 
     // ------------------------------------------------------------------------
-    // BLOCK D: ANOVA TABLE (CORE DEFAULT; STACKED PER MODEL WHEN MULTI-MODEL)
+    // BLOCK D: ANOVA TABLE (STACKED PER MODEL)
     // ------------------------------------------------------------------------
     if (modelSteps.length > 0) {
       const anovaCols = [];
@@ -1070,7 +1077,6 @@ export default {
         footnotes: coefNotes
       });
 
-      // Notice if any predictors were omitted due to exact collinearity
       if (finalModel && finalModel.hasAliased) {
         const omittedTerms = finalModel.coefficients
           .filter((c) => c.aliased)
@@ -1085,25 +1091,43 @@ export default {
     }
 
     // ------------------------------------------------------------------------
-    // BLOCK F: EXCLUDED VARIABLES TABLE (HIERARCHICAL OR SELECTION MODES)
+    // BLOCK F: EXCLUDED VARIABLES TABLE (PER MODEL, WITH MINIMUM TOLERANCE)
     // ------------------------------------------------------------------------
-    if (excludedByModel.length > 0) {
-      const exclRows = [];
-      for (const grp of excludedByModel) {
-        grp.stats.forEach((st, idx) => {
+    const exclRows = [];
+    for (const s of modelSteps) {
+      if (s.excludedStats && s.excludedStats.length > 0) {
+        s.excludedStats.forEach((st, idx) => {
           exclRows.push({
-            model: idx === 0 ? grp.modelLabel : "",
+            model: idx === 0 ? String(s.stepNumber) : "",
             term: st.aliased ? `${st.term} (Collinear)` : st.term,
             betaIn: st.aliased ? null : st.betaIn,
             t: st.aliased ? null : st.t,
             p: st.aliased ? null : st.p,
             partialCorr: st.aliased ? null : st.partialCorr,
             tolerance: st.aliased ? 0 : st.tolerance,
-            vif: st.aliased ? null : st.vif
+            vif: st.aliased ? null : st.vif,
+            minTolerance: st.aliased ? 0 : st.minTolerance
           });
         });
       }
+    }
+    if (modelSteps.length === 0 && hierRes.emptyExcludedStats.length > 0) {
+      hierRes.emptyExcludedStats.forEach((st, idx) => {
+        exclRows.push({
+          model: idx === 0 ? "0" : "",
+          term: st.aliased ? `${st.term} (Collinear)` : st.term,
+          betaIn: st.aliased ? null : st.betaIn,
+          t: st.aliased ? null : st.t,
+          p: st.aliased ? null : st.p,
+          partialCorr: st.aliased ? null : st.partialCorr,
+          tolerance: st.aliased ? 0 : st.tolerance,
+          vif: st.aliased ? null : st.vif,
+          minTolerance: st.aliased ? 0 : st.minTolerance
+        });
+      });
+    }
 
+    if (exclRows.length > 0) {
       blocks.push({
         id: "tbl_excluded_variables",
         type: "table",
@@ -1116,20 +1140,20 @@ export default {
           { key: "p", label: "p", align: "right", format: "pvalue", decimals: 3 },
           { key: "partialCorr", label: "Partial r", align: "right", format: "number", decimals: 3 },
           { key: "tolerance", label: "Tolerance", align: "right", format: "number", decimals: 3 },
-          { key: "vif", label: "VIF", align: "right", format: "number", decimals: 3 }
+          { key: "vif", label: "VIF", align: "right", format: "number", decimals: 3 },
+          { key: "minTolerance", label: "Min. Tolerance", align: "right", format: "number", decimals: 3 }
         ],
         rows: exclRows,
         footnotes: [
-          `Note. Statistics computed for each excluded variable if entered individually into the corresponding model (OLS).`
+          "Note. Statistics computed for each excluded variable if entered individually into the corresponding model (exact SPSS convention)."
         ]
       });
     }
 
-    // Stop diagnostic / plot phase cleanly if final model has no active predictors
     if (!hasFinalPredictors) {
       return {
         title: "Multiple Linear Regression",
-        subtitle: `${wName ? "WLS" : "OLS"} (${methodDisplayName(entryMethod)}) | ${yName}`,
+        subtitle: `${wName ? "WLS" : "OLS"} (${seMethod}) | ${yName}`,
         meta: { nUsed: mat.nUsed, nExcluded: mat.nExcluded },
         blocks
       };
@@ -1138,59 +1162,86 @@ export default {
     const finalNotePrefix = isMultiModel ? `Final Model (Model ${modelSteps.length}). ` : "";
 
     // ------------------------------------------------------------------------
-    // BLOCK G: COLLINEARITY DIAGNOSTICS — BELSLEY-KUH-WELSCH (EXACT SPSS)
-    // ------------------------------------------------------------------------
-    if (opts.collinearityDiag) {
-      const colDiag = computeCollinearityDiagnostics(finalModel);
-      if (colDiag.valid) {
-        const cdCols = [
-          { key: "dimension", label: "Dimension", align: "right", format: "integer" },
-          { key: "eigenvalue", label: "Eigenvalue", align: "right", format: "number", decimals: 3 },
-          { key: "conditionIndex", label: "Condition Index", align: "right", format: "number", decimals: 3 },
-          ...colDiag.termNames.map((nm, idx) => ({
-            key: `vp_${idx}`,
-            label: `VP: ${nm}`,
-            align: "right",
-            format: "number",
-            decimals: 2
-          }))
-        ];
-        const cdRows = colDiag.dimensions.map((d) => {
-          const row = {
-            dimension: d.dimension,
-            eigenvalue: d.eigenvalue,
-            conditionIndex: d.conditionIndex
-          };
-          colDiag.termNames.forEach((nm, idx) => {
-            row[`vp_${idx}`] = d.proportions[nm];
-          });
-          return row;
-        });
-
-        blocks.push({
-          id: "tbl_collinearity_diag",
-          type: "table",
-          title: "Collinearity Diagnostics (Belsley-Kuh-Welsch)",
-          columns: cdCols,
-          rows: cdRows,
-          footnotes: [
-            `Note. ${finalNotePrefix}VP = Variance Proportions computed from unit-length column-scaled X'X (SPSS convention). Max Condition Index = ${colDiag.maxConditionIndex.toFixed(3)}.`
-          ]
-        });
-      } else {
-        blocks.push({
-          id: "notice_collinearity_diag",
-          type: "notice",
-          level: "info",
-          message: `Collinearity Diagnostics skipped: ${colDiag.reason}`
-        });
-      }
-    }
-
-    // ------------------------------------------------------------------------
-    // BLOCK H: COEFFICIENT COVARIANCE MATRIX (OPTIONAL)
+    // BLOCK G: COEFFICIENT CORRELATIONS (PER MODEL) & COVARIANCE MATRIX
     // ------------------------------------------------------------------------
     if (opts.covMatrix) {
+      // 1. SPSS-style Coefficient Correlations across all models (predictors only)
+      const predUnion = [];
+      const predSeen = new Set();
+      const stepPredInfo = [];
+
+      for (const s of modelSteps) {
+        const m = s.model;
+        const activePreds = [];
+        for (let pos = 0; pos < m.activeCols.length; pos++) {
+          const origCol = m.activeCols[pos];
+          if (m.includeIntercept && origCol === 0) continue;
+          const nm = m.termNames[origCol];
+          activePreds.push({ pos, name: nm });
+          if (!predSeen.has(nm)) {
+            predSeen.add(nm);
+            predUnion.push(nm);
+          }
+        }
+        if (activePreds.length > 0) {
+          stepPredInfo.push({ step: s, activePreds });
+        }
+      }
+
+      if (predUnion.length > 0) {
+        const ccCols = [];
+        if (isMultiModel) {
+          ccCols.push({ key: "model", label: "Model", align: "left", format: "text" });
+        }
+        ccCols.push(
+          { key: "term", label: "Predictor", align: "left", format: "text" },
+          ...predUnion.map((nm, idx) => ({
+            key: `p_${idx}`,
+            label: nm,
+            align: "right",
+            format: "number",
+            decimals: 3
+          }))
+        );
+
+        const ccRows = [];
+        for (const info of stepPredInfo) {
+          const m = info.step.model;
+          const posMap = new Map(info.activePreds.map((ap) => [ap.name, ap.pos]));
+          info.activePreds.forEach((apRow, rIdx) => {
+            const row = {
+              model: rIdx === 0 ? String(info.step.stepNumber) : "",
+              term: apRow.name
+            };
+            const seA = Math.sqrt(Math.max(0, m.covMatrix[apRow.pos][apRow.pos]));
+            predUnion.forEach((colName, cIdx) => {
+              const posB = posMap.get(colName);
+              if (posB === undefined) {
+                row[`p_${cIdx}`] = null;
+              } else {
+                const seB = Math.sqrt(Math.max(0, m.covMatrix[posB][posB]));
+                row[`p_${cIdx}`] = seA > 0 && seB > 0
+                  ? m.covMatrix[apRow.pos][posB] / (seA * seB)
+                  : NaN;
+              }
+            });
+            ccRows.push(row);
+          });
+        }
+
+        blocks.push({
+          id: "tbl_coef_correlations",
+          type: "table",
+          title: `Coefficient Correlations (${seMethod})`,
+          columns: ccCols,
+          rows: ccRows,
+          footnotes: [
+            `Note. Dependent variable: ${yName}. Correlations among predictor parameter estimates (SPSS BCOV convention).`
+          ]
+        });
+      }
+
+      // 2. Full Coefficient Covariance Matrix (including Intercept) for Final Model
       const activeNames = finalModel.activeTermNames;
       const covCols = [
         { key: "term", label: "Term", align: "left", format: "text" },
@@ -1215,8 +1266,88 @@ export default {
         title: `Coefficient Covariance Matrix (${seMethod})`,
         columns: covCols,
         rows: covRows,
-        footnotes: [`Note. ${finalNotePrefix}Diagonal entries represent squared standard errors (${seMethod}).`]
+        footnotes: [
+          `Note. ${finalNotePrefix}Diagonal entries represent squared standard errors (${seMethod}).`
+        ]
       });
+    }
+
+    // ------------------------------------------------------------------------
+    // BLOCK H: COLLINEARITY DIAGNOSTICS — BELSLEY-KUH-WELSCH (PER MODEL, SPSS)
+    // ------------------------------------------------------------------------
+    if (opts.collinearityDiag) {
+      const cdResults = [];
+      const unionTerms = [];
+      const termSeen = new Set();
+
+      for (const s of modelSteps) {
+        const cd = computeCollinearityDiagnostics(s.model);
+        if (cd.valid) {
+          cdResults.push({ stepNumber: s.stepNumber, cd });
+          for (const nm of cd.termNames) {
+            if (!termSeen.has(nm)) {
+              termSeen.add(nm);
+              unionTerms.push(nm);
+            }
+          }
+        }
+      }
+
+      if (cdResults.length > 0) {
+        const cdCols = [];
+        if (isMultiModel) {
+          cdCols.push({ key: "model", label: "Model", align: "left", format: "text" });
+        }
+        cdCols.push(
+          { key: "dimension", label: "Dimension", align: "right", format: "integer" },
+          { key: "eigenvalue", label: "Eigenvalue", align: "right", format: "number", decimals: 3 },
+          { key: "conditionIndex", label: "Condition Index", align: "right", format: "number", decimals: 3 },
+          ...unionTerms.map((nm, idx) => ({
+            key: `vp_${idx}`,
+            label: `VP: ${nm}`,
+            align: "right",
+            format: "number",
+            decimals: 2
+          }))
+        );
+
+        const cdRows = [];
+        for (const item of cdResults) {
+          item.cd.dimensions.forEach((d, dIdx) => {
+            const row = {
+              model: dIdx === 0 ? String(item.stepNumber) : "",
+              dimension: d.dimension,
+              eigenvalue: d.eigenvalue,
+              conditionIndex: d.conditionIndex
+            };
+            unionTerms.forEach((nm, idx) => {
+              row[`vp_${idx}`] = Object.prototype.hasOwnProperty.call(d.proportions, nm)
+                ? d.proportions[nm]
+                : null;
+            });
+            cdRows.push(row);
+          });
+        }
+
+        const lastCD = cdResults[cdResults.length - 1].cd;
+        blocks.push({
+          id: "tbl_collinearity_diag",
+          type: "table",
+          title: "Collinearity Diagnostics (Belsley-Kuh-Welsch)",
+          columns: cdCols,
+          rows: cdRows,
+          footnotes: [
+            `Note. VP = Variance Proportions computed from unit-length column-scaled X'X (exact SPSS convention). Final Model Max Condition Index = ${lastCD.maxConditionIndex.toFixed(3)}.`
+          ]
+        });
+      } else {
+        blocks.push({
+          id: "notice_collinearity_diag",
+          type: "notice",
+          level: "info",
+          message: "Collinearity Diagnostics skipped: requires at least 2 active model terms."
+        });
+      }
     }
 
     // ------------------------------------------------------------------------
@@ -1580,7 +1711,7 @@ export default {
     }
 
     // ------------------------------------------------------------------------
-    // BLOCK K: RESIDUALS STATISTICS & CASEWISE DIAGNOSTICS
+    // BLOCK K: RESIDUALS STATISTICS & CASEWISE DIAGNOSTICS (EXACT SPSS PARITY)
     // ------------------------------------------------------------------------
     const outlierCutoff = Number.isFinite(Number(opts.outlierThreshold))
       ? Number(opts.outlierThreshold)
@@ -1593,6 +1724,10 @@ export default {
       });
 
       if (opts.residualsStats) {
+        const resStatNotes = [`Note. ${finalNotePrefix}Dependent variable: ${yName}.`];
+        if (finalModel.isWLS) {
+          resStatNotes.push("Under WLS, ZPRED and ZRESID are omitted (N = 0) in accordance with SPSS convention.");
+        }
         blocks.push({
           id: "tbl_residuals_stats",
           type: "table",
@@ -1606,7 +1741,7 @@ export default {
             { key: "n", label: "N", align: "right", format: "integer" }
           ],
           rows: resDiag.summaryRows,
-          footnotes: [`Note. ${finalNotePrefix}Dependent variable: ${yName}.`]
+          footnotes: resStatNotes
         });
       }
 
@@ -1615,21 +1750,22 @@ export default {
         const mahalCutTxt = Number.isFinite(cw.mahalanobisCutoff)
           ? cw.mahalanobisCutoff.toFixed(3)
           : "—";
+        const flagMetric = finalModel.isWLS ? "SRESID" : "Std. Residual";
 
         if (cw.flaggedCases.length > 0) {
           blocks.push({
             id: "tbl_casewise",
             type: "table",
-            title: `Casewise Diagnostics (|Std. Residual| > ${cw.threshold.toFixed(1)})`,
+            title: `Casewise Diagnostics (|${flagMetric}| > ${cw.threshold.toFixed(1)})`,
             columns: [
               { key: "caseNumber", label: "Case #", align: "right", format: "integer" },
               { key: "observed", label: yName, align: "right", format: "number", decimals: 3 },
               { key: "predicted", label: "Predicted", align: "right", format: "number", decimals: 3 },
               { key: "residual", label: "Residual", align: "right", format: "number", decimals: 3 },
-              { key: "zResid", label: "ZRESID", align: "right", format: "number", decimals: 3 },
+              { key: "zResid", label: finalModel.isWLS ? "SRESID" : "ZRESID", align: "right", format: "number", decimals: 3 },
               { key: "sdResid", label: "SDRESID", align: "right", format: "number", decimals: 3 },
               { key: "mahalanobis", label: "Mahalanobis", align: "right", format: "number", decimals: 3 },
-              { key: "leverage", label: "Leverage (h)", align: "right", format: "number", decimals: 3 },
+              { key: "leverage", label: "Centered Lev.", align: "right", format: "number", decimals: 3 },
               { key: "cooksD", label: "Cook's D", align: "right", format: "number", decimals: 3 },
               { key: "dffits", label: "DFFITS", align: "right", format: "number", decimals: 3 }
             ],
@@ -1643,7 +1779,7 @@ export default {
             id: "notice_casewise",
             type: "notice",
             level: "info",
-            message: `Casewise Diagnostics: No observations exceeded |Std. Residual| > ${cw.threshold.toFixed(1)} (Max Cook's D = ${cw.maxCooksD.toFixed(3)}, D > 4/n: ${cw.highCooksCount}; Max Leverage = ${cw.maxLeverage.toFixed(3)}, h > 2p/n: ${cw.highLeverageCount}; Max Mahalanobis = ${cw.maxMahalanobis.toFixed(3)}, D² > ${mahalCutTxt}: ${cw.highMahalanobisCount}).`
+            message: `Casewise Diagnostics: No observations exceeded |${flagMetric}| > ${cw.threshold.toFixed(1)} (Max Cook's D = ${cw.maxCooksD.toFixed(3)}, D > 4/n: ${cw.highCooksCount}; Max Centered Leverage = ${cw.maxLeverage.toFixed(3)}, h > 2p/n: ${cw.highLeverageCount}; Max Mahalanobis = ${cw.maxMahalanobis.toFixed(3)}, D² > ${mahalCutTxt}: ${cw.highMahalanobisCount}).`
           });
         }
       }
@@ -1756,13 +1892,16 @@ export default {
       });
     }
 
+    const blockTag = blocksConfig.length > 1
+      ? `${blocksConfig.length} Blocks`
+      : methodDisplayName(blocksConfig[0]?.method || "enter");
     const predSummary = finalModel.xNames.length <= 4
       ? finalModel.xNames.join(" + ")
       : `${finalModel.xNames.slice(0, 3).join(" + ")} + … (${finalModel.xNames.length} predictors)`;
 
     return {
       title: "Multiple Linear Regression",
-      subtitle: `${finalModel.isWLS ? "WLS" : "OLS"} (${seMethod}, ${methodDisplayName(entryMethod)}) | ${yName} ~ ${predSummary}${includeIntercept ? "" : " (No Intercept)"}`,
+      subtitle: `${finalModel.isWLS ? "WLS" : "OLS"} (${seMethod}, ${blockTag}) | ${yName} ~ ${predSummary}${includeIntercept ? "" : " (No Intercept)"}`,
       meta: {
         nUsed: mat.nUsed,
         nExcluded: mat.nExcluded
