@@ -1,7 +1,8 @@
 /**
  * linearCore.js — Shared Linear Regression Core Engine
- * Supports OLS / WLS, Robust SE (HC0–HC4, HAC Newey-West), Hierarchical Model Comparison,
- * Variable Selection (Forward / Backward / Stepwise), Excluded Variables, and Forecasting.
+ * Supports OLS / WLS, Robust SE (HC0–HC4, HAC Newey-West), Multi-Block Hierarchical
+ * Regression (Enter / Stepwise / Remove / Backward / Forward), Exact SPSS Excluded
+ * Variables (with Minimum Tolerance), Weighted Descriptives/Correlations, and Forecasting.
  * Zero DOM dependencies; uses SAT core math utilities exclusively.
  */
 
@@ -24,10 +25,6 @@ import {
  * 1. RANK-REVEALING HOUSEHOLDER QR (WITH COLUMN PIVOTING)
  * ========================================================================== */
 
-/**
- * Computes a column-pivoted Householder QR decomposition of an n x k matrix A
- * and solves min ||A * beta - b||_2 cleanly even under rank deficiency.
- */
 export function qrSolveRankRevealing(A, b, tolFactor = 1e-11) {
   const n = A.length;
   const k = A[0].length;
@@ -308,7 +305,7 @@ export function computeCovarianceMatrix({
 }
 
 /* ============================================================================
- * 3. MAIN LINEAR REGRESSION FITTER (OLS & WLS)
+ * 3. MAIN LINEAR REGRESSION FITTER (OLS & WLS — EXACT SPSS PARITY)
  * ========================================================================== */
 
 export function fitLinearModel({
@@ -375,19 +372,19 @@ export function fitLinearModel({
   for (let i = 0; i < n; i++) yMeanW += w[i] * y[i];
   yMeanW /= sumW;
 
-  let yPredMeanW = 0;
+  let yPredSumUnw = 0;
   for (let i = 0; i < n; i++) {
     let pred = 0;
     for (let j = 0; j < k; j++) pred += X[i][j] * qr.beta[j];
     yPred[i] = pred;
-    yPredMeanW += w[i] * pred;
+    yPredSumUnw += pred;
     const e = y[i] - pred;
     residuals[i] = e;
     const ewi = sqrtW[i] * e;
     ew[i] = ewi;
     sse += ewi * ewi;
   }
-  yPredMeanW /= sumW;
+  const yPredMeanUnw = yPredSumUnw / n;
 
   let sst = 0;
   if (includeIntercept) {
@@ -604,28 +601,41 @@ export function fitLinearModel({
 
   const meanVif = countVif > 0 ? sumVif / countVif : NaN;
 
-  // Residual & Influence Vectors (Exact SPSS / JASP / R definitions)
-  let ssPredW = 0;
+  // Residual & Influence Vectors (Exact SPSS / JASP / R parity for both OLS and WLS)
+  let ssPredUnw = 0;
   for (let i = 0; i < n; i++) {
-    const dp = yPred[i] - yPredMeanW;
-    ssPredW += w[i] * dp * dp;
+    const dp = yPred[i] - yPredMeanUnw;
+    ssPredUnw += dp * dp;
   }
-  const sdPred = n > 1 ? Math.sqrt(ssPredW / (n - 1)) : NaN;
+  const sdPredUnw = n > 1 ? Math.sqrt(ssPredUnw / (n - 1)) : NaN;
 
   const zPred = new Array(n);
+  const sePred = new Array(n);
+  const adjPred = new Array(n);
+  const deletedResid = new Array(n);
   const zResid = new Array(n);
   const sResid = new Array(n);
   const sdResid = new Array(n);
+  const centeredLeverage = new Array(n);
   const mahalanobis = new Array(n);
   const cooksD = new Array(n);
   const dffits = new Array(n);
-  const wScaleFactor = sumW > 0 ? n / sumW : 1;
 
   for (let i = 0; i < n; i++) {
     const hi = qr.hatDiag[i];
     const oneMinusH = Math.max(1e-12, 1 - hi);
 
-    zPred[i] = sdPred > 0 ? (yPred[i] - yPredMeanW) / sdPred : 0;
+    // Unweighted ZPRED always has exact mean = 0, SD = 1 (safe for both OLS and WLS plots)
+    zPred[i] = sdPredUnw > 0 ? (yPred[i] - yPredMeanUnw) / sdPredUnw : 0;
+
+    // Exact SPSS Standard Error of Predicted Value: SE(yHat_i) = SEE * sqrt(h_i / w_i)
+    sePred[i] = Number.isFinite(see) && w[i] > 0 ? see * Math.sqrt(hi / w[i]) : NaN;
+
+    // Exact SPSS Deleted Residual & Adjusted Predicted Value
+    const dRes = residuals[i] / oneMinusH;
+    deletedResid[i] = dRes;
+    adjPred[i] = y[i] - dRes;
+
     zResid[i] = see > 0 ? ew[i] / see : 0;
 
     const sr = see > 0 ? ew[i] / (see * Math.sqrt(oneMinusH)) : 0;
@@ -638,12 +648,15 @@ export function fitLinearModel({
       sdResid[i] = sr;
     }
 
-    // SPSS Mahalanobis Distance: (n - 1) * (h_i - 1/n) with intercept; n * h_i without intercept
-    const wNorm = w[i] * wScaleFactor;
-    const hUnscaled = wNorm > 1e-15 ? hi / wNorm : hi;
-    mahalanobis[i] = includeIntercept
-      ? Math.max(0, (n - 1) * (hUnscaled - 1 / n))
-      : Math.max(0, n * hUnscaled);
+    // Exact SPSS Centered Leverage & Mahalanobis Distance for BOTH OLS and WLS:
+    // With intercept: h_centered_i = h_i - w_i / sumW  (equals h_i - 1/n under OLS)
+    //                 Mahalanobis_i = (n - 1) * h_centered_i
+    // Without intercept: h_centered_i = h_i, Mahalanobis_i = n * h_i
+    const hCent = includeIntercept
+      ? Math.max(0, hi - w[i] / sumW)
+      : Math.max(0, hi);
+    centeredLeverage[i] = hCent;
+    mahalanobis[i] = includeIntercept ? (n - 1) * hCent : n * hCent;
 
     cooksD[i] = p > 0 ? ((sr * sr) / p) * (hi / oneMinusH) : 0;
     dffits[i] = sdResid[i] * Math.sqrt(hi / oneMinusH);
@@ -705,12 +718,16 @@ export function fitLinearModel({
     diagnostics: {
       yPred,
       zPred,
+      sePred,
+      adjPred,
       residuals,
+      deletedResid,
       weightedResiduals: ew,
       zResid,
       sResid,
       sdResid,
       leverage: qr.hatDiag,
+      centeredLeverage,
       mahalanobis,
       cooksD,
       dffits
@@ -719,13 +736,9 @@ export function fitLinearModel({
 }
 
 /* ============================================================================
- * 4. HIERARCHICAL MODEL COMPARISON (R² CHANGE & F-CHANGE) & VARIABLE SELECTION
+ * 4. HIERARCHICAL MODEL COMPARISON, EXCLUDED VARIABLES & MULTI-BLOCK ENGINE
  * ========================================================================== */
 
-/**
- * Computes SPSS/JASP sequential Model Change statistics (ΔR², F-Change, df1, df2, p)
- * between nested models `prevModel` and `currModel` (handles baseline, addition, and removal).
- */
 export function computeModelComparison(prevModel, currModel) {
   if (!prevModel) {
     return {
@@ -741,7 +754,6 @@ export function computeModelComparison(prevModel, currModel) {
   const rankDiff = currModel.rank - prevModel.rank;
 
   if (rankDiff > 0) {
-    // Predictors added
     const df1 = rankDiff;
     const df2 = currModel.dfRes;
     const sseDiff = Math.max(0, prevModel.summary.sse - currModel.summary.sse);
@@ -753,7 +765,6 @@ export function computeModelComparison(prevModel, currModel) {
   }
 
   if (rankDiff < 0) {
-    // Predictors removed (Backward / Stepwise removal)
     const df1 = -rankDiff;
     const df2 = prevModel.dfRes;
     const sseDiff = Math.max(0, currModel.summary.sse - prevModel.summary.sse);
@@ -768,8 +779,8 @@ export function computeModelComparison(prevModel, currModel) {
 }
 
 /**
- * Computes SPSS-style Excluded Variables statistics (Beta In, t, p, Partial r, Tolerance, VIF)
- * for each predictor index in `excludedIndices` if added individually to `activeIndices`.
+ * Computes exact SPSS Excluded Variables statistics (Beta In, t, p, Partial r,
+ * Tolerance, VIF, and Minimum Tolerance across all active + candidate terms).
  */
 export function computeExcludedVariables({
   y,
@@ -793,8 +804,24 @@ export function computeExcludedVariables({
       includeIntercept,
       seMethod: "OLS"
     });
+
     const coefIdx = includeIntercept ? testIndices.length : testIndices.length - 1;
     const c = testModel.coefficients[coefIdx];
+
+    // Exact SPSS Minimum Tolerance = min tolerance across all predictors in active U {cand}
+    let minTol = Infinity;
+    for (const tc of testModel.coefficients) {
+      if (tc.isIntercept) continue;
+      if (tc.aliased) {
+        minTol = 0;
+        break;
+      }
+      if (Number.isFinite(tc.tolerance) && tc.tolerance < minTol) {
+        minTol = tc.tolerance;
+      }
+    }
+    if (!Number.isFinite(minTol) || minTol === Infinity) minTol = NaN;
+
     results.push({
       index: candIdx,
       term: allXNames[candIdx],
@@ -804,15 +831,292 @@ export function computeExcludedVariables({
       p: c.p,
       partialCorr: c.partialCorr,
       tolerance: c.tolerance,
-      vif: c.vif
+      vif: c.vif,
+      minTolerance: minTol
     });
   }
   return results;
 }
 
 /**
- * Runs SPSS/JASP-style Forward, Backward, or Stepwise variable selection using
- * OLS partial F / t-test entry & removal criteria, keeping `lockedIndices` (Block 1) fixed.
+ * Executes SPSS-parity Multi-Block Hierarchical Regression (up to N blocks),
+ * where each block specifies its own list of predictor indices and its own method:
+ * "enter" | "stepwise" | "remove" | "backward" | "forward".
+ */
+export function runHierarchicalBlocks({
+  y,
+  allXcols,
+  allXNames,
+  yName,
+  blocksConfig = [],
+  pEnter = 0.05,
+  pRemove = 0.10,
+  minTolCutoff = 1e-4,
+  weights = null,
+  includeIntercept = true,
+  seMethod = "OLS",
+  hacLag = null,
+  ciLevel = 95
+}) {
+  const allIndices = allXNames.map((_, i) => i);
+  const steps = [];
+  const notices = [];
+  let active = [];
+  let prevModel = null;
+
+  const fitWithIndices = (indices, useFinalSE = true) =>
+    fitLinearModel({
+      y,
+      Xcols: indices.map((idx) => allXcols[idx]),
+      xNames: indices.map((idx) => allXNames[idx]),
+      yName,
+      weights,
+      includeIntercept,
+      seMethod: useFinalSE ? seMethod : "OLS",
+      hacLag: useFinalSE ? hacLag : null,
+      ciLevel
+    });
+
+  const recordStep = ({ blockNumber, enteredNames = [], removedNames = [], methodLabel }) => {
+    // Guard: if 0 active predictors and no intercept, cannot fit
+    if (active.length === 0 && !includeIntercept) {
+      notices.push(`Block ${blockNumber}: Removal skipped because a no-intercept model requires at least one predictor.`);
+      return false;
+    }
+
+    const model = fitWithIndices(active, true);
+    const comparison = computeModelComparison(prevModel, model);
+    const activeSet = new Set(active);
+    const exclIndices = allIndices.filter((idx) => !activeSet.has(idx));
+    const excludedStats = exclIndices.length > 0
+      ? computeExcludedVariables({
+          y,
+          allXcols,
+          allXNames,
+          yName,
+          activeIndices: active,
+          excludedIndices: exclIndices,
+          weights,
+          includeIntercept
+        })
+      : [];
+
+    steps.push({
+      stepNumber: steps.length + 1,
+      blockNumber,
+      enteredNames: enteredNames.slice(),
+      removedNames: removedNames.slice(),
+      methodLabel,
+      activeIndices: active.slice(),
+      model,
+      comparison,
+      excludedStats
+    });
+    prevModel = model;
+    return true;
+  };
+
+  for (const blk of blocksConfig) {
+    const blkNum = blk.blockNumber;
+    const method = blk.method || "enter";
+    const blkIndices = Array.isArray(blk.indices) ? blk.indices : [];
+    if (blkIndices.length === 0) continue;
+
+    if (method === "enter") {
+      const activeSet = new Set(active);
+      const toAdd = blkIndices.filter((idx) => !activeSet.has(idx));
+      if (toAdd.length === 0) {
+        notices.push(`Block ${blkNum} (Enter): All assigned variables are already in the model.`);
+        continue;
+      }
+      active = [...active, ...toAdd];
+      recordStep({
+        blockNumber: blkNum,
+        enteredNames: toAdd.map((idx) => allXNames[idx]),
+        methodLabel: `Block ${blkNum}: Enter`
+      });
+    } else if (method === "remove") {
+      const remSet = new Set(blkIndices);
+      const toRemove = active.filter((idx) => remSet.has(idx));
+      if (toRemove.length === 0) {
+        notices.push(`Block ${blkNum} (Remove): None of the specified variables were active in the model.`);
+        continue;
+      }
+      const nextActive = active.filter((idx) => !remSet.has(idx));
+      if (nextActive.length === 0 && !includeIntercept) {
+        notices.push(`Block ${blkNum} (Remove): Cannot remove all predictors from a no-intercept model.`);
+        continue;
+      }
+      active = nextActive;
+      recordStep({
+        blockNumber: blkNum,
+        removedNames: toRemove.map((idx) => allXNames[idx]),
+        methodLabel: `Block ${blkNum}: Remove`
+      });
+    } else if (method === "forward" || method === "stepwise") {
+      const blkSet = new Set(blkIndices);
+      const maxIter = Math.max(10, blkIndices.length * 3 + 5);
+      let blockMadeChange = false;
+
+      for (let iter = 0; iter < maxIter; iter++) {
+        const activeSet = new Set(active);
+        const candidates = blkIndices.filter((idx) => !activeSet.has(idx));
+        if (candidates.length === 0) break;
+
+        const evals = computeExcludedVariables({
+          y,
+          allXcols,
+          allXNames,
+          yName,
+          activeIndices: active,
+          excludedIndices: candidates,
+          weights,
+          includeIntercept
+        }).filter(
+          (e) =>
+            !e.aliased &&
+            Number.isFinite(e.p) &&
+            Number.isFinite(e.minTolerance) &&
+            e.minTolerance >= minTolCutoff
+        );
+
+        if (evals.length === 0) break;
+        evals.sort((a, b) => a.p - b.p || Math.abs(b.t) - Math.abs(a.t));
+        const best = evals[0];
+
+        if (best.p <= pEnter) {
+          active = [...active, best.index];
+          blockMadeChange = true;
+          recordStep({
+            blockNumber: blkNum,
+            enteredNames: [best.term],
+            methodLabel: method === "stepwise"
+              ? `Block ${blkNum}: Stepwise (PIN ≤ ${pEnter}, POUT ≥ ${pRemove})`
+              : `Block ${blkNum}: Forward (PIN ≤ ${pEnter})`
+          });
+        } else {
+          break;
+        }
+
+        // Stepwise backward pruning (only among variables belonging to this block, matching SPSS)
+        if (method === "stepwise") {
+          let pruned = true;
+          while (pruned) {
+            pruned = false;
+            const curOLS = fitWithIndices(active, false);
+            let worstPos = -1;
+            let worstP = -1;
+
+            for (let pos = 0; pos < active.length; pos++) {
+              const origIdx = active[pos];
+              if (!blkSet.has(origIdx)) continue;
+              const cIdx = includeIntercept ? pos + 1 : pos;
+              const c = curOLS.coefficients[cIdx];
+              const pVal = c.aliased || !Number.isFinite(c.p) ? 1.0 : c.p;
+              if (pVal > worstP) {
+                worstP = pVal;
+                worstPos = pos;
+              }
+            }
+
+            if (worstPos !== -1 && worstP >= pRemove) {
+              if (active.length === 1 && !includeIntercept) break;
+              const removedIdx = active[worstPos];
+              active = active.filter((_, pIdx) => pIdx !== worstPos);
+              recordStep({
+                blockNumber: blkNum,
+                removedNames: [allXNames[removedIdx]],
+                methodLabel: `Block ${blkNum}: Stepwise (Removed, POUT ≥ ${pRemove})`
+              });
+              pruned = true;
+            }
+          }
+        }
+      }
+
+      if (!blockMadeChange) {
+        notices.push(`Block ${blkNum} (${method === "stepwise" ? "Stepwise" : "Forward"}): No candidate variable met the entry criterion (p ≤ ${pEnter}).`);
+      }
+    } else if (method === "backward") {
+      const blkSet = new Set(blkIndices);
+      const activeSet = new Set(active);
+      const toAdd = blkIndices.filter((idx) => !activeSet.has(idx));
+
+      // SPSS Backward: enter any not-yet-active variables in this block first
+      if (toAdd.length > 0) {
+        active = [...active, ...toAdd];
+        recordStep({
+          blockNumber: blkNum,
+          enteredNames: toAdd.map((idx) => allXNames[idx]),
+          methodLabel: `Block ${blkNum}: Enter (Backward Initial)`
+        });
+      }
+
+      const maxIter = Math.max(10, blkIndices.length + 2);
+      for (let iter = 0; iter < maxIter; iter++) {
+        const removable = active.filter((idx) => blkSet.has(idx));
+        if (removable.length === 0) break;
+        if (active.length <= 1 && !includeIntercept) break;
+
+        const curOLS = fitWithIndices(active, false);
+        let worstPos = -1;
+        let worstP = -1;
+
+        for (let pos = 0; pos < active.length; pos++) {
+          const origIdx = active[pos];
+          if (!blkSet.has(origIdx)) continue;
+          const cIdx = includeIntercept ? pos + 1 : pos;
+          const c = curOLS.coefficients[cIdx];
+          const pVal = c.aliased || !Number.isFinite(c.p) ? 1.0 : c.p;
+          if (pVal > worstP) {
+            worstP = pVal;
+            worstPos = pos;
+          }
+        }
+
+        if (worstPos !== -1 && worstP >= pRemove) {
+          const removedIdx = active[worstPos];
+          active = active.filter((_, pIdx) => pIdx !== worstPos);
+          recordStep({
+            blockNumber: blkNum,
+            removedNames: [allXNames[removedIdx]],
+            methodLabel: `Block ${blkNum}: Backward (POUT ≥ ${pRemove})`
+          });
+          if (active.length === 0) break;
+        } else {
+          break;
+        }
+      }
+    }
+  }
+
+  // If no step succeeded at all (e.g., Block 1 Forward/Stepwise entered nothing), compute Model 0 excluded table
+  let emptyExcludedStats = [];
+  if (steps.length === 0) {
+    emptyExcludedStats = computeExcludedVariables({
+      y,
+      allXcols,
+      allXNames,
+      yName,
+      activeIndices: [],
+      excludedIndices: allIndices,
+      weights,
+      includeIntercept
+    });
+  }
+
+  return {
+    steps,
+    notices,
+    emptySelection: steps.length === 0 || active.length === 0,
+    finalActiveIndices: active,
+    finalModel: steps.length > 0 ? steps[steps.length - 1].model : null,
+    emptyExcludedStats
+  };
+}
+
+/**
+ * Legacy wrapper retained for backward compatibility.
  */
 export function runVariableSelection({
   y,
@@ -830,202 +1134,76 @@ export function runVariableSelection({
   hacLag = null,
   ciLevel = 95
 }) {
-  const lockedSet = new Set(lockedIndices);
-  const steps = [];
-
-  const fitWithIndices = (indices, useFinalSE = true) =>
-    fitLinearModel({
-      y,
-      Xcols: indices.map((idx) => allXcols[idx]),
-      xNames: indices.map((idx) => allXNames[idx]),
-      yName,
-      weights,
-      includeIntercept,
-      seMethod: useFinalSE ? seMethod : "OLS",
-      hacLag: useFinalSE ? hacLag : null,
-      ciLevel
-    });
-
-  let active = method === "backward"
-    ? [...lockedIndices, ...candidateIndices]
-    : [...lockedIndices];
-
-  const getExcluded = () => {
-    const actSet = new Set(active);
-    return candidateIndices.filter((idx) => !actSet.has(idx));
-  };
-
-  let prevModel = null;
-  const recordStep = (action, changedVar) => {
-    const model = fitWithIndices(active, true);
-    const comparison = computeModelComparison(prevModel, model);
-    steps.push({
-      stepNumber: steps.length + 1,
-      action,
-      changedVar,
-      activeIndices: active.slice(),
-      model,
-      comparison
-    });
-    prevModel = model;
-  };
-
-  // Initial baseline step if locked variables exist (Forward/Stepwise) or full model (Backward)
-  if (method === "backward") {
-    recordStep("Initial Full Model", "All predictors");
-  } else if (lockedIndices.length > 0) {
-    recordStep("Block 1 (Forced Entry)", lockedIndices.map((i) => allXNames[i]).join(", "));
+  const blocksConfig = [];
+  if (lockedIndices.length > 0) {
+    blocksConfig.push({ blockNumber: 1, method: "enter", indices: lockedIndices });
+    blocksConfig.push({ blockNumber: 2, method, indices: candidateIndices });
+  } else {
+    blocksConfig.push({ blockNumber: 1, method, indices: candidateIndices });
   }
-
-  const maxIter = Math.max(10, candidateIndices.length * 3 + 5);
-
-  if (method === "forward" || method === "stepwise") {
-    for (let iter = 0; iter < maxIter; iter++) {
-      const excluded = getExcluded();
-      if (excluded.length === 0) break;
-
-      const evals = computeExcludedVariables({
-        y,
-        allXcols,
-        allXNames,
-        yName,
-        activeIndices: active,
-        excludedIndices: excluded,
-        weights,
-        includeIntercept
-      }).filter((e) => !e.aliased && Number.isFinite(e.p));
-
-      if (evals.length === 0) break;
-      evals.sort((a, b) => a.p - b.p || Math.abs(b.t) - Math.abs(a.t));
-      const best = evals[0];
-
-      if (best.p <= pEnter) {
-        active.push(best.index);
-        recordStep("Entered", best.term);
-      } else {
-        break;
-      }
-
-      // Stepwise backward pruning pass
-      if (method === "stepwise") {
-        let pruned = true;
-        while (pruned) {
-          pruned = false;
-          const curOLS = fitWithIndices(active, false);
-          let worstPos = -1;
-          let worstP = -1;
-
-          for (let pos = 0; pos < active.length; pos++) {
-            const origIdx = active[pos];
-            if (lockedSet.has(origIdx)) continue;
-            const cIdx = includeIntercept ? pos + 1 : pos;
-            const c = curOLS.coefficients[cIdx];
-            const pVal = c.aliased || !Number.isFinite(c.p) ? 1.0 : c.p;
-            if (pVal > worstP) {
-              worstP = pVal;
-              worstPos = pos;
-            }
-          }
-
-          if (worstPos !== -1 && worstP >= pRemove && active.length > 1) {
-            const removedIdx = active[worstPos];
-            active.splice(worstPos, 1);
-            recordStep("Removed", allXNames[removedIdx]);
-            pruned = true;
-          }
-        }
-      }
-    }
-  } else if (method === "backward") {
-    for (let iter = 0; iter < maxIter; iter++) {
-      const removableCount = active.filter((idx) => !lockedSet.has(idx)).length;
-      if (removableCount === 0) break;
-      if (active.length <= 1 && !includeIntercept) break;
-
-      const curOLS = fitWithIndices(active, false);
-      let worstPos = -1;
-      let worstP = -1;
-
-      for (let pos = 0; pos < active.length; pos++) {
-        const origIdx = active[pos];
-        if (lockedSet.has(origIdx)) continue;
-        const cIdx = includeIntercept ? pos + 1 : pos;
-        const c = curOLS.coefficients[cIdx];
-        const pVal = c.aliased || !Number.isFinite(c.p) ? 1.0 : c.p;
-        if (pVal > worstP) {
-          worstP = pVal;
-          worstPos = pos;
-        }
-      }
-
-      if (worstPos !== -1 && worstP >= pRemove) {
-        // Prevent empty model if no intercept; allow intercept-only stop notice if 0 predictors left
-        if (active.length === 1 && lockedIndices.length === 0) {
-          const removedIdx = active[worstPos];
-          active.splice(worstPos, 1);
-          recordStep("Removed", allXNames[removedIdx]);
-          break;
-        }
-        const removedIdx = active[worstPos];
-        active.splice(worstPos, 1);
-        recordStep("Removed", allXNames[removedIdx]);
-      } else {
-        break;
-      }
-    }
-  }
-
-  const finalExcluded = getExcluded();
-  const finalExcludedStats = finalExcluded.length > 0
-    ? computeExcludedVariables({
-        y,
-        allXcols,
-        allXNames,
-        yName,
-        activeIndices: active,
-        excludedIndices: finalExcluded,
-        weights,
-        includeIntercept
-      })
-    : [];
-
+  const res = runHierarchicalBlocks({
+    y,
+    allXcols,
+    allXNames,
+    yName,
+    blocksConfig,
+    pEnter,
+    pRemove,
+    weights,
+    includeIntercept,
+    seMethod,
+    hacLag,
+    ciLevel
+  });
   return {
     method,
     pEnter,
     pRemove,
-    steps,
-    emptySelection: steps.length === 0 || active.length === 0,
-    finalActiveIndices: active,
-    finalModel: steps.length > 0 ? steps[steps.length - 1].model : null,
-    finalExcludedStats
+    steps: res.steps,
+    emptySelection: res.emptySelection,
+    finalActiveIndices: res.finalActiveIndices,
+    finalModel: res.finalModel,
+    finalExcludedStats: res.steps.length > 0
+      ? res.steps[res.steps.length - 1].excludedStats
+      : res.emptyExcludedStats
   };
 }
 
 /* ============================================================================
- * 5. DESCRIPTIVES & PEARSON CORRELATION MATRIX
+ * 5. DESCRIPTIVES & PEARSON CORRELATION MATRIX (SUPPORTS SPSS WLS WEIGHTS)
  * ========================================================================== */
 
-export function computeDescriptivesAndCorrelations(varNames, columns) {
+/**
+ * Computes descriptives (N, Mean, SD, SE, Min, Max) and Pearson correlation matrix.
+ * When `weights` is provided (WLS), computes exact SPSS WLS weighted Mean,
+ * weighted SD = sqrt(sum(w_i * (x_i - mean_w)^2) / (N - 1)), and weighted Pearson r.
+ */
+export function computeDescriptivesAndCorrelations(varNames, columns, weights = null) {
   const m = varNames.length;
   const n = columns[0].length;
-  const stats = [];
+  const isWLS = Array.isArray(weights) && weights.length === n;
+  const w = isWLS ? weights : new Array(n).fill(1);
 
+  let sumW = 0;
+  for (let i = 0; i < n; i++) sumW += w[i];
+
+  const stats = [];
   for (let j = 0; j < m; j++) {
     const col = columns[j];
-    let sum = 0;
+    let wSum = 0;
     let min = Infinity;
     let max = -Infinity;
     for (let i = 0; i < n; i++) {
       const v = col[i];
-      sum += v;
+      wSum += w[i] * v;
       if (v < min) min = v;
       if (v > max) max = v;
     }
-    const mean = sum / n;
+    const mean = wSum / sumW;
     let ss = 0;
     for (let i = 0; i < n; i++) {
       const d = col[i] - mean;
-      ss += d * d;
+      ss += w[i] * d * d;
     }
     const sd = n > 1 ? Math.sqrt(ss / (n - 1)) : NaN;
     const se = n > 0 && Number.isFinite(sd) ? sd / Math.sqrt(n) : NaN;
@@ -1043,7 +1221,7 @@ export function computeDescriptivesAndCorrelations(varNames, columns) {
       const ma = stats[a].mean;
       const mb = stats[b].mean;
       let sxy = 0;
-      for (let i = 0; i < n; i++) sxy += (ca[i] - ma) * (cb[i] - mb);
+      for (let i = 0; i < n; i++) sxy += w[i] * (ca[i] - ma) * (cb[i] - mb);
       const denom = Math.sqrt(stats[a].ss * stats[b].ss);
       const r = denom > 0 ? Math.max(-1, Math.min(1, sxy / denom)) : NaN;
       corrR[a][b] = r;
@@ -1063,7 +1241,7 @@ export function computeDescriptivesAndCorrelations(varNames, columns) {
     }
   }
 
-  return { stats, corrR, corrP };
+  return { stats, corrR, corrP, isWLS };
 }
 
 /* ============================================================================
