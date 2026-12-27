@@ -35,7 +35,7 @@ export const RIBBON_CATEGORIES = [
     icon: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="3" y1="20" x2="21" y2="4"/><circle cx="7" cy="14" r="1.5" fill="currentColor"/><circle cx="12" cy="13" r="1.5" fill="currentColor"/><circle cx="16" cy="7" r="1.5" fill="currentColor"/></svg>`,
     modules: [
       { id: "simple-linear-regression", name: "Simple Linear Regression", group: "Linear & IV", engine: "js-sync", status: "ready", path: "../modules/regression/simpleLinear.js" },
-      { id: "multiple-linear-regression", name: "Multiple Linear Regression", group: "Linear & IV", engine: "js-sync", status: "planned", path: "../modules/regression/multipleLinear.js" },
+      { id: "multiple-linear-regression", name: "Multiple Linear Regression", group: "Linear & IV", engine: "js-sync", status: "ready", path: "../modules/regression/multipleLinear.js" },
       { id: "curve-estimation", name: "Curve Estimation", group: "Linear & IV", engine: "js-sync", status: "planned", path: "../modules/regression/curveEstimation.js" },
       { id: "tsls-2sls", name: "Two-Stage Least Squares (2SLS)", group: "Linear & IV", engine: "js-sync", status: "planned", path: "../modules/regression/tsls2sls.js" },
 
