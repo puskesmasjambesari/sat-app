@@ -123,8 +123,8 @@ Seluruh kategori Ribbon berstatus *disabled* sebelum dataset dimuat, kecuali kat
 | | Paired T-Test & Wilcoxon (`paired-t-wilcoxon`) | `hypothesis/pairedTWilcoxon.js` | `js-sync` | `ready` |
 | | ANOVA, MANOVA, ANCOVA & MANCOVA (`anova-manova`) | `hypothesis/anovaManova.js` | `js-sync` | `ready` |
 | | Repeated Measures ANOVA & MANOVA (`rm-anova-manova`) | `hypothesis/rmAnovaManova.js` | `js-sync` | `ready` |
-| | Chi-Square Test (`chi-square`) | `hypothesis/chiSquare.js` | `js-sync` | `planned` |
-| | Spearman & Kendall's Tau (`spearman-kendall`) | `hypothesis/spearmanKendall.js` | `js-sync` | `planned` |
+| | Chi-Square Test (`chi-square`) | `hypothesis/chiSquare.js` | `js-sync` | `ready` |
+| | Spearman & Kendall's Tau (`spearman-kendall`) | `hypothesis/spearmanKendall.js` | `js-sync` | `ready` |
 | **Regression** | *Linear & IV:* Simple Linear Regression (`simple-linear-regression`) | `regression/simpleLinear.js` | `js-sync` | `planned` |
 | | *Linear & IV:* Multiple Linear Regression (`multiple-linear-regression`) | `regression/multipleLinear.js` | `js-sync` | `planned` |
 | | *Linear & IV:* Curve Estimation (`curve-estimation`) | `regression/curveEstimation.js` | `js-sync` | `planned` |
