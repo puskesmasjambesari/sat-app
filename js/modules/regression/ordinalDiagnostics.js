@@ -1,7 +1,7 @@
 /**
  * ordinalDiagnostics.js
  * Goodness-of-Fit, Parallel Lines Suite (LR General, Brant, Score),
- * Classification Metrics, and Vector SVG Plots for SAT Ordinal Regression.
+ * Classification Metrics, and Vector SVG Plots for SAT Ordinal Regression (v1.1).
  *
  * Reusable across Multinomial Regression (Covariate-Pattern GoF, Classification, Forest Plot).
  */
@@ -122,7 +122,6 @@ export function computeLipsitzGoF(dataset, fullFit, probs, requestedGroups = 10)
   const { n, yCodes, yLevels, weights, X } = dataset;
   const K = yLevels.length;
 
-  // Determine safe number of groups (Lipsitz recommends g <= n / (5 * K), capped at 10)
   const maxSafeG = Math.floor(n / Math.max(5 * K, 10));
   const g = Math.min(requestedGroups, Math.max(2, maxSafeG));
   if (n < 20 || maxSafeG < 2) {
@@ -132,7 +131,6 @@ export function computeLipsitzGoF(dataset, fullFit, probs, requestedGroups = 10)
     };
   }
 
-  // Expected ordinal score E[Y_i] = sum_{k=0}^{K-1} (k + 1) * p_{ik}
   const scored = new Array(n);
   for (let i = 0; i < n; i++) {
     let score = 0;
@@ -142,19 +140,16 @@ export function computeLipsitzGoF(dataset, fullFit, probs, requestedGroups = 10)
   }
   scored.sort((a, b) => a.score - b.score);
 
-  // Tie-safe quantile assignment
   const groupId = new Int32Array(n);
   for (let rank = 0; rank < n; rank++) {
     let grp = Math.floor((rank * g) / n);
     if (grp >= g) grp = g - 1;
-    // Keep exact ties in the same group as predecessor
     if (rank > 0 && Math.abs(scored[rank].score - scored[rank - 1].score) < 1e-12) {
       grp = groupId[scored[rank - 1].idx];
     }
     groupId[scored[rank].idx] = grp;
   }
 
-  // Re-index non-empty groups consecutively
   const uniqueGroups = Array.from(new Set(groupId)).sort((a, b) => a - b);
   const actualG = uniqueGroups.length;
   if (actualG < 2) {
@@ -165,7 +160,6 @@ export function computeLipsitzGoF(dataset, fullFit, probs, requestedGroups = 10)
   }
   const gMap = new Map(uniqueGroups.map((orig, idx) => [orig, idx]));
 
-  // Build augmented design matrix: active X columns + (actualG - 1) group indicators
   const p = fullFit.pFree;
   const Xaug = new Array(n);
   for (let i = 0; i < n; i++) {
@@ -212,7 +206,7 @@ export function computeLipsitzGoF(dataset, fullFit, probs, requestedGroups = 10)
  * Helper: Evaluates log-likelihood, gradient, and Observed Information for the
  * General Non-Proportional Cumulative Link Model:
  *   g(P(Y_i <= m | z_i)) = alpha_m - z_i^T * beta_m = zTilde_i^T * theta_m
- * where theta_m = [alpha_m, beta_{m,0}, ..., beta_{m,p-1}] (block size r = p + 1).
+ * Enforces strict cumulative-threshold monotonicity across ALL M thresholds for EVERY observation.
  */
 function evalGeneralCumLink(yCodes, Z, weights, thetaGen, M, p, link, needHess = true) {
   const n = yCodes.length;
@@ -225,9 +219,9 @@ function evalGeneralCumLink(yCodes, Z, weights, thetaGen, M, p, link, needHess =
   const info = needHess ? zeros(qGen, qGen) : null;
   let nonMonotoneCount = 0;
 
-  // Reusable buffer for zTilde = [1, -z_0, ..., -z_{p-1}]
   const zT = new Float64Array(r);
   zT[0] = 1;
+  const etas = new Float64Array(M);
 
   for (let i = 0; i < n; i++) {
     const k = yCodes[i];
@@ -235,28 +229,22 @@ function evalGeneralCumLink(yCodes, Z, weights, thetaGen, M, p, link, needHess =
     const zi = Z[i];
     for (let j = 0; j < p; j++) zT[j + 1] = -zi[j];
 
+    // Strict monotonicity across ALL M thresholds for EVERY observation
+    for (let m = 0; m < M; m++) {
+      const offM = m * r;
+      let s = 0;
+      for (let a = 0; a < r; a++) s += zT[a] * thetaGen[offM + a];
+      etas[m] = s;
+      if (m > 0 && s <= etas[m - 1] + 1e-12) {
+        nonMonotoneCount++;
+        return { valid: false, logLik: -Infinity, grad, info, nonMonotoneCount };
+      }
+    }
+
     const hasU = k < K - 1;
     const hasL = k > 0;
-    let etaU = Infinity;
-    let etaL = -Infinity;
-
-    if (hasU) {
-      const offU = k * r;
-      let s = 0;
-      for (let a = 0; a < r; a++) s += zT[a] * thetaGen[offU + a];
-      etaU = s;
-    }
-    if (hasL) {
-      const offL = (k - 1) * r;
-      let s = 0;
-      for (let a = 0; a < r; a++) s += zT[a] * thetaGen[offL + a];
-      etaL = s;
-    }
-
-    if (hasU && hasL && etaU <= etaL) {
-      nonMonotoneCount++;
-      return { valid: false, logLik: -Infinity, grad, info, nonMonotoneCount };
-    }
+    const etaU = hasU ? etas[k] : Infinity;
+    const etaL = hasL ? etas[k - 1] : -Infinity;
 
     const prob = link.diffCdf(etaU, etaL);
     if (!Number.isFinite(prob) || prob <= EPS_PROB) {
@@ -449,7 +437,7 @@ export function computeParallelLinesLRTest(dataset, fullFit, maxIter = 80) {
   const df = (M - 1) * p;
   const pValue = chiSquarePValue(chiSq, df);
 
-  // Check if any predicted cumulative probabilities cross in the general model
+  // Verify zero crossing cases across all observations
   let crossingCases = 0;
   const zT = new Float64Array(r);
   zT[0] = 1;
@@ -500,7 +488,6 @@ export function computeBrantTest(dataset, fullFit) {
     };
   }
 
-  // Use standardized Z for numerical stability (Wald test is strictly scale-invariant)
   const Z = fullFit._Z;
   const binFits = new Array(M);
   let allConverged = true;
@@ -525,7 +512,6 @@ export function computeBrantTest(dataset, fullFit) {
   const betaStack = new Float64Array(Mp);
   const Vstack = zeros(Mp, Mp);
 
-  // Diagonal blocks V_{mm}
   for (let m = 0; m < M; m++) {
     const fm = binFits[m];
     for (let j = 0; j < p; j++) {
@@ -536,9 +522,6 @@ export function computeBrantTest(dataset, fullFit) {
     }
   }
 
-  // Off-diagonal cross-equation covariance blocks V_{ml} for m < l:
-  // Cov(theta_m, theta_l) = C_m * (X_int^T * W_ml * X_int) * C_l
-  // where (W_ml)_ii = w_i * pi_il * (1 - pi_im)
   const Xint = binFits[0].Xint;
   for (let m = 0; m < M; m++) {
     for (let l = m + 1; l < M; l++) {
@@ -570,7 +553,6 @@ export function computeBrantTest(dataset, fullFit) {
     }
   }
 
-  // Contrast matrix D of size ((M-1)*p) x (M*p): beta^(m+1) - beta^(0) for m = 0..M-2
   const dimD = (M - 1) * p;
   const D = zeros(dimD, Mp);
   for (let m = 0; m < M - 1; m++) {
@@ -604,7 +586,6 @@ export function computeBrantTest(dataset, fullFit) {
     omnibusP = chiSquarePValue(omnibusChiSq, dimD);
   }
 
-  // Per-predictor Brant tests (df = M - 1 each)
   const predictors = [];
   const dPred = M - 1;
   for (let j = 0; j < p; j++) {
@@ -708,7 +689,6 @@ export function computeProportionalOddsScoreTest(dataset, fullFit) {
       probsI[c] = Math.max(link.diffCdf(eU, eL), EPS_PROB);
     }
 
-    // Score vector evaluated at constrained MLE
     const pObs = probsI[k];
     if (k < K - 1) {
       const wgU = wi * (pdfs[k] / pObs);
@@ -721,7 +701,6 @@ export function computeProportionalOddsScoreTest(dataset, fullFit) {
       for (let a = 0; a < r; a++) grad[offL + a] -= wgL * zT[a];
     }
 
-    // Expected Fisher Information block contributions (block-tridiagonal across thresholds)
     for (let m = 0; m < M; m++) {
       const fm = pdfs[m];
       const wDiag = wi * fm * fm * (1 / probsI[m] + 1 / probsI[m + 1]);
@@ -802,8 +781,7 @@ export function computeClassificationSummary(yCodes, predictedClass, weights, yL
     perCategoryPct[k] = rowTotals[k] > 0 ? (matrix[k][k] / rowTotals[k]) * 100 : 0;
   }
 
-  // Unweighted Cohen's Kappa & Quadratic Weighted Kappa (standard for ordinal scales)
-  let pObs = totalW > 0 ? correctW / totalW : 0;
+  const pObs = totalW > 0 ? correctW / totalW : 0;
   let pExp = 0;
   let numQW = 0;
   let denQW = 0;
@@ -876,10 +854,6 @@ function niceTicks(minVal, maxVal, count = 5) {
   return ticks;
 }
 
-/**
- * Plot 1: Coefficient / Odds Ratio Forest Plot (95% CI).
- * items: [{ label, est, ciLow, ciHigh, p }]
- */
 export function buildForestPlotSVG(items, options = {}) {
   const {
     useOR = false,
@@ -897,7 +871,6 @@ export function buildForestPlotSVG(items, options = {}) {
   const H = margin.top + plotH + margin.bottom;
   const plotW = W - margin.left - margin.right;
 
-  // Always plot on linear scale of log-odds (or raw estimate); display exp(x) tick labels if useOR
   let minX = 0;
   let maxX = 0;
   for (const it of valid) {
@@ -917,7 +890,6 @@ export function buildForestPlotSVG(items, options = {}) {
   let svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${W} ${H}" width="100%" style="max-width:${W}px;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;background:#ffffff;">`;
   svg += `<text x="${W / 2}" y="24" text-anchor="middle" font-size="13.5" font-weight="600" fill="#1e293b">${escapeXml(title)}</text>`;
 
-  // Grid & x-axis ticks
   for (const tk of ticks) {
     const tx = xScale(tk);
     svg += `<line x1="${tx.toFixed(1)}" y1="${margin.top}" x2="${tx.toFixed(1)}" y2="${margin.top + plotH}" stroke="#e2e8f0" stroke-width="1"/>`;
@@ -925,14 +897,10 @@ export function buildForestPlotSVG(items, options = {}) {
     svg += `<text x="${tx.toFixed(1)}" y="${margin.top + plotH + 16}" text-anchor="middle" font-size="10.5" fill="#475569">${escapeXml(lbl)}</text>`;
   }
 
-  // Reference line (0 for Estimate, 1 for OR)
   svg += `<line x1="${refX.toFixed(1)}" y1="${margin.top}" x2="${refX.toFixed(1)}" y2="${margin.top + plotH}" stroke="#dc2626" stroke-width="1.3" stroke-dasharray="4,3"/>`;
-
-  // Plot frame bottom & left
   svg += `<line x1="${margin.left}" y1="${margin.top + plotH}" x2="${margin.left + plotW}" y2="${margin.top + plotH}" stroke="#64748b" stroke-width="1.2"/>`;
   svg += `<line x1="${margin.left}" y1="${margin.top}" x2="${margin.left}" y2="${margin.top + plotH}" stroke="#64748b" stroke-width="1.2"/>`;
 
-  // Rows
   valid.forEach((it, idx) => {
     const cy = margin.top + 20 + idx * rowH;
     const xL = xScale(it.ciLow);
@@ -945,24 +913,17 @@ export function buildForestPlotSVG(items, options = {}) {
       svg += `<rect x="${margin.left}" y="${(cy - rowH / 2).toFixed(1)}" width="${plotW}" height="${rowH}" fill="#f8fafc"/>`;
     }
 
-    // Label left
     svg += `<text x="${margin.left - 10}" y="${(cy + 4).toFixed(1)}" text-anchor="end" font-size="11" fill="#1e293b">${escapeXml(truncateLabel(it.label, 27))}</text>`;
-
-    // CI whisker + caps
     svg += `<line x1="${xL.toFixed(1)}" y1="${cy.toFixed(1)}" x2="${xH.toFixed(1)}" y2="${cy.toFixed(1)}" stroke="${color}" stroke-width="2"/>`;
     svg += `<line x1="${xL.toFixed(1)}" y1="${(cy - 4).toFixed(1)}" x2="${xL.toFixed(1)}" y2="${(cy + 4).toFixed(1)}" stroke="${color}" stroke-width="1.6"/>`;
     svg += `<line x1="${xH.toFixed(1)}" y1="${(cy - 4).toFixed(1)}" x2="${xH.toFixed(1)}" y2="${(cy + 4).toFixed(1)}" stroke="${color}" stroke-width="1.6"/>`;
-
-    // Point estimate
     svg += `<circle cx="${xE.toFixed(1)}" cy="${cy.toFixed(1)}" r="4.2" fill="${color}" stroke="#ffffff" stroke-width="1"/>`;
 
-    // Numeric annotation right
     const valTxt = useOR ? Math.exp(it.est).toFixed(3) : it.est.toFixed(3);
     const sigStar = Number.isFinite(it.p) ? (it.p < 0.001 ? '***' : it.p < 0.01 ? '**' : it.p < 0.05 ? '*' : '') : '';
     svg += `<text x="${margin.left + plotW + 10}" y="${(cy + 4).toFixed(1)}" text-anchor="start" font-size="10.5" fill="#334155">${escapeXml(valTxt + sigStar)}</text>`;
   });
 
-  // Axis label
   const xLabel = useOR ? 'Odds Ratio (Log Scale, Reference = 1.0)' : 'Location Coefficient Estimate (Reference = 0.0)';
   svg += `<text x="${margin.left + plotW / 2}" y="${H - 10}" text-anchor="middle" font-size="11" font-weight="600" fill="#334155">${escapeXml(xLabel)}</text>`;
   svg += '</svg>';
@@ -970,11 +931,6 @@ export function buildForestPlotSVG(items, options = {}) {
   return svg;
 }
 
-/**
- * Plot 2: Predicted Category Probabilities Plot.
- * Varies the primary covariate smoothly (or primary factor across levels) while
- * holding other covariates at weighted means and other factors at their reference level.
- */
 export function buildPredictedProbPlotSVG(dataset, fullFit) {
   const { covariates, factors, varSpecs, rawRecords, yLevels, yLabels, evaluateRow } = dataset;
   const K = yLevels.length;
@@ -986,7 +942,6 @@ export function buildPredictedProbPlotSVG(dataset, fullFit) {
   const focalVar = isCovMode ? covariates[0] : (factors.length > 0 ? factors[0] : null);
   if (!focalVar) return null;
 
-  // Baseline record: covariates at weighted mean, factors at reference level
   const baseRec = {};
   for (const c of covariates) baseRec[c] = varSpecs[c].mean;
   for (const f of factors) baseRec[f] = varSpecs[f].levels[varSpecs[f].refIndex];
@@ -1016,7 +971,6 @@ export function buildPredictedProbPlotSVG(dataset, fullFit) {
   let svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${W} ${H}" width="100%" style="max-width:${W}px;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;background:#ffffff;">`;
   svg += `<text x="${(margin.left + plotW / 2).toFixed(1)}" y="24" text-anchor="middle" font-size="13.5" font-weight="600" fill="#1e293b">Predicted Category Probabilities by ${escapeXml(focalVar)}</text>`;
 
-  // Horizontal grid & Y axis (0.0 to 1.0)
   for (let t = 0; t <= 5; t++) {
     const pv = t * 0.2;
     const py = yScale(pv);
@@ -1085,13 +1039,11 @@ export function buildPredictedProbPlotSVG(dataset, fullFit) {
     }
   }
 
-  // Axes
   svg += `<line x1="${margin.left}" y1="${margin.top}" x2="${margin.left}" y2="${margin.top + plotH}" stroke="#64748b" stroke-width="1.2"/>`;
   svg += `<line x1="${margin.left}" y1="${margin.top + plotH}" x2="${margin.left + plotW}" y2="${margin.top + plotH}" stroke="#64748b" stroke-width="1.2"/>`;
   svg += `<text x="${(margin.left + plotW / 2).toFixed(1)}" y="${H - 12}" text-anchor="middle" font-size="11" font-weight="600" fill="#334155">${escapeXml(focalVar)}</text>`;
   svg += `<text x="18" y="${(margin.top + plotH / 2).toFixed(1)}" text-anchor="middle" font-size="11" font-weight="600" fill="#334155" transform="rotate(-90 18 ${(margin.top + plotH / 2).toFixed(1)})">Predicted Probability</text>`;
 
-  // Legend on right
   const legX = margin.left + plotW + 16;
   svg += `<text x="${legX}" y="${margin.top + 10}" font-size="11" font-weight="600" fill="#1e293b">${escapeXml(truncateLabel(dataset.dependent, 18))}</text>`;
   for (let k = 0; k < K; k++) {
