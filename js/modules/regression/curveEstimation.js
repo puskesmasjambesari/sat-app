@@ -19,6 +19,22 @@ import {
    HELPER UTILITIES
    ========================================================================= */
 
+function getSlotList(slots, id) {
+  const val = slots?.[id];
+  if (Array.isArray(val)) {
+    return val.filter((v) => typeof v === "string" && v.trim() !== "");
+  }
+  if (typeof val === "string" && val.trim() !== "") {
+    return [val];
+  }
+  return [];
+}
+
+function getSingleSlot(slots, id) {
+  const list = getSlotList(slots, id);
+  return list.length > 0 ? list[0] : null;
+}
+
 function getSelectedModelIds(opts) {
   const ids = [];
   for (const def of CURVE_MODEL_DEFS) {
@@ -44,14 +60,14 @@ function extractXY(dataContext, xVar, yVar) {
         yArr.push(yv);
       }
     }
-    const nTotal = dataContext.meta.rowCount;
+    const nTotal = dataContext.meta?.rowCount ?? (mat.nUsed + mat.nExcluded);
     return {
       xArr,
       yArr,
       xLabel: xVar,
       isTimeSequence: false,
       nUsed: xArr.length,
-      nExcluded: nTotal - xArr.length
+      nExcluded: Math.max(0, nTotal - xArr.length)
     };
   }
 
@@ -75,7 +91,7 @@ function extractXY(dataContext, xVar, yVar) {
     xLabel: "Case Sequence",
     isTimeSequence: true,
     nUsed: xArr.length,
-    nExcluded: yCol.length - xArr.length
+    nExcluded: Math.max(0, yCol.length - xArr.length)
   };
 }
 
@@ -99,7 +115,7 @@ export default {
     category: "regression",
     engine: "js-sync",
     requiresData: true,
-    version: "1.0.0",
+    version: "1.0.1",
     customPanel: false
   },
 
@@ -153,8 +169,8 @@ export default {
       group: "Equation & Output",
       collapsed: false,
       items: [
-        { id: "includeConstant", type: "checkbox", label: "Include constant in equation", default: true  },
-        { id: "plotModels",      type: "checkbox", label: "Plot models",                  default: true  },
+        { id: "includeConstant", type: "checkbox", label: "Include constant in equation",    default: true  },
+        { id: "plotModels",      type: "checkbox", label: "Plot models",                     default: true  },
         { id: "displayAnova",    type: "checkbox", label: "Display ANOVA & detailed tables", default: false }
       ]
     },
@@ -162,10 +178,10 @@ export default {
       group: "Linearity & Diagnostics",
       collapsed: false,
       items: [
-        { id: "linearityTest",    type: "checkbox", label: "Test for linearity (SPSS Means ANOVA & Eta)", default: false },
-        { id: "ramseyReset",      type: "checkbox", label: "Ramsey RESET nonlinearity test",              default: false },
-        { id: "originalScaleFit", type: "checkbox", label: "Original-scale comparison (RMSE, MAE, AIC, BIC)", default: false },
-        { id: "showEquations",    type: "checkbox", label: "Display explicit mathematical equations",     default: false }
+        { id: "linearityTest",    type: "checkbox", label: "Test for linearity (SPSS Means ANOVA & Eta)",        default: false },
+        { id: "ramseyReset",      type: "checkbox", label: "Ramsey RESET nonlinearity test",                     default: false },
+        { id: "originalScaleFit", type: "checkbox", label: "Original-scale comparison (RMSE, MAE, AIC, BIC)",    default: false },
+        { id: "showEquations",    type: "checkbox", label: "Display explicit mathematical equations",            default: false }
       ]
     }
   ],
@@ -173,9 +189,8 @@ export default {
   validate(dataContext, config) {
     const errors = [];
     const warnings = [];
-    const depVars = config.slots?.dependent || [];
-    const indVars = config.slots?.independent || [];
-    const xVar = indVars.length > 0 ? indVars[0] : null;
+    const depVars = getSlotList(config.slots, "dependent");
+    const xVar = getSingleSlot(config.slots, "independent");
     const opts = config.options || {};
 
     if (depVars.length === 0) {
@@ -189,7 +204,9 @@ export default {
 
     if (xVar) {
       const xMeta = dataContext.getVariableMeta(xVar);
-      if (xMeta && xMeta.dataType !== "number") {
+      if (!xMeta) {
+        errors.push(`Independent variable "${xVar}" was not found in the active dataset.`);
+      } else if (xMeta.dataType !== "number") {
         errors.push(`Independent variable "${xVar}" must be numeric.`);
       }
       if (depVars.includes(xVar)) {
@@ -199,7 +216,9 @@ export default {
 
     for (const yVar of depVars) {
       const yMeta = dataContext.getVariableMeta(yVar);
-      if (yMeta && yMeta.dataType !== "number") {
+      if (!yMeta) {
+        errors.push(`Dependent variable "${yVar}" was not found in the active dataset.`);
+      } else if (yMeta.dataType !== "number") {
         errors.push(`Dependent variable "${yVar}" must be numeric.`);
       }
     }
@@ -228,9 +247,8 @@ export default {
   },
 
   async run(dataContext, config, runtime) {
-    const depVars = config.slots?.dependent || [];
-    const indVars = config.slots?.independent || [];
-    const xVar = indVars.length > 0 ? indVars[0] : null;
+    const depVars = getSlotList(config.slots, "dependent");
+    const xVar = getSingleSlot(config.slots, "independent");
     const opts = config.options || {};
 
     const selectedModels = getSelectedModelIds(opts);
