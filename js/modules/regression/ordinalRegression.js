@@ -1,7 +1,8 @@
 /**
  * ordinalRegression.js
- * SAT Module: Ordinal Regression (Cumulative Link Models — SPSS PLUM / STATA / R Parity)
+ * SAT Module: Ordinal Regression (Cumulative Link Models — SPSS PLUM / STATA / R / Python Parity)
  *
+ * Version: 1.1.0
  * Engine: js-worker (Vanilla JS MLE in background thread; zero DOM access inside run())
  * Custom Panel: Dependent, Factors, Covariates, Interactions (a * b), Weight, Cluster
  */
@@ -12,7 +13,6 @@ import {
 } from '../../core/math/distributions.js';
 
 import {
-  ORDINAL_LINKS,
   getOrdinalLink,
   SPSS_CONTRAST_TYPES,
   prepareOrdinalDataset,
@@ -92,7 +92,7 @@ export default {
     category: 'regression',
     engine: 'js-worker',
     requiresData: true,
-    version: '1.0.0',
+    version: '1.1.0',
     customPanel: true
   },
 
@@ -137,9 +137,10 @@ export default {
           id: 'vceType',
           type: 'select',
           label: 'Standard errors (VCE)',
-          default: 'conventional',
+          default: 'expected_fisher',
           choices: [
-            { value: 'conventional', label: 'Conventional (Observed Hessian)' },
+            { value: 'expected_fisher', label: 'Conventional (Expected Fisher — SPSS PLUM Default)' },
+            { value: 'conventional', label: 'Conventional (Observed Hessian — STATA / R / Python)' },
             { value: 'hc0', label: 'Robust HC0 (Huber-White)' },
             { value: 'hc1', label: 'Robust HC1 (STATA vce(robust))' },
             { value: 'cluster', label: 'Cluster-Robust (STATA vce(cluster))' }
@@ -309,7 +310,6 @@ export default {
     availBox.appendChild(availList);
     root.appendChild(availBox);
 
-    // Helper: renders a target slot card (single or multi)
     function renderSlotCard({ title, hint, items, isSingle, accentColor, onAssign, onRemove }) {
       const card = createStyledEl('div', `border:1px solid #cbd5e1;border-left:3px solid ${accentColor};border-radius:6px;background:#ffffff;padding:7px 9px;`);
       const topRow = createStyledEl('div', 'display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:5px;');
@@ -620,7 +620,6 @@ export default {
       errors.push('Confidence interval level must be between 50% and 99.9%.');
     }
 
-    // Check data-level constraints if basic slot selection is valid
     if (errors.length === 0) {
       const ds = prepareOrdinalDataset(dataContext, {
         dependent: c.dependent,
@@ -678,7 +677,7 @@ export default {
     const linkInfo = getOrdinalLink(linkId);
     const descendingY = opt.categoryOrder === 'descending';
     const contrastType = opt.contrastType || 'indicator_last';
-    const vceType = opt.vceType || 'conventional';
+    const vceType = opt.vceType || 'expected_fisher';
     const ciLevel = Number(opt.ciLevel ?? 95);
     const zCrit = normalQuantile(0.5 + (ciLevel / 100) / 2);
 
@@ -711,7 +710,6 @@ export default {
 
     const blocks = [];
 
-    // Technical estimation notices (strictly factual, no interpretive narrative)
     if (!fullFit.converged) {
       blocks.push({
         id: 'notice_convergence',
@@ -878,6 +876,10 @@ export default {
     // 5. PSEUDO R-SQUARE (SPSS PLUM Default) & INFORMATION CRITERIA (Optional)
     // ------------------------------------------------------------------------
     if (opt.showPseudoR2 !== false) {
+      const prNotes = [`Link function: ${linkInfo.name}.`];
+      if (ds.hasWeights) {
+        prNotes.push(`Weighted effective sample size sum(w) = ${ds.sumW.toFixed(2)} used for Cox & Snell and Nagelkerke (SPSS / R convention).`);
+      }
       blocks.push({
         id: 'tbl_pseudo_r2',
         type: 'table',
@@ -892,11 +894,15 @@ export default {
           { metric: 'McFadden', value: fitMetrics.mcFadden },
           { metric: 'Adjusted McFadden', value: fitMetrics.mcFaddenAdj }
         ],
-        footnotes: [`Link function: ${linkInfo.name}.`]
+        footnotes: prNotes
       });
     }
 
     if (opt.showInfoCriteria) {
+      const icNotes = [`Estimated free parameters: k = ${fullFit.qFree} (${M} thresholds + ${fullFit.pFree} location parameters).`];
+      if (ds.hasWeights) {
+        icNotes.push(`BIC and AICc use weighted N = sum(w) = ${ds.sumW.toFixed(2)} (SPSS / R convention; STATA [pw] uses unweighted N = ${ds.n}).`);
+      }
       blocks.push({
         id: 'tbl_ic',
         type: 'table',
@@ -911,7 +917,7 @@ export default {
           { metric: 'Corrected AIC (AICc)', value: Number.isFinite(fitMetrics.aicc) ? fitMetrics.aicc : null },
           { metric: 'Bayesian Information Criterion (BIC)', value: fitMetrics.bic }
         ],
-        footnotes: [`Estimated free parameters: k = ${fullFit.qFree} (${M} thresholds + ${fullFit.pFree} location parameters).`]
+        footnotes: icNotes
       });
     }
 
@@ -922,7 +928,6 @@ export default {
     const forestItems = [];
     const paramRows = [];
 
-    // Threshold rows (m = 0..M-1)
     for (let m = 0; m < M; m++) {
       const est = fullFit.alphas[m];
       const se = Math.sqrt(Math.max(covMatrix[m][m], 0));
@@ -950,7 +955,6 @@ export default {
       });
     }
 
-    // Location rows (original order, including redundant columns marked as 0)
     const activeMap = new Map();
     fullFit.keptIndices.forEach((origIdx, activePos) => activeMap.set(origIdx, activePos));
 
@@ -1093,7 +1097,7 @@ export default {
           `The null hypothesis states that the location parameters (slope coefficients) are the same across response categories. Link function: ${linkInfo.name}.`
         ];
         if (pl.uncertain) {
-          plNotes.push('Warning: General model optimization encountered step-halving or non-monotone cumulative probability boundaries; verify with the Brant or Score test.');
+          plNotes.push('Note: General non-proportional model reached a strict cumulative-probability monotonicity boundary during optimization; verify with the Brant or Score test.');
         }
 
         blocks.push({
