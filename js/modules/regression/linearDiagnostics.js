@@ -1,5 +1,6 @@
 /**
- * linearDiagnostics.js — Shared Classical Assumptions, Stability & Residual Diagnostics Engine
+ * linearDiagnostics.js — Shared Classical Assumptions, Lack of Fit,
+ * Collinearity (Belsley-Kuh-Welsch), Stability (CUSUM/CUSUMSQ) & Residual Diagnostics Engine.
  * Supports both Simple Linear Regression and Multiple Linear Regression (OLS & WLS).
  * Zero DOM dependencies; reuses SAT core math and glmDiagnostics where applicable.
  */
@@ -8,7 +9,8 @@ import {
   zeros,
   matMul,
   trace,
-  invertMatrix
+  invertMatrix,
+  jacobiEigen
 } from "../../core/math/linalg.js";
 
 import {
@@ -16,11 +18,12 @@ import {
   regularizedIncompleteBeta,
   normalCDF,
   fPValue,
-  chiSquarePValue
+  chiSquarePValue,
+  chiSquareQuantile
 } from "../../core/math/distributions.js";
 
 import { shapiroWilkTest } from "../hypothesis/glmDiagnostics.js";
-import { qrSolveRankRevealing } from "./linearCore.js";
+import { qrSolveRankRevealing, fitLinearModel } from "./linearCore.js";
 
 /* ============================================================================
  * INTERNAL HELPERS
@@ -55,7 +58,7 @@ function arrayStats(arr) {
 }
 
 /**
- * Helper: runs auxiliary OLS regression of `dep` on design matrix `Xmat` (already including intercept if desired)
+ * Runs auxiliary OLS regression of `dep` on design matrix `Xmat` (including intercept)
  * and returns R^2, SSE, rank, F-statistic, LM-statistic, and exact p-values.
  */
 function runAuxRegression(dep, Xmat) {
@@ -77,7 +80,7 @@ function runAuxRegression(dep, Xmat) {
   }
 
   const r2 = sst > 1e-15 ? Math.max(0, Math.min(1, 1 - sse / sst)) : 0;
-  const df1 = rank - 1; // assumes intercept is present in Xmat
+  const df1 = rank - 1;
   const df2 = n - rank;
 
   const lm = n * r2;
@@ -91,15 +94,12 @@ function runAuxRegression(dep, Xmat) {
 }
 
 /* ============================================================================
- * 1. LINEARITY TEST — RAMSEY RESET (EVIEWS / R lmtest PARITY)
+ * 1. LINEARITY TESTS — RAMSEY RESET & LACK OF FIT (PURE ERROR)
  * ========================================================================== */
 
 /**
  * Computes Ramsey RESET specification test by augmenting the model with powers
  * of fitted values (yHat^2, ..., yHat^(1 + numPowers)).
- *
- * @param {Object} model - Output from fitLinearModel()
- * @param {number} [numPowers=2] - Number of fitted powers (1 => yHat^2; 2 => yHat^2, yHat^3; 3 => up to yHat^4)
  */
 export function computeRamseyReset(model, numPowers = 2) {
   const n = model.n;
@@ -114,7 +114,6 @@ export function computeRamseyReset(model, numPowers = 2) {
     return { valid: false, reason: "Insufficient degrees of freedom for Ramsey RESET test." };
   }
 
-  // Scale yPred safely while preserving the exact column space of [X, yHat^2, ...]
   let zPred;
   if (model.includeIntercept) {
     const st = arrayStats(yPred);
@@ -180,14 +179,108 @@ export function computeRamseyReset(model, numPowers = 2) {
   };
 }
 
+/**
+ * Computes Lack of Fit vs. Pure Error F-test (SPSS / Minitab / R parity).
+ * Requires replicate observations with identical predictor combinations.
+ */
+export function computeLackOfFitTest(model) {
+  const n = model.n;
+  const y = model.data.y;
+  const w = model.data.weights;
+  const Xcols = model.data.Xcols;
+  const m = Xcols.length;
+
+  const groups = new Map();
+  for (let i = 0; i < n; i++) {
+    const keyParts = new Array(m);
+    for (let j = 0; j < m; j++) {
+      // Round to 9 decimals to prevent spurious float key mismatches
+      keyParts[j] = Number(Xcols[j][i]).toFixed(9);
+    }
+    const key = keyParts.join("|");
+    let bucket = groups.get(key);
+    if (!bucket) {
+      bucket = [];
+      groups.set(key, bucket);
+    }
+    bucket.push(i);
+  }
+
+  const distinctGroups = groups.size;
+  const dfPe = n - distinctGroups;
+  const dfLof = model.dfRes - dfPe;
+
+  if (dfPe <= 0) {
+    return {
+      valid: false,
+      reason: "No replicate observations with identical predictor values were found; Pure Error cannot be estimated."
+    };
+  }
+  if (dfLof <= 0) {
+    return {
+      valid: false,
+      reason: `Insufficient distinct predictor combinations (${distinctGroups}) relative to model parameters (${model.rank}) to test Lack of Fit.`
+    };
+  }
+
+  let ssPe = 0;
+  let replicatedGroups = 0;
+  for (const indices of groups.values()) {
+    if (indices.length > 1) {
+      replicatedGroups++;
+      let sumW = 0;
+      let sumWY = 0;
+      for (const idx of indices) {
+        sumW += w[idx];
+        sumWY += w[idx] * y[idx];
+      }
+      const meanG = sumWY / sumW;
+      for (const idx of indices) {
+        const d = y[idx] - meanG;
+        ssPe += w[idx] * d * d;
+      }
+    }
+  }
+
+  const sse = model.summary.sse;
+  const ssLof = Math.max(0, sse - ssPe);
+  const msLof = ssLof / dfLof;
+  const msPe = ssPe / dfPe;
+
+  let fStat = NaN;
+  let p = NaN;
+  if (msPe > 1e-15) {
+    fStat = msLof / msPe;
+    p = fPValue(fStat, dfLof, dfPe);
+  } else if (ssLof <= 1e-12) {
+    fStat = 0;
+    p = 1;
+  } else {
+    fStat = Infinity;
+    p = 0;
+  }
+
+  return {
+    valid: true,
+    distinctGroups,
+    replicatedGroups,
+    ssLof,
+    dfLof,
+    msLof,
+    ssPe,
+    dfPe,
+    msPe,
+    sse,
+    dfRes: model.dfRes,
+    fStat,
+    p
+  };
+}
+
 /* ============================================================================
  * 2. NORMALITY OF RESIDUALS (SHAPIRO-WILK, KS-LILLIEFORS, JARQUE-BERA)
  * ========================================================================== */
 
-/**
- * Computes Kolmogorov-Smirnov test with Lilliefors significance correction
- * (exact Dallal-Wilkinson / R nortest::lillie.test & SPSS parity).
- */
 function computeKSLilliefors(values) {
   const n = values.length;
   if (n < 5) return { valid: false, stat: NaN, df: n, p: NaN };
@@ -244,9 +337,6 @@ function computeKSLilliefors(values) {
   return { valid: true, stat: D, df: n, p: pVal };
 }
 
-/**
- * Computes Jarque-Bera normality test (exact EViews / R tseries parity).
- */
 function computeJarqueBera(values) {
   const n = values.length;
   if (n < 4) return { valid: false, stat: NaN, df: 2, p: NaN, skewness: NaN, kurtosis: NaN };
@@ -279,14 +369,10 @@ function computeJarqueBera(values) {
   return { valid: true, stat: jb, df: 2, p, skewness: skew, kurtosis: kurt, excessKurtosis: excessKurt };
 }
 
-/**
- * Runs Shapiro-Wilk, KS-Lilliefors, and Jarque-Bera tests on model residuals.
- */
 export function computeNormalityDiagnostics(model) {
   const resid = model.isWLS ? model.diagnostics.weightedResiduals : model.diagnostics.residuals;
   const n = resid.length;
 
-  // Shapiro-Wilk via shared glmDiagnostics.js
   let sw = { valid: false, stat: NaN, df: n, p: NaN };
   if (n >= 3 && n <= 5000) {
     try {
@@ -310,14 +396,19 @@ export function computeNormalityDiagnostics(model) {
 }
 
 /* ============================================================================
- * 3. HETEROSKEDASTICITY TESTS (BP KOENKER, MODIFIED BP, WHITE, GLEJSER)
+ * 3. HETEROSKEDASTICITY TESTS (BP KOENKER, MODIFIED BP, WHITE, GLEJSER + COEF)
  * ========================================================================== */
 
 /**
- * Computes Breusch-Pagan (Koenker), Modified Breusch-Pagan (SPSS, for multi-predictor),
- * White Test (with automatic no-cross-terms fallback when n is small), and Glejser Test.
+ * Computes Breusch-Pagan (Koenker), Modified Breusch-Pagan (SPSS, when m > 1),
+ * White Test (with optional cross-terms control), and Glejser Test (both simultaneous
+ * LM/F and exact per-predictor t-test coefficients on |e| matching SPSS).
+ *
+ * @param {Object} model - Output from fitLinearModel()
+ * @param {Object} [opts]
+ * @param {"auto"|boolean} [opts.includeCrossTerms="auto"] - Control White cross-terms
  */
-export function computeHeteroskedasticityTests(model) {
+export function computeHeteroskedasticityTests(model, { includeCrossTerms = "auto" } = {}) {
   const n = model.n;
   const Xcols = model.data.Xcols;
   const m = Xcols.length;
@@ -326,14 +417,12 @@ export function computeHeteroskedasticityTests(model) {
   const u2 = resid.map((e) => e * e);
   const absU = resid.map((e) => Math.abs(e));
 
-  // Center & scale predictors for numerical conditioning in auxiliary regressions
   const zCols = Xcols.map((col) => {
     const st = arrayStats(col);
     const sd = st.sd > 1e-12 ? st.sd : 1;
     return col.map((v) => (v - st.mean) / sd);
   });
 
-  // Base auxiliary matrix [1, Z_1, ..., Z_m]
   const XauxLinear = new Array(n);
   for (let i = 0; i < n; i++) {
     const row = new Array(m + 1);
@@ -356,9 +445,19 @@ export function computeHeteroskedasticityTests(model) {
     modBP = runAuxRegression(u2, Xmod);
   }
 
-  // 3. White Test (full quadratic + cross-terms, fallback to no-cross-terms if insufficient df)
+  // 3. White Test (respecting includeCrossTerms and df availability)
   const fullWhiteCols = 1 + 2 * m + (m * (m - 1)) / 2;
-  const useCrossTerms = m > 1 && n > fullWhiteCols + 2;
+  let useCrossTerms = false;
+  if (m > 1) {
+    if (includeCrossTerms === true) {
+      useCrossTerms = n > fullWhiteCols + 1;
+    } else if (includeCrossTerms === "auto") {
+      useCrossTerms = n > fullWhiteCols + 2;
+    } else {
+      useCrossTerms = false;
+    }
+  }
+
   const Xwhite = new Array(n);
   for (let i = 0; i < n; i++) {
     const row = [1];
@@ -376,8 +475,28 @@ export function computeHeteroskedasticityTests(model) {
   const white = runAuxRegression(u2, Xwhite);
   white.crossTermsIncluded = useCrossTerms;
 
-  // 4. Glejser Test (|e| on [1, Z_1, ..., Z_m])
+  // 4. Glejser Test (Simultaneous LM/F + Exact SPSS per-predictor regression of |e| on X)
   const glejser = runAuxRegression(absU, XauxLinear);
+  const glejserModel = fitLinearModel({
+    y: absU,
+    Xcols,
+    xNames: model.xNames,
+    yName: "|Residual|",
+    weights: null,
+    includeIntercept: true,
+    seMethod: "OLS"
+  });
+  glejser.coefficients = glejserModel.coefficients.map((c) => ({
+    term: c.term,
+    isIntercept: c.isIntercept,
+    aliased: c.aliased,
+    b: c.b,
+    se: c.se,
+    beta: c.beta,
+    t: c.t,
+    p: c.p
+  }));
+  glejser.dfRes = glejserModel.dfRes;
 
   return {
     breuschPagan: bp,
@@ -388,17 +507,130 @@ export function computeHeteroskedasticityTests(model) {
 }
 
 /* ============================================================================
- * 4. AUTOCORRELATION TESTS (DURBIN-WATSON + BETA P-VALUE, BREUSCH-GODFREY LM)
+ * 4. COLLINEARITY DIAGNOSTICS — BELSLEY-KUH-WELSCH (EXACT SPSS PARITY)
  * ========================================================================== */
 
 /**
- * Computes Durbin-Watson statistic, lag-1 residual autocorrelation r1,
- * exact Durbin-Watson (1971) Beta approximation p-values (O(n*p^2)), and
- * Breusch-Godfrey Serial Correlation LM Test (zero-filled pre-sample, EViews parity).
- *
- * @param {Object} model - Output from fitLinearModel()
- * @param {number} [bgLags=2] - Number of residual lags for Breusch-Godfrey LM test
+ * Computes Belsley-Kuh-Welsch Collinearity Diagnostics (Eigenvalues, Condition Index,
+ * and Variance Proportions) from unit-length column-scaled X'X (exact SPSS methodology).
  */
+export function computeCollinearityDiagnostics(model) {
+  const n = model.n;
+  const p = model.rank;
+  if (p < 2) {
+    return {
+      valid: false,
+      reason: "Collinearity diagnostics require at least 2 model terms."
+    };
+  }
+
+  const Xw = model.data.XwActive;
+  const termNames = model.activeTermNames;
+
+  // Scale each active column to unit Euclidean norm
+  const colNorms = new Array(p);
+  for (let j = 0; j < p; j++) {
+    let s = 0;
+    for (let i = 0; i < n; i++) s += Xw[i][j] * Xw[i][j];
+    colNorms[j] = Math.sqrt(s);
+    if (colNorms[j] <= 1e-15) {
+      return { valid: false, reason: "Zero-norm predictor column detected." };
+    }
+  }
+
+  // Scaled cross-product matrix C = X_tilde' X_tilde (p x p, symmetric, diag = 1)
+  const C = zeros(p, p);
+  for (let a = 0; a < p; a++) {
+    C[a][a] = 1;
+    for (let b = a + 1; b < p; b++) {
+      let s = 0;
+      for (let i = 0; i < n; i++) s += Xw[i][a] * Xw[i][b];
+      const val = s / (colNorms[a] * colNorms[b]);
+      C[a][b] = val;
+      C[b][a] = val;
+    }
+  }
+
+  const eig = jacobiEigen(C);
+  const rawVals = eig?.eigenvalues ?? eig?.values;
+  const rawVecs = eig?.eigenvectors ?? eig?.vectors;
+  if (!Array.isArray(rawVals) || !Array.isArray(rawVecs)) {
+    return { valid: false, reason: "Eigendecomposition failed for collinearity diagnostics." };
+  }
+
+  // Verify whether eigenvectors are stored column-wise V[row][k] or row-wise V[k][col]
+  let colErr = 0;
+  let rowErr = 0;
+  const lam0 = rawVals[0];
+  for (let i = 0; i < p; i++) {
+    let sCol = 0;
+    let sRow = 0;
+    for (let j = 0; j < p; j++) {
+      sCol += C[i][j] * rawVecs[j][0];
+      sRow += C[i][j] * rawVecs[0][j];
+    }
+    colErr += Math.abs(sCol - lam0 * rawVecs[i][0]);
+    rowErr += Math.abs(sRow - lam0 * rawVecs[0][i]);
+  }
+  const colWise = colErr <= rowErr;
+
+  // Pair eigenvalues with eigenvectors and sort descending
+  const pairs = [];
+  for (let k = 0; k < p; k++) {
+    const vec = new Array(p);
+    for (let j = 0; j < p; j++) {
+      vec[j] = colWise ? rawVecs[j][k] : rawVecs[k][j];
+    }
+    pairs.push({
+      eigenvalue: Math.max(1e-15, rawVals[k]),
+      vector: vec
+    });
+  }
+  pairs.sort((a, b) => b.eigenvalue - a.eigenvalue);
+
+  const maxEig = pairs[0].eigenvalue;
+
+  // Variance decomposition proportions: phi_{j,k} = v_{j,k}^2 / lambda_k
+  const phiTotal = new Array(p).fill(0);
+  const phiMat = zeros(p, p); // [dim k][term j]
+  for (let k = 0; k < p; k++) {
+    const lam = pairs[k].eigenvalue;
+    const vec = pairs[k].vector;
+    for (let j = 0; j < p; j++) {
+      const phi = (vec[j] * vec[j]) / lam;
+      phiMat[k][j] = phi;
+      phiTotal[j] += phi;
+    }
+  }
+
+  const dimensions = [];
+  for (let k = 0; k < p; k++) {
+    const eigVal = pairs[k].eigenvalue;
+    const condIndex = Math.sqrt(maxEig / eigVal);
+    const proportions = {};
+    for (let j = 0; j < p; j++) {
+      proportions[termNames[j]] = phiTotal[j] > 0 ? phiMat[k][j] / phiTotal[j] : NaN;
+    }
+    dimensions.push({
+      dimension: k + 1,
+      eigenvalue: eigVal,
+      conditionIndex: condIndex,
+      proportions
+    });
+  }
+
+  return {
+    valid: true,
+    termNames,
+    maxConditionIndex: dimensions[p - 1].conditionIndex,
+    dimensions
+  };
+}
+
+/* ============================================================================
+ * 5. AUTOCORRELATION TESTS (DURBIN-WATSON + BETA P-VALUE, BREUSCH-GODFREY LM)
+ * ========================================================================== */
+
 export function computeAutocorrelationTests(model, bgLags = 2) {
   const n = model.n;
   const p = model.rank;
@@ -407,7 +639,6 @@ export function computeAutocorrelationTests(model, bgLags = 2) {
   const Xw = model.data.XwActive;
   const XtXInv = model.XtXInvActive;
 
-  // 1. Durbin-Watson statistic & lag-1 residual autocorrelation
   let sumE2 = 0;
   let sumDiff2 = 0;
   let sumLagProd = 0;
@@ -421,15 +652,12 @@ export function computeAutocorrelationTests(model, bgLags = 2) {
   const dw = sumE2 > 1e-15 ? sumDiff2 / sumE2 : NaN;
   const r1 = sumE2 > 1e-15 ? sumLagProd / sumE2 : NaN;
 
-  // Exact Durbin-Watson Beta approximation moments via O(n*p^2) trace identities:
-  // A is the first-difference tridiagonal matrix (X'AX = (DX)'(DX), AX computed in O(n*p))
   let dwPValueTwoTailed = NaN;
   let dwPValuePos = NaN;
   let dwPValueNeg = NaN;
   let dwMean = NaN;
 
   if (Number.isFinite(dw) && dfRes > 2 && n >= 4) {
-    // X' A X = sum_{t=1}^{n-1} (x_t - x_{t-1})(x_t - x_{t-1})'
     const XtAX = zeros(p, p);
     for (let i = 1; i < n; i++) {
       for (let a = 0; a < p; a++) {
@@ -444,7 +672,6 @@ export function computeAutocorrelationTests(model, bgLags = 2) {
       for (let b = 0; b < a; b++) XtAX[a][b] = XtAX[b][a];
     }
 
-    // AX (n x p) and X' A^2 X = (AX)' (AX)
     const AX = new Array(n);
     for (let i = 0; i < n; i++) {
       const row = new Array(p);
@@ -497,7 +724,6 @@ export function computeAutocorrelationTests(model, bgLags = 2) {
     }
   }
 
-  // 2. Breusch-Godfrey Serial Correlation LM Test (zero-filled pre-sample residuals)
   const maxAllowedLags = Math.max(1, n - p - 2);
   const q = Math.max(1, Math.min(maxAllowedLags, Math.round(bgLags || 2)));
 
@@ -523,7 +749,6 @@ export function computeAutocorrelationTests(model, bgLags = 2) {
       sseBg += err * err;
     }
 
-    // For models without intercept, use uncentered R^2 = 1 - sseBg / sumE2 (standard Godfrey 1978)
     const r2Bg = Math.max(0, Math.min(1, 1 - sseBg / sumE2));
     const df1 = Math.max(1, qrBg.rank - p);
     const df2 = n - qrBg.rank;
@@ -534,17 +759,7 @@ export function computeAutocorrelationTests(model, bgLags = 2) {
       : (df2 > 0 ? Infinity : NaN);
     const pF = Number.isFinite(fStat) ? fPValue(fStat, df1, df2) : (fStat === Infinity ? 0 : NaN);
 
-    bg = {
-      valid: true,
-      lags: q,
-      lm,
-      dfLM: df1,
-      pLM,
-      fStat,
-      df1,
-      df2,
-      pF
-    };
+    bg = { valid: true, lags: q, lm, dfLM: df1, pLM, fStat, df1, df2, pF };
   }
 
   return {
@@ -561,20 +776,14 @@ export function computeAutocorrelationTests(model, bgLags = 2) {
 }
 
 /* ============================================================================
- * 5. PARAMETER STABILITY — CUSUM & CUSUM OF SQUARES (BROWN-DURBIN-EVANS 1975)
+ * 6. PARAMETER STABILITY — CUSUM & CUSUM OF SQUARES (BROWN-DURBIN-EVANS 1975)
  * ========================================================================== */
 
-/**
- * Exact one-sided tail probability P(C_n^+ > c) for Pyke's (1959) / Durbin's (1969)
- * modified Kolmogorov-Smirnov statistic on integer sample size nInt >= 1.
- * All terms in the log-space sum are strictly positive (zero cancellation drift).
- */
 function pykeOneSidedTailInt(c, nInt) {
   if (c <= 0) return 1 - 1 / (nInt + 1);
   if (c >= nInt / (nInt + 1)) return 0;
 
   if (nInt > 800) {
-    // High-accuracy asymptotic Kolmogorov limit for very large n
     const z = Math.sqrt(nInt + 1) * c + 0.4 / Math.sqrt(nInt + 1);
     return Math.min(1, Math.exp(-2 * z * z));
   }
@@ -595,14 +804,8 @@ function pykeOneSidedTailInt(c, nInt) {
   return Math.max(0, Math.min(1, prob));
 }
 
-/**
- * Supports half-integer nPrime = m/2 - 1 via linear interpolation per Brown-Durbin-Evans (1975).
- */
 function pykeOneSidedTail(c, nPrime) {
-  if (nPrime < 1) {
-    // Fallback for tiny m (e.g., m = 3 => nPrime = 0.5)
-    return pykeOneSidedTailInt(c, 1);
-  }
+  if (nPrime < 1) return pykeOneSidedTailInt(c, 1);
   const lo = Math.floor(nPrime);
   const hi = Math.ceil(nPrime);
   if (lo === hi) return pykeOneSidedTailInt(c, lo);
@@ -610,9 +813,6 @@ function pykeOneSidedTail(c, nPrime) {
   return (1 - frac) * pykeOneSidedTailInt(c, lo) + frac * pykeOneSidedTailInt(c, hi);
 }
 
-/**
- * Solves P(C_{nPrime}^+ > c0) = alpha / 2 via bisection for exact CUSUMSQ critical value c0.
- */
 function solveCusumSqCrit(nPrime, alphaTwoSided = 0.05) {
   const target = alphaTwoSided / 2;
   let lo = 0;
@@ -628,22 +828,12 @@ function solveCusumSqCrit(nPrime, alphaTwoSided = 0.05) {
   return 0.5 * (lo + hi);
 }
 
-/**
- * Exact Brown-Durbin-Evans (1975) / Durbin (1969) two-sided p-value for CUSUM boundary constant a.
- */
 function cusumPValue(a) {
   if (!Number.isFinite(a) || a <= 0) return 1;
   const pOneSide = (1 - normalCDF(3 * a)) + Math.exp(-4 * a * a) * normalCDF(a);
   return Math.max(0, Math.min(1, 2 * pOneSide));
 }
 
-/**
- * Computes Recursive Residuals, CUSUM, and CUSUM of Squares (Brown, Durbin, & Evans, 1975).
- * Automatically advances the initial estimation window r0 if leading rows are rank-deficient.
- *
- * @param {Object} model - Output from fitLinearModel()
- * @param {number[]} [usedIndices=null] - Original 0-based row indices from DataStore (for period labels)
- */
 export function computeCusumTests(model, usedIndices = null) {
   const n = model.n;
   const p = model.rank;
@@ -658,7 +848,6 @@ export function computeCusumTests(model, usedIndices = null) {
     };
   }
 
-  // Find minimal initial sample size r0 >= p such that X_0' X_0 is cleanly invertible
   let r0 = -1;
   let P = null;
   let beta = null;
@@ -682,7 +871,6 @@ export function computeCusumTests(model, usedIndices = null) {
     const inv = invertMatrix(XtX);
     if (!inv) continue;
 
-    // Verify conditioning: ||inv * XtX - I||_inf < 1e-5
     const check = matMul(inv, XtX);
     let maxErr = 0;
     let allFinite = true;
@@ -717,7 +905,6 @@ export function computeCusumTests(model, usedIndices = null) {
     };
   }
 
-  // Recursive residuals via Sherman-Morrison / Kalman update
   const m = n - r0;
   const recRes = new Array(m);
   const obsNumbers = new Array(m);
@@ -728,7 +915,6 @@ export function computeCusumTests(model, usedIndices = null) {
     const xt = Xw[t];
     const yt = yw[t];
 
-    // Px = P * xt
     const Px = new Array(p).fill(0);
     let xPx = 0;
     let pred = 0;
@@ -749,7 +935,6 @@ export function computeCusumTests(model, usedIndices = null) {
       ? usedIndices[t] + 1
       : t + 1;
 
-    // Update beta and P symmetrically
     for (let a = 0; a < p; a++) beta[a] += (Px[a] / ft) * vt;
     for (let a = 0; a < p; a++) {
       for (let b = a; b < p; b++) {
@@ -761,13 +946,9 @@ export function computeCusumTests(model, usedIndices = null) {
   }
 
   if (sumW2 <= 1e-15) {
-    return {
-      valid: false,
-      reason: "Recursive residuals have zero variance (perfect fit)."
-    };
+    return { valid: false, reason: "Recursive residuals have zero variance (perfect fit)." };
   }
 
-  // 1. CUSUM Path & 5% Critical Boundaries (a = 0.948 for alpha = 0.05)
   const sHat = Math.sqrt(sumW2 / m);
   const a05 = 0.948;
   const sqrtM = Math.sqrt(m);
@@ -799,7 +980,6 @@ export function computeCusumTests(model, usedIndices = null) {
 
   const cusumP = cusumPValue(maxNormA);
 
-  // 2. CUSUM of Squares Path & Exact 5% Critical Boundaries (Pyke 1959 / Durbin 1969)
   const nPrime = 0.5 * m - 1;
   const c05 = solveCusumSqCrit(nPrime, 0.05);
 
@@ -863,24 +1043,16 @@ export function computeCusumTests(model, usedIndices = null) {
 }
 
 /* ============================================================================
- * 6. RESIDUALS STATISTICS SUMMARY & CASEWISE DIAGNOSTICS
+ * 7. RESIDUALS STATISTICS SUMMARY & CASEWISE DIAGNOSTICS (WITH MAHALANOBIS)
  * ========================================================================== */
 
-/**
- * Computes SPSS-style Residuals Statistics summary table and Casewise Diagnostics
- * (flagged cases where |Std. Residual| > threshold) along with influence counts.
- *
- * @param {Object} model - Output from fitLinearModel()
- * @param {Object} opts
- * @param {number[]} [opts.usedIndices=null] - Original 0-based row indices from DataStore
- * @param {number} [opts.outlierThreshold=3] - Absolute ZRESID cutoff (default 3.0)
- */
 export function computeResidualsSummaryAndCasewise(model, {
   usedIndices = null,
   outlierThreshold = 3.0
 } = {}) {
   const n = model.n;
   const p = model.rank;
+  const numPreds = Math.max(1, model.dfReg);
   const d = model.diagnostics;
   const y = model.data.y;
   const cutoff = Number.isFinite(outlierThreshold) && outlierThreshold > 0 ? outlierThreshold : 3.0;
@@ -892,27 +1064,34 @@ export function computeResidualsSummaryAndCasewise(model, {
     { metric: "Std. Residual (ZRESID)", ...arrayStats(d.zResid) },
     { metric: "Stud. Residual (SRESID)", ...arrayStats(d.sResid) },
     { metric: "Stud. Deleted Residual (SDRESID)", ...arrayStats(d.sdResid) },
-    { metric: "Leverage (h)", ...arrayStats(d.leverage) },
+    { metric: "Mahalanobis Distance", ...arrayStats(d.mahalanobis) },
+    { metric: "Centered Leverage (h)", ...arrayStats(d.leverage) },
     { metric: "Cook's Distance", ...arrayStats(d.cooksD) },
     { metric: "DFFITS", ...arrayStats(d.dffits) }
   ];
 
   const leverageCutoff = (2 * p) / n;
   const cooksCutoff = 4 / n;
+  const mahalanobisCutoff = chiSquareQuantile(0.999, numPreds);
 
   const flaggedCases = [];
   let highLeverageCount = 0;
   let highCooksCount = 0;
+  let highMahalanobisCount = 0;
   let maxCooksD = 0;
   let maxLeverage = 0;
+  let maxMahalanobis = 0;
 
   for (let i = 0; i < n; i++) {
     const lev = d.leverage[i];
     const cd = d.cooksD[i];
+    const md = d.mahalanobis[i];
     if (lev > maxLeverage) maxLeverage = lev;
     if (cd > maxCooksD) maxCooksD = cd;
+    if (md > maxMahalanobis) maxMahalanobis = md;
     if (lev > leverageCutoff) highLeverageCount++;
     if (cd > cooksCutoff) highCooksCount++;
+    if (Number.isFinite(mahalanobisCutoff) && md > mahalanobisCutoff) highMahalanobisCount++;
 
     if (Math.abs(d.zResid[i]) > cutoff) {
       flaggedCases.push({
@@ -924,8 +1103,11 @@ export function computeResidualsSummaryAndCasewise(model, {
         residual: d.residuals[i],
         zResid: d.zResid[i],
         sResid: d.sResid[i],
+        sdResid: d.sdResid[i],
+        mahalanobis: md,
         leverage: lev,
-        cooksD: cd
+        cooksD: cd,
+        dffits: d.dffits[i]
       });
     }
   }
@@ -941,7 +1123,10 @@ export function computeResidualsSummaryAndCasewise(model, {
       maxLeverage,
       cooksCutoff,
       highCooksCount,
-      maxCooksD
+      maxCooksD,
+      mahalanobisCutoff,
+      highMahalanobisCount,
+      maxMahalanobis
     }
   };
 }
