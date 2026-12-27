@@ -1,4 +1,4 @@
-# SPEC.md — Statistikian Analytic Tools (SAT) v1.3
+# SPEC.md — Statistikian Analytic Tools (SAT) v1.4
 
 Dokumen ini adalah kontrak arsitektur tunggal (*Single Source of Truth*) untuk pengembangan, integrasi 35 modul analitik, pengujian di GitHub Pages, dan migrasi hosting **SAT (Statistikian Analytic Tools)**. Seluruh sesi pengembangan lintas percakapan wajib mematuhi spesifikasi ini.
 
@@ -16,13 +16,13 @@ Dokumen ini adalah kontrak arsitektur tunggal (*Single Source of Truth*) untuk p
 
 ---
 
-## 2. Struktur Direktori Proyek (Baseline Terverifikasi v1.3)
+## 2. Struktur Direktori Proyek (Baseline Terverifikasi v1.4)
 
 ```text
 sat-app/
 ├── .nojekyll                        # Wajib: menonaktifkan filter Jekyll di GitHub Pages
 ├── index.html                       # Entry point tunggal (App Shell bergaya JASP + CTA Banner)
-├── SPEC.md                          # Dokumen kontrak arsitektur ini (v1.3)
+├── SPEC.md                          # Dokumen kontrak arsitektur ini (v1.4)
 ├── css/
 │   ├── tokens.css                   # Variabel warna, tipografi, dimensi layout
 │   ├── layout.css                   # Top Bar, Ribbon, Dropdown Groups, Welcome, Modal
@@ -69,7 +69,10 @@ sat-app/
         │   ├── anovaManova.js       # status: "ready" (ANOVA, MANOVA, ANCOVA, MANCOVA + Contrasts)
         │   ├── rmCore.js            # Shared Repeated Measures Engine (Sphericity, GG/HF/LB, Contrasts, Friedman)
         │   ├── rmPanel.js           # Custom Panel SPSS-style untuk Repeated Measures
-        │   └── rmAnovaManova.js     # status: "ready" (RM-ANOVA, RM-MANOVA, RM-ANCOVA, RM-MANCOVA)
+        │   ├── rmAnovaManova.js     # status: "ready" (RM-ANOVA, RM-MANOVA, RM-ANCOVA, RM-MANCOVA)
+        │   ├── chiSquareCore.js     # Shared Contingency Table Engine (Crosstab, Chi2, Fisher, MC, CMH, SVG Bar)
+        │   ├── chiSquare.js         # status: "ready" (Chi-Square & Nominal Crosstabs + Layer/CMH/Kappa/McNemar)
+        │   └── spearmanKendall.js   # status: "ready" (Spearman, Kendall tau-a/b/c, Gamma, Somers' d, J-T, Bubble SVG)
         ├── regression/
         ├── panel/
         ├── timeseries/
@@ -94,7 +97,10 @@ Modul baru dilarang menduplikasi fungsi inversi matriks atau distribusi probabil
 - **`js/core/math/linalg.js`:** `zeros`, `identity`, `cloneMatrix`, `transpose`, `dot`, `matMul`, `matVecMul`, `addMat`, `subMat`, `scaleMat`, `trace`, `solveLinear`, `invertMatrix`, `cholesky`, `qrDecomposition`, `olsSolveQR`, `jacobiEigen`.
 - **`js/core/math/distributions.js`:** `logGamma`, `regularizedGammaP`, `regularizedIncompleteBeta(x, a, b)` *(perhatikan urutan argumen: `x` di posisi pertama, bukan ketiga)*, `normalPDF`, `normalCDF`, `normalQuantile`, `studentTCDF`, `studentTPValueTwoTailed`, `studentTQuantile`, `chiSquareCDF`, `chiSquarePValue`, `chiSquareQuantile`, `fCDF`, `fPValue`, `fQuantile`.
 - **`js/core/math/optimizers.js`:** `createSeededRNG`, `nelderMead`, `runIRLS`, `runBootstrap`.
-- **Reusable GLM Modules (`js/modules/hypothesis/`):** Modul rumpun **Regression** dan **Multivariate** dapat langsung mengimpor mesin terverifikasi SPSS dari `glmCore.js` (`qrRankRevealing`, `fitMultivariateQR` OLS/WLS, `computeRobustSE` HC0–HC4, `noncentralFCDF`, `computeObservedPower`, `computeMultivariateTests`) serta `glmDiagnostics.js` (`shapiroWilkTest`, `computeModifiedBreuschPagan`, `computeWhiteTest`, `computeBoxMTest`, `computeBartlettSphericity`, `studentizedRangePValue`, `studentizedRangeQuantile`).
+- **Reusable Hypothesis/GLM Modules (`js/modules/hypothesis/`):**
+  - `glmCore.js`: `qrRankRevealing`, `fitMultivariateQR` (OLS/WLS), `computeRobustSE` (HC0–HC4), `noncentralFCDF`, `computeObservedPower`, `computeMultivariateTests` — siap dipakai ulang untuk rumpun **Regression** dan **Multivariate**.
+  - `glmDiagnostics.js`: `shapiroWilkTest`, `computeModifiedBreuschPagan`, `computeWhiteTest`, `computeBoxMTest`, `computeBartlettSphericity`, `studentizedRangePValue`, `studentizedRangeQuantile`.
+  - `chiSquareCore.js`: `buildContingencyTable`, `compactContingencyTable`, `sortCategories`, `isCategoryValueNumeric`, `computeChiSquareTests`, `computeMonteCarloExact`, `computeMantelHaenszel`, `buildClusteredBarSVG`.
 
 ### 3.3 Spesifikasi Teknis WebR (`js/core/webrRuntime.js`)
 - Dikunci secara eksplisit ke **`ChannelType.PostMessage`** agar stabil 100% di GitHub Pages dan hosting standar tanpa header `COOP`/`COEP` (`SharedArrayBuffer`) dan tanpa `coi-serviceworker`.
@@ -112,7 +118,7 @@ Modul baru dilarang menduplikasi fungsi inversi matriks atau distribusi probabil
 
 ## 5. Taksonomi Menu Top Ribbon (8 Kategori — 35 Modul)
 
-Seluruh kategori Ribbon berstatus *disabled* sebelum dataset dimuat, kecuali kategori bertanda `requiresData: false` (**Utilities**). Progress saat ini: **7 / 35 modul `ready`**.
+Seluruh kategori Ribbon berstatus *disabled* sebelum dataset dimuat, kecuali kategori bertanda `requiresData: false` (**Utilities**). Progress saat ini: **9 / 35 modul `ready`** (kategori **Descriptives** & **Hypothesis** 100% selesai).
 
 | Kategori | Sub-Menu Analisis (ID Modul) | Path Target (`js/modules/...`) | Target Engine | Status |
 |---|---|---|---|---|
@@ -123,7 +129,7 @@ Seluruh kategori Ribbon berstatus *disabled* sebelum dataset dimuat, kecuali kat
 | | Paired T-Test & Wilcoxon (`paired-t-wilcoxon`) | `hypothesis/pairedTWilcoxon.js` | `js-sync` | `ready` |
 | | ANOVA, MANOVA, ANCOVA & MANCOVA (`anova-manova`) | `hypothesis/anovaManova.js` | `js-sync` | `ready` |
 | | Repeated Measures ANOVA & MANOVA (`rm-anova-manova`) | `hypothesis/rmAnovaManova.js` | `js-sync` | `ready` |
-| | Chi-Square Test (`chi-square`) | `hypothesis/chiSquare.js` | `js-sync` | `ready` |
+| | Chi-Square & Crosstabs (`chi-square`) | `hypothesis/chiSquare.js` | `js-sync` | `ready` |
 | | Spearman & Kendall's Tau (`spearman-kendall`) | `hypothesis/spearmanKendall.js` | `js-sync` | `ready` |
 | **Regression** | *Linear & IV:* Simple Linear Regression (`simple-linear-regression`) | `regression/simpleLinear.js` | `js-sync` | `planned` |
 | | *Linear & IV:* Multiple Linear Regression (`multiple-linear-regression`) | `regression/multipleLinear.js` | `js-sync` | `planned` |
@@ -333,8 +339,8 @@ Setiap fungsi `run()` wajib mengembalikan larik `blocks` yang hanya terdiri dari
 ## 10. Protokol Sesi Migrasi ST Engine (Untuk Sesi Chat Baru)
 
 Setiap kali membuka sesi chat baru untuk migrasi modul ST Engine:
-1. **Lampirkan file `SPEC.md` v1.3 ini** bersama kode ST Engine lama (1 modul per giliran agar presisi rumus terjaga).
-2. **Konversi ke Vanilla JS First:** Buang seluruh UI lama, pembaca CSV lama, tombol ekspor lama, serta blok teks kesimpulan/keterangan/penjelasan; manfaatkan `js/core/math/` dan pustaka reusable (`glmCore.js`, `glmDiagnostics.js`, `glmPlots.js`) atau `js-worker` sebelum mempertimbangkan WebR.
+1. **Lampirkan file `SPEC.md` v1.4 ini** bersama kode ST Engine lama (1 modul per giliran agar presisi rumus terjaga).
+2. **Konversi ke Vanilla JS First:** Buang seluruh UI lama, pembaca CSV lama, tombol ekspor lama, serta blok teks kesimpulan/keterangan/penjelasan; manfaatkan `js/core/math/` dan pustaka reusable (`glmCore.js`, `glmDiagnostics.js`, `glmPlots.js`, `chiSquareCore.js`) atau `js-worker` sebelum mempertimbangkan WebR.
 3. **Gunakan `dataContext.formatValueLabel()`** untuk setiap variabel kategori/grup/faktor agar SPSS-style Value Labels otomatis tampil pada output.
 4. **Aktifkan di `js/core/registry.js`:** Ubah `status: "planned"` menjadi `status: "ready"` (dan sesuaikan `engine` bila berubah).
 5. **Verifikasi Paritas Numerik:** Uji modul di SAT melawan SPSS/JASP/ST Engine lama menggunakan dataset yang sama hingga presisi 3–4 digit di belakang koma sebelum berlanjut ke modul berikutnya.
