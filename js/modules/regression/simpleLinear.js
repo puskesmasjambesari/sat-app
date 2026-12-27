@@ -1,13 +1,12 @@
 /**
- * simpleLinear.js — Simple Linear Regression with Classical Assumptions,
- * Parameter Stability (CUSUM / CUSUMSQ), and Static/Dynamic Forecasting.
+ * simpleLinear.js — Simple Linear Regression with Classical Assumptions
+ * and Parameter Stability Tests (CUSUM / CUSUMSQ).
  * Compliant with SAT SPEC.md v1.4 (100% English UI, APA Tables, Zero Narrative).
  */
 
 import {
   fitLinearModel,
-  computeDescriptivesAndCorrelations,
-  computeForecast
+  computeDescriptivesAndCorrelations
 } from "./linearCore.js";
 
 import {
@@ -27,8 +26,7 @@ import {
   buildOutlierIndexSVG,
   buildCooksDistanceSVG,
   buildCusumSVG,
-  buildCusumSqSVG,
-  buildForecastSVG
+  buildCusumSqSVG
 } from "./linearPlots.js";
 
 /* ============================================================================
@@ -44,34 +42,6 @@ function getSingleSlotVar(slots, slotId) {
 
 function isValidNumber(v) {
   return typeof v === "number" && Number.isFinite(v);
-}
-
-/**
- * Extracts trailing future X rows from DataStore where Y is missing/null
- * but X is valid (EViews-style out-of-sample exogenous predictor detection).
- */
-function extractTrailingFutureX(dataContext, yName, xName, usedIndices) {
-  if (!usedIndices || usedIndices.length === 0) return [];
-  const yCol = dataContext.getColumn(yName);
-  const xCol = dataContext.getColumn(xName);
-  if (!Array.isArray(yCol) || !Array.isArray(xCol)) return [];
-
-  const lastUsed = usedIndices[usedIndices.length - 1];
-  const totalRows = Math.min(yCol.length, xCol.length);
-  const futureRows = [];
-
-  for (let r = lastUsed + 1; r < totalRows; r++) {
-    const yVal = yCol[r];
-    const xVal = xCol[r];
-    const yMissing = yVal === null || yVal === undefined || !Number.isFinite(Number(yVal));
-    const xValid = xVal !== null && xVal !== undefined && Number.isFinite(Number(xVal));
-    if (yMissing && xValid) {
-      futureRows.push([Number(xVal)]);
-    } else if (!yMissing) {
-      break;
-    }
-  }
-  return futureRows;
 }
 
 function formatPInline(p) {
@@ -297,60 +267,6 @@ export default {
       ]
     },
     {
-      group: "Forecasting (EViews-Style)",
-      collapsed: true,
-      items: [
-        {
-          id: "enableForecast",
-          type: "checkbox",
-          label: "Enable out-of-sample forecasting",
-          default: false
-        },
-        {
-          id: "forecastMode",
-          type: "select",
-          label: "Forecast method",
-          default: "static",
-          choices: [
-            { value: "static", label: "Static (1-step / Structural)" },
-            { value: "dynamic", label: "Dynamic (Multi-step Recursive)" }
-          ],
-          dependsOn: "enableForecast"
-        },
-        {
-          id: "forecastHorizon",
-          type: "number",
-          label: "Forecast horizon (1–24 periods)",
-          default: 5,
-          min: 1,
-          max: 24,
-          step: 1,
-          dependsOn: "enableForecast"
-        },
-        {
-          id: "forecastXRule",
-          type: "select",
-          label: "Future X projection rule",
-          default: "auto",
-          choices: [
-            { value: "auto", label: "Auto (Dataset X, else Trend/AR(1))" },
-            { value: "trend", label: "Linear Time Trend" },
-            { value: "ar1", label: "AR(1) Recursive" },
-            { value: "last", label: "Last Observed Value (LOCF)" },
-            { value: "mean", label: "Sample Mean" }
-          ],
-          dependsOn: "enableForecast"
-        },
-        {
-          id: "forecastPlot",
-          type: "checkbox",
-          label: "Include forecast plot",
-          default: true,
-          dependsOn: "enableForecast"
-        }
-      ]
-    },
-    {
       group: "Plots",
       collapsed: true,
       items: [
@@ -464,13 +380,6 @@ export default {
           errors.push(`WLS Weight variable (${wName}) must contain strictly positive values (> 0).`);
           break;
         }
-      }
-    }
-
-    if (opts.enableForecast) {
-      const h = Number(opts.forecastHorizon);
-      if (!Number.isFinite(h) || h < 1 || h > 24) {
-        errors.push("Forecast horizon must be an integer between 1 and 24.");
       }
     }
 
@@ -1098,97 +1007,7 @@ export default {
     }
 
     // ------------------------------------------------------------------------
-    // BLOCK I: FORECASTING (EVIEWS-STYLE STATIC & DYNAMIC, 1–24 PERIODS)
-    // ------------------------------------------------------------------------
-    if (opts.enableForecast) {
-      const forecastMode = opts.forecastMode === "dynamic" ? "dynamic" : "static";
-      const forecastHorizon = Math.max(1, Math.min(24, Math.round(Number(opts.forecastHorizon) || 5)));
-      const forecastXRule = opts.forecastXRule || "auto";
-      const futureXRows = extractTrailingFutureX(dataContext, yName, xName, mat.usedIndices);
-
-      const fcRes = computeForecast(model, {
-        mode: forecastMode,
-        horizon: forecastHorizon,
-        xRule: forecastXRule,
-        futureXRows,
-        ciLevel
-      });
-
-      const ev = fcRes.evaluation;
-      blocks.push({
-        id: "tbl_forecast_eval",
-        type: "table",
-        title: "Forecast Evaluation Metrics (In-Sample)",
-        columns: [
-          { key: "metric", label: "Evaluation Metric", align: "left", format: "text" },
-          { key: "value", label: "Value", align: "right", format: "number", decimals: 4 }
-        ],
-        rows: [
-          { metric: "Root Mean Squared Error (RMSE)", value: ev.rmse },
-          { metric: "Mean Absolute Error (MAE)", value: ev.mae },
-          { metric: "Mean Absolute Percentage Error (MAPE, %)", value: ev.mape },
-          { metric: "Symmetric MAPE (SMAPE, %)", value: ev.smape },
-          { metric: "Theil Inequality Coefficient (U1)", value: ev.theilU1 },
-          { metric: "  Bias Proportion", value: ev.biasProportion },
-          { metric: "  Variance Proportion", value: ev.varianceProportion },
-          { metric: "  Covariance Proportion", value: ev.covarianceProportion },
-          { metric: "Theil U2 Coefficient", value: ev.theilU2 }
-        ],
-        footnotes: [
-          `Note. Computed across estimation sample (N = ${model.n}). Bias + Variance + Covariance proportions sum to 1.000.`
-        ]
-      });
-
-      const fcRows = fcRes.forecasts.map((f) => ({
-        step: `t + ${f.step}`,
-        period: f.period,
-        xVal: f.xValues[xName],
-        xSource: f.xSource,
-        forecast: f.forecast,
-        se: f.se,
-        lower: f.lower,
-        upper: f.upper
-      }));
-
-      const fcNotes = [
-        `Note. Method: ${forecastMode === "dynamic" ? `Dynamic multi-step forecast with AR(1) error persistence (ρ₁ = ${fcRes.rho1.toFixed(3)})` : "Static structural forecast"}; ${ciLevel}% prediction intervals use t-distribution (df = ${model.dfRes}).`
-      ];
-      if (fcRes.usedDatasetXCount > 0) {
-        fcNotes.push(`${fcRes.usedDatasetXCount} forecast step(s) used trailing observed ${xName} values from the dataset where ${yName} was blank.`);
-      }
-
-      blocks.push({
-        id: "tbl_forecast_values",
-        type: "table",
-        title: `${forecastMode === "dynamic" ? "Dynamic" : "Static"} Forecast Table (${forecastHorizon} Periods)`,
-        columns: [
-          { key: "step", label: "Horizon", align: "left", format: "text" },
-          { key: "period", label: "Period", align: "right", format: "integer" },
-          { key: "xVal", label: xName, align: "right", format: "number", decimals: 3 },
-          { key: "xSource", label: "X Source", align: "left", format: "text" },
-          { key: "forecast", label: `Forecast (${yName})`, align: "right", format: "number", decimals: 3 },
-          { key: "se", label: "Forecast SE", align: "right", format: "number", decimals: 3 },
-          { key: "lower", label: `Lower ${ciLevel}% PI`, align: "right", format: "number", decimals: 3 },
-          { key: "upper", label: `Upper ${ciLevel}% PI`, align: "right", format: "number", decimals: 3 }
-        ],
-        rows: fcRows,
-        footnotes: fcNotes
-      });
-
-      if (opts.forecastPlot !== false) {
-        blocks.push({
-          id: "chart_forecast",
-          type: "chart",
-          title: `${forecastMode === "dynamic" ? "Dynamic" : "Static"} Forecast Plot`,
-          renderType: "svg",
-          svg: buildForecastSVG(model, fcRes),
-          footnotes: [`Note. Shaded region shows ${ciLevel}% out-of-sample prediction interval across ${forecastHorizon} period(s).`]
-        });
-      }
-    }
-
-    // ------------------------------------------------------------------------
-    // BLOCK J: DIAGNOSTIC SVG PLOTS (OPTIONAL)
+    // BLOCK I: DIAGNOSTIC SVG PLOTS (OPTIONAL)
     // ------------------------------------------------------------------------
     if (opts.plotScatter) {
       blocks.push({
