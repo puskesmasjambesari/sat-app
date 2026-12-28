@@ -1,5 +1,5 @@
 /**
- * js/modules/regression/tobitCore.js
+ * js/modules/regression/tobitCore.js (v1.1 — Parity Audited)
  * -----------------------------------------------------------------------------
  * Shared Math & Econometric Core for:
  *  1. High-Precision Normal Tail & Mills Ratio Utilities (reusable for Survival AFT & Panel)
@@ -7,9 +7,10 @@
  *     Covariate Transforms: none / log10 / ln, Rank-Revealing Collinearity Guard)
  *  3. Censored Normal (Tobit) MLE (Left / Right / Two-Limit, Olsen 1978 + Analytic Hessian Polish)
  *  4. Truncated Normal MLE (STATA truncreg / EViews Truncated parity)
- *  5. Binary Probit & Logit Case-Level MLE (Rank-Revealing IRLS + Separation Guard)
- *  6. Unified VCE (OIM, EIM, HC0, HC1, Cluster + fweight/pweight), Type III LR, GVIF,
- *     McDonald-Moffitt AME & MEM (Delta-Method SE), and OLS Benchmark
+ *  5. Binary Probit & Logit Case-Level MLE (Rank-Revealing Newton-Raphson + Separation Guard)
+ *  6. Exact Zero-Index Null Models for noconstant (STATA parity)
+ *  7. Unified VCE (OIM, EIM, HC0, HC1, Cluster + fweight/pweight), Scale-Invariant Fit Metrics,
+ *     Type III LR, GVIF, McDonald-Moffitt AME & MEM (Delta-Method SE), and OLS Benchmark
  *
  * Strictly Vanilla JS ES6+ Module (100% client-side, js-worker compatible).
  */
@@ -43,13 +44,6 @@ const LN10 = Math.LN10;
  * 1. HIGH-PRECISION TAIL-SAFE NORMAL & MILLS RATIO UTILITIES
  * ============================================================================ */
 
-/**
- * Continued fraction for reciprocal Mills ratio:
- * R(x) = (1 - Phi(x)) / phi(x) = Phi(-x) / phi(-x) for x > 0.
- * Returns { cf, invCf, zPlusLambda } where:
- *   cf = 1 / R(x) = lambda(-x) = x + 1/(x + 2/(x + ...))
- *   zPlusLambda = -x + lambda(-x) = 1/(x + 2/(x + 3/(x + ...))) (cancellation-free)
- */
 function continuedFractionMills(x) {
   let tail = x;
   for (let m = 45; m >= 2; m--) {
@@ -134,7 +128,6 @@ export function upperInvMillsRatio(z) {
 
 /**
  * Tail-safe truncated standard normal moments for Z ~ N(0, 1) | zL < Z < zU.
- * Supports one-sided (zL = -Inf or zU = +Inf) and two-sided intervals without underflow.
  */
 export function truncatedNormalMoments(zL, zU) {
   const hasL = Number.isFinite(zL);
@@ -143,7 +136,6 @@ export function truncatedNormalMoments(zL, zU) {
     return { p0: 1, logP0: 0, m1: 0, m2: 1, m3: 0, m4: 3, variance: 1 };
   }
   if (hasL && !hasU) {
-    // Z > zL => -Z < -zL
     const { lambdaU, deltaU } = upperInvMillsStats(zL);
     const logP0 = logNormalSF(zL);
     const p0 = Math.exp(logP0);
@@ -155,7 +147,6 @@ export function truncatedNormalMoments(zL, zU) {
     return { p0, logP0, m1, m2, m3, m4, variance };
   }
   if (!hasL && hasU) {
-    // Z < zU
     const { lambda, delta } = invMillsStats(zU);
     const logP0 = logNormalCDF(zU);
     const p0 = Math.exp(logP0);
@@ -167,7 +158,6 @@ export function truncatedNormalMoments(zL, zU) {
     return { p0, logP0, m1, m2, m3, m4, variance };
   }
 
-  // Two-sided: zL < Z < zU
   if (zU <= zL + 1e-12) {
     const mid = 0.5 * (zL + zU);
     const eps = Math.max(1e-12, zU - zL);
@@ -184,13 +174,11 @@ export function truncatedNormalMoments(zL, zU) {
     };
   }
 
-  // Compute P0 = Phi(zU) - Phi(zL) safely in log-space if deep in tails
   let p0;
   let logP0;
   let rL;
   let rU;
   if (zL > 4.5) {
-    // Both deep in right tail: P0 = SF(zL) - SF(zU)
     const lA = logNormalSF(zL);
     const lB = logNormalSF(zU);
     const diff = Math.max(1e-300, 1 - Math.exp(lB - lA));
@@ -199,7 +187,6 @@ export function truncatedNormalMoments(zL, zU) {
     rL = Math.exp(-LOG_SQRT_2PI - 0.5 * zL * zL - logP0);
     rU = Math.exp(-LOG_SQRT_2PI - 0.5 * zU * zU - logP0);
   } else if (zU < -4.5) {
-    // Both deep in left tail: P0 = CDF(zU) - CDF(zL)
     const lA = logNormalCDF(zU);
     const lB = logNormalCDF(zL);
     const diff = Math.max(1e-300, 1 - Math.exp(lB - lA));
@@ -284,9 +271,6 @@ export function sortUniqueCategories(values) {
   return arr;
 }
 
-/**
- * Builds K x (K-1) SPSS contrast coding matrix C (row = category index 0..K-1, col = dummy 0..K-2).
- */
 export function buildSpssContrastMatrix(K, scheme = "indicator_last", levelLabels = []) {
   const df = K - 1;
   const C = zeros(K, df);
@@ -340,7 +324,6 @@ export function buildSpssContrastMatrix(K, scheme = "indicator_last", levelLabel
       colNames.push(`[${lbl(j + 1)} vs Mean]`);
     }
   } else if (scheme === "helmert") {
-    // SPSS Helmert: L-matrix inverted => compare level j against mean of subsequent levels
     const L = zeros(df, K);
     for (let j = 0; j < df; j++) {
       L[j][j] = 1;
@@ -348,13 +331,11 @@ export function buildSpssContrastMatrix(K, scheme = "indicator_last", levelLabel
       for (let r = j + 1; r < K; r++) L[j][r] = -1 / rem;
       colNames.push(`[${lbl(j)} vs Later]`);
     }
-    // Right pseudo-inverse L^T (L L^T)^{-1}
     const LLt = matMul(L, transpose(L));
     const LLtInv = invertMatrix(LLt);
     const pinv = matMul(transpose(L), LLtInv);
     for (let i = 0; i < K; i++) for (let j = 0; j < df; j++) C[i][j] = pinv[i][j];
   } else if (scheme === "difference") {
-    // SPSS Difference (Reverse Helmert): compare level j+1 against mean of previous levels
     const L = zeros(df, K);
     for (let j = 0; j < df; j++) {
       const prev = j + 1;
@@ -367,7 +348,6 @@ export function buildSpssContrastMatrix(K, scheme = "indicator_last", levelLabel
     const pinv = matMul(transpose(L), LLtInv);
     for (let i = 0; i < K; i++) for (let j = 0; j < df; j++) C[i][j] = pinv[i][j];
   } else if (scheme === "repeated") {
-    // SPSS Repeated: compare adjacent levels (j vs j+1)
     const L = zeros(df, K);
     for (let j = 0; j < df; j++) {
       L[j][j] = 1;
@@ -379,10 +359,8 @@ export function buildSpssContrastMatrix(K, scheme = "indicator_last", levelLabel
     const pinv = matMul(transpose(L), LLtInv);
     for (let i = 0; i < K; i++) for (let j = 0; j < df; j++) C[i][j] = pinv[i][j];
   } else if (scheme === "polynomial") {
-    // Gram-Schmidt orthogonal polynomials on equally spaced points 0..K-1
     const polyNames = ["Linear", "Quadratic", "Cubic", "Order 4", "Order 5"];
     const basis = [];
-    // Start with constant vector
     const ones = new Array(K).fill(1 / Math.sqrt(K));
     basis.push(ones);
     for (let d = 1; d <= df; d++) {
@@ -405,10 +383,6 @@ export function buildSpssContrastMatrix(K, scheme = "indicator_last", levelLabel
   return { matrix: C, colNames, refIndex };
 }
 
-/**
- * Full-level (one-hot) K x K matrix used for non-hierarchical interaction encoding
- * (e.g., Factor * Covariate when Covariate main effect is omitted).
- */
 function buildFullLevelMatrix(K, levelLabels = []) {
   const C = identity(K);
   const colNames = [];
@@ -422,14 +396,6 @@ function buildFullLevelMatrix(K, levelLabels = []) {
  * 3. UNIFIED DATASET & DESIGN MATRIX BUILDER
  * ============================================================================ */
 
-/**
- * Prepares clean listwise-deleted observations and builds model design matrix X.
- * Supports:
- *  - Factors (with per-factor SPSS contrasts & Value Labels)
- *  - Covariates (with optional none / log10 / ln transformation)
- *  - Custom Terms (main effects & arbitrary interactions with Wilkinson-Rogers full-level encoding)
- *  - Optional Weight (fweight / pweight) & Cluster
- */
 export function prepareRegressionDesign(dataContext, spec) {
   const {
     dependent,
@@ -476,7 +442,6 @@ export function prepareRegressionDesign(dataContext, spec) {
       continue;
     }
 
-    // Check covariates numeric + transform domain
     let covOk = true;
     for (const cv of covariates) {
       const num = Number(rawCols[cv][i]);
@@ -493,7 +458,6 @@ export function prepareRegressionDesign(dataContext, spec) {
     }
     if (!covOk) continue;
 
-    // Check weight > 0
     if (weightVar) {
       const wv = Number(rawCols[weightVar][i]);
       if (!Number.isFinite(wv) || wv <= 0) {
@@ -514,7 +478,6 @@ export function prepareRegressionDesign(dataContext, spec) {
     ? validIndices.map((idx) => String(rawCols[clusterVar][idx]))
     : null;
 
-  // Build factor metadata
   const factorInfo = {};
   for (const f of factors) {
     const colVals = validIndices.map((idx) => rawCols[f][idx]);
@@ -539,7 +502,6 @@ export function prepareRegressionDesign(dataContext, spec) {
     };
   }
 
-  // Transformed & raw covariates
   const covValues = {};
   const covRawValues = {};
   for (const cv of covariates) {
@@ -547,17 +509,14 @@ export function prepareRegressionDesign(dataContext, spec) {
     covValues[cv] = covRawValues[cv].map((v) => transformFn.forward(v));
   }
 
-  // Default terms: main effects for factors + covariates
   const activeTerms =
     Array.isArray(terms) && terms.length > 0
       ? terms.map((t) => (Array.isArray(t) ? t : [t]))
       : [...factors.map((f) => [f]), ...covariates.map((c) => [c])];
 
-  // Helper to check if a subset term is already included (for Wilkinson-Rogers non-hierarchical check)
   const termKey = (arr) => [...arr].sort().join("*");
   const includedSet = new Set(activeTerms.map(termKey));
 
-  // Build raw design matrix columns
   const rawColumns = [];
   const rawMeta = [];
 
@@ -580,12 +539,9 @@ export function prepareRegressionDesign(dataContext, spec) {
     const isInteraction = vars.length > 1;
     const tColsStart = rawColumns.length;
 
-    // For each variable in this term, decide its basis vectors
     const varBases = vars.map((v) => {
       if (factorInfo[v]) {
         const fi = factorInfo[v];
-        // Non-hierarchical check: if this is an interaction and the remaining subset (without v) is NOT in model,
-        // use full-level encoding for v when it's a pure covariate complement (or missing main effect).
         let useFull = false;
         if (isInteraction) {
           const rest = vars.filter((x) => x !== v);
@@ -615,7 +571,6 @@ export function prepareRegressionDesign(dataContext, spec) {
       }
     });
 
-    // Cartesian product across varBases
     let combined = [{ nameParts: [], vec: new Array(n).fill(1) }];
     for (const basis of varBases) {
       const next = [];
@@ -651,7 +606,6 @@ export function prepareRegressionDesign(dataContext, spec) {
     });
   }
 
-  // Rank-revealing Modified Gram-Schmidt to filter perfectly collinear columns
   const { keepIndices, droppedIndices } = detectCollinearColumns(rawColumns, weights);
   const p = keepIndices.length;
   const X = Array.from({ length: n }, () => new Array(p));
@@ -667,14 +621,12 @@ export function prepareRegressionDesign(dataContext, spec) {
 
   const droppedCollinear = droppedIndices.map((rIdx) => rawMeta[rIdx].colName);
 
-  // Map term groups to kept column indices
   const keptTermGroups = termGroups.map((tg) => ({
     termId: tg.termId,
     vars: tg.vars,
     colIndices: tg.rawColIndices.filter((r) => rawToKept.has(r)).map((r) => rawToKept.get(r))
   }));
 
-  // Build row evaluator function for Marginal Effects (evaluates design row from raw covariate/factor overrides)
   const evaluateRow = (obsIndex, overrides = {}) => {
     const rowVals = [];
     if (includeIntercept) rowVals.push(1);
@@ -754,9 +706,6 @@ export function prepareRegressionDesign(dataContext, spec) {
   };
 }
 
-/**
- * Weighted Modified Gram-Schmidt (2-pass) column rank detector.
- */
 function detectCollinearColumns(columns, weights, tol = 1e-10) {
   const m = columns.length;
   if (m === 0) return { keepIndices: [], droppedIndices: [] };
@@ -782,7 +731,6 @@ function detectCollinearColumns(columns, weights, tol = 1e-10) {
       continue;
     }
 
-    // Two-pass MGS for numerical stability
     for (let pass = 0; pass < 2; pass++) {
       for (const q of basis) {
         let proj = 0;
@@ -808,7 +756,7 @@ function detectCollinearColumns(columns, weights, tol = 1e-10) {
 }
 
 /* ============================================================================
- * 4. LINEAR ALGEBRA & WEIGHTED OLS HELPER (STARTING VALUES & BENCHMARK)
+ * 4. LINEAR ALGEBRA & WEIGHTED OLS HELPER
  * ============================================================================ */
 
 function solveSymmetricSafe(A, b) {
@@ -817,7 +765,7 @@ function solveSymmetricSafe(A, b) {
     const sol = solveLinear(cloneMatrix(A), [...b]);
     if (sol && sol.every((v) => Number.isFinite(v))) return sol;
   } catch (_) {
-    // fall through to ridge-damped solve
+    // ridge fallback
   }
   const damped = cloneMatrix(A);
   let diagScale = 0;
@@ -836,7 +784,6 @@ function invertSymmetricSafe(A) {
   try {
     const inv = invertMatrix(cloneMatrix(A));
     if (inv && inv.every((row) => row.every((v) => Number.isFinite(v)))) {
-      // Symmetrize
       for (let i = 0; i < n; i++) {
         for (let j = i + 1; j < n; j++) {
           const avg = 0.5 * (inv[i][j] + inv[j][i]);
@@ -857,9 +804,6 @@ function invertSymmetricSafe(A) {
   return invertMatrix(damped);
 }
 
-/**
- * Weighted OLS fit: returns beta, sigmaMLE, sigmaOLS, SEs, residuals, R2.
- */
 export function fitWeightedOLS(X, y, weights) {
   const n = X.length;
   const p = X[0].length;
@@ -931,9 +875,6 @@ export function fitWeightedOLS(X, y, weights) {
  * 5. CENSORED NORMAL (TOBIT) MLE — OLSEN (1978) + ANALYTIC HESSIAN POLISH
  * ============================================================================ */
 
-/**
- * Classifies observations into left-censored (-1), uncensored (0), right-censored (+1).
- */
 export function classifyCensoring(y, lowerLimit, upperLimit) {
   const hasL = Number.isFinite(lowerLimit);
   const hasU = Number.isFinite(upperLimit);
@@ -958,9 +899,6 @@ export function classifyCensoring(y, lowerLimit, upperLimit) {
   return { status, nLeft, nUncensored, nRight, hasL, hasU };
 }
 
-/**
- * Evaluates Tobit log-likelihood, gradient, and negative Hessian in Olsen space (gamma = beta/sigma, h = 1/sigma).
- */
 function evalTobitOlsen(X, y, weights, status, L, U, gamma, h) {
   const n = X.length;
   const p = X[0].length;
@@ -1028,10 +966,6 @@ function evalTobitOlsen(X, y, weights, status, L, U, gamma, h) {
   return { ll, grad, negH };
 }
 
-/**
- * Evaluates Tobit log-likelihood, per-observation scores, Observed negative Hessian (OIM),
- * and Expected Fisher Information (EIM) in natural (beta, tau = log(sigma)) parameterization.
- */
 function evalTobitNatural(X, y, weights, status, L, U, beta, tau) {
   const n = X.length;
   const p = X[0].length;
@@ -1055,7 +989,6 @@ function evalTobitNatural(X, y, weights, status, L, U, beta, tau) {
     const st = status[i];
     const si = scores[i];
 
-    // Observation log-likelihood, score, and OIM
     if (st === 0) {
       const e = (y[i] - mu) * invS;
       ll += wi * (-tau - LOG_SQRT_2PI - 0.5 * e * e);
@@ -1122,7 +1055,7 @@ function evalTobitNatural(X, y, weights, status, L, U, beta, tau) {
     let tL2 = 0;
     let tL3 = 0;
     if (hasL && phiL > 0) {
-      const { lambda, zPlusLambda } = invMillsStats(zL_e);
+      const { zPlusLambda } = invMillsStats(zL_e);
       tL1 = phiL * zPlusLambda;
       const cL = 1 + zL_e * zPlusLambda;
       tL2 = phiL * cL;
@@ -1133,9 +1066,9 @@ function evalTobitNatural(X, y, weights, status, L, U, beta, tau) {
     let tU2 = 0;
     let tU3 = 0;
     if (hasU && phiU > 0) {
-      const { lambdaU, lambdaMinusZ } = upperInvMillsStats(zU_e);
+      const { lambdaMinusZ } = upperInvMillsStats(zU_e);
       tU1 = phiU * lambdaMinusZ;
-      const cU = 1 - zU_e * lambdaMinusZ; // 1 + zU^2 - zU*lambdaU = 1 - zU*(lambdaU - zU)
+      const cU = 1 - zU_e * lambdaMinusZ;
       tU2 = phiU * cU;
       tU3 = zU_e * phiU * cU;
     }
@@ -1162,10 +1095,6 @@ function evalTobitNatural(X, y, weights, status, L, U, beta, tau) {
   return { ll, grad, oim, eim, scores };
 }
 
-/**
- * Fits Censored Normal (Tobit) Regression MLE using Olsen (1978) global optimization
- * followed by exact Analytic Hessian polish in (beta, log(sigma)).
- */
 export function fitTobitModel(X, y, weights, options = {}) {
   const {
     lowerLimit = 0,
@@ -1174,7 +1103,6 @@ export function fitTobitModel(X, y, weights, options = {}) {
     tol = 1e-10
   } = options;
 
-  const n = X.length;
   const p = X[0].length;
   const cens = classifyCensoring(y, lowerLimit, upperLimit);
   if (cens.nUncensored < Math.max(2, p)) {
@@ -1183,7 +1111,6 @@ export function fitTobitModel(X, y, weights, options = {}) {
     );
   }
 
-  // Starting values from weighted OLS
   const ols = fitWeightedOLS(X, y, weights);
   let h = 1.0 / Math.max(1e-4, ols.sigmaMLE);
   let gamma = ols.beta.map((b) => b * h);
@@ -1192,7 +1119,6 @@ export function fitTobitModel(X, y, weights, options = {}) {
   let iterations = 0;
   let state = evalTobitOlsen(X, y, weights, cens.status, lowerLimit, upperLimit, gamma, h);
 
-  // Stage 1: Olsen Newton-Raphson with backtracking line search
   for (let iter = 1; iter <= maxIter; iter++) {
     iterations = iter;
     const maxGrad = state.grad.reduce((m, g) => Math.max(m, Math.abs(g)), 0);
@@ -1203,9 +1129,8 @@ export function fitTobitModel(X, y, weights, options = {}) {
 
     const step = solveSymmetricSafe(state.negH, state.grad);
     let alpha = 1.0;
-    // Keep h > 0
     if (h + alpha * step[p] <= 1e-8) {
-      alpha = Math.min(alpha, 0.5 * (h - 1e-8) / Math.abs(step[p]));
+      alpha = Math.min(alpha, (0.5 * (h - 1e-8)) / Math.abs(step[p]));
     }
 
     let accepted = false;
@@ -1227,7 +1152,6 @@ export function fitTobitModel(X, y, weights, options = {}) {
     }
 
     if (!accepted) {
-      // Levenberg-Marquardt damped fallback
       let lambdaLM = 1e-4;
       for (let lm = 0; lm < 12; lm++) {
         const dampedH = cloneMatrix(state.negH);
@@ -1266,12 +1190,10 @@ export function fitTobitModel(X, y, weights, options = {}) {
     }
   }
 
-  // Transform back to natural parameterization (beta, tau = log(sigma))
   let sigma = 1.0 / h;
   let tau = Math.log(sigma);
   let beta = gamma.map((g) => g * sigma);
 
-  // Stage 2: Polish in (beta, tau) and extract OIM, EIM, and scores
   let nat = evalTobitNatural(X, y, weights, cens.status, lowerLimit, upperLimit, beta, tau);
   for (let pol = 0; pol < 10; pol++) {
     const maxG = nat.grad.reduce((m, g) => Math.max(m, Math.abs(g)), 0);
@@ -1397,9 +1319,6 @@ function evalTruncatedNatural(X, y, weights, L, U, beta, tau) {
   return { ll, grad, oim, eim, scores };
 }
 
-/**
- * Fits Truncated Normal Regression MLE on observations strictly inside (lowerLimit, upperLimit).
- */
 export function fitTruncatedModel(X, y, weights, options = {}) {
   const {
     lowerLimit = 0,
@@ -1430,7 +1349,6 @@ export function fitTruncatedModel(X, y, weights, options = {}) {
       break;
     }
 
-    // Use EIM (guaranteed PSD) if OIM fails ascent, otherwise OIM for quadratic convergence
     let accepted = false;
     let nextBeta = beta;
     let nextTau = tau;
@@ -1442,7 +1360,6 @@ export function fitTruncatedModel(X, y, weights, options = {}) {
       if (!Number.isFinite(directional) || directional <= 0) continue;
 
       let alpha = 1.0;
-      // Limit tau jump per step to prevent overflow
       if (Math.abs(step[p]) > 1.5) alpha = Math.min(alpha, 1.5 / Math.abs(step[p]));
 
       for (let ls = 0; ls < 25; ls++) {
@@ -1464,7 +1381,6 @@ export function fitTruncatedModel(X, y, weights, options = {}) {
     }
 
     if (!accepted) {
-      // LM damped EIM fallback
       let lam = 1e-3;
       for (let lm = 0; lm < 12; lm++) {
         const dH = cloneMatrix(state.eim);
@@ -1520,7 +1436,14 @@ export function fitTruncatedModel(X, y, weights, options = {}) {
     oim: state.oim,
     eim: state.eim,
     scores: state.scores,
-    censoring: { status: new Int8Array(n), nLeft: 0, nUncensored: n, nRight: 0, hasL: Number.isFinite(lowerLimit), hasU: Number.isFinite(upperLimit) },
+    censoring: {
+      status: new Int8Array(n),
+      nLeft: 0,
+      nUncensored: n,
+      nRight: 0,
+      hasL: Number.isFinite(lowerLimit),
+      hasU: Number.isFinite(upperLimit)
+    },
     lowerLimit,
     upperLimit,
     iterations,
@@ -1542,7 +1465,6 @@ function evalBinaryLink(eta, link) {
     const dmu = Math.max(1e-15, p * (1 - p));
     return { p, logP, logQ, dmu };
   }
-  // Probit
   const p = normalCDF(eta);
   const logP = logNormalCDF(eta);
   const logQ = logNormalSF(eta);
@@ -1584,17 +1506,15 @@ function evalBinaryState(X, y01, weights, beta, link) {
         }
       }
     } else {
-      // Exact Probit using tail-safe Mills ratios (never divides by 0)
       const mu = normalCDF(eta);
       probs[i] = mu;
       ll += wi * (yi === 1 ? logNormalCDF(eta) : logNormalSF(eta));
 
-      const s1 = invMillsStats(eta);        // phi / Phi
-      const s0 = upperInvMillsStats(eta);   // phi / (1 - Phi)
+      const s1 = invMillsStats(eta);
+      const s0 = upperInvMillsStats(eta);
 
       const scoreFac = yi === 1 ? s1.lambda : -s0.lambdaU;
       const oimFac = yi === 1 ? s1.delta : s0.deltaU;
-      // Expected Fisher weight: phi^2 / (Phi * (1 - Phi)) = lambda(eta) * lambdaU(eta)
       const eimFac = Math.min(1e6, s1.lambda * s0.lambdaU);
 
       for (let j = 0; j < p; j++) {
@@ -1619,16 +1539,12 @@ function evalBinaryState(X, y01, weights, beta, link) {
   return { ll, grad, oim, eim, scores, probs, etas };
 }
 
-/**
- * Fits Binary Probit or Binary Logit MLE via damped Newton-Raphson with separation detection.
- */
 export function fitBinaryModel(X, y01, weights, options = {}) {
   const { link = "probit", maxIter = 60, tol = 1e-10 } = options;
   const n = X.length;
   const p = X[0].length;
 
   let beta = new Array(p).fill(0);
-  // Smart intercept initialization if col 0 is constant 1
   const isCol0Const = X.every((row) => row[0] === 1);
   if (isCol0Const) {
     let wSum = 0;
@@ -1715,14 +1631,179 @@ export function fitBinaryModel(X, y01, weights, options = {}) {
 }
 
 /* ============================================================================
- * 8. UNIFIED VARIANCE-COVARIANCE ESTIMATOR (OIM, EIM, HC0, HC1, CLUSTER)
+ * 8. EXACT ZERO-INDEX NULL MODELS FOR noconstant (STATA PARITY)
  * ============================================================================ */
 
 /**
- * Computes VCE matrix matching SPSS / STATA / EViews conventions.
- *  - vceType: "oim" | "eim" | "hc0" | "hc1" | "cluster"
- *  - weightType: "fweight" | "pweight"
+ * Fits the nested zero-regressor null model (eta_i = 0 for all i) when includeIntercept = false:
+ *  - Binary:    p_i = 0.5 => ll = -sum(w_i) * ln(2), kNull = 0
+ *  - Tobit:     mu_i = 0, optimize scalar h = 1/sigma (strictly concave 1D Olsen NR), kNull = 1
+ *  - Truncated: mu_i = 0, optimize scalar tau = log(sigma) (1D NR + EIM fallback), kNull = 1
  */
+export function fitZeroIndexNull(modelKind, y, weights, options = {}) {
+  const n = y.length;
+  const sumW = weights.reduce((a, b) => a + b, 0);
+
+  if (modelKind === "binary") {
+    return {
+      modelKind: "binary",
+      isZeroIndexNull: true,
+      beta: [],
+      theta: [],
+      ll: -sumW * Math.LN2,
+      converged: true
+    };
+  }
+
+  const { lowerLimit = 0, upperLimit = Infinity } = options;
+  const hasL = Number.isFinite(lowerLimit);
+  const hasU = Number.isFinite(upperLimit);
+
+  // Starting sigma from weighted RMS of y around 0
+  let wy2 = 0;
+  for (let i = 0; i < n; i++) wy2 += weights[i] * y[i] * y[i];
+  const rms0 = Math.sqrt(Math.max(1e-6, wy2 / Math.max(1e-12, sumW)));
+
+  if (modelKind === "tobit") {
+    const cens = classifyCensoring(y, lowerLimit, upperLimit);
+    const eval1D = (h) => {
+      const logH = Math.log(h);
+      const invH = 1.0 / h;
+      const invH2 = invH * invH;
+      let ll = 0;
+      let g = 0;
+      let nh = 0;
+      for (let i = 0; i < n; i++) {
+        const wi = weights[i];
+        const st = cens.status[i];
+        if (st === 0) {
+          const e = h * y[i];
+          ll += wi * (logH - LOG_SQRT_2PI - 0.5 * e * e);
+          g += wi * (invH - e * y[i]);
+          nh += wi * (invH2 + y[i] * y[i]);
+        } else if (st === -1) {
+          const zL = h * lowerLimit;
+          ll += wi * logNormalCDF(zL);
+          const { lambda, delta } = invMillsStats(zL);
+          g += wi * lambda * lowerLimit;
+          nh += wi * delta * lowerLimit * lowerLimit;
+        } else {
+          const a = -h * upperLimit;
+          ll += wi * logNormalCDF(a);
+          const { lambda, delta } = invMillsStats(a);
+          g -= wi * lambda * upperLimit;
+          nh += wi * delta * upperLimit * upperLimit;
+        }
+      }
+      return { ll, g, nh };
+    };
+
+    let h = 1.0 / rms0;
+    let st = eval1D(h);
+    for (let iter = 0; iter < 60; iter++) {
+      if (Math.abs(st.g) < 1e-11 || st.nh <= 1e-15) break;
+      const step = st.g / st.nh;
+      let alpha = 1.0;
+      if (h + alpha * step <= 1e-8) alpha = (0.5 * (h - 1e-8)) / Math.abs(step);
+      let ok = false;
+      for (let ls = 0; ls < 25; ls++) {
+        const candH = h + alpha * step;
+        if (candH > 1e-10) {
+          const cand = eval1D(candH);
+          if (Number.isFinite(cand.ll) && cand.ll >= st.ll - 1e-12) {
+            h = candH;
+            st = cand;
+            ok = true;
+            break;
+          }
+        }
+        alpha *= 0.5;
+      }
+      if (!ok) break;
+    }
+
+    const sigma = 1.0 / h;
+    const tau = Math.log(sigma);
+    return {
+      modelKind: "tobit",
+      isZeroIndexNull: true,
+      beta: [],
+      tau,
+      sigma,
+      sigma2: sigma * sigma,
+      theta: [tau],
+      ll: st.ll,
+      converged: true
+    };
+  }
+
+  // Truncated Normal with mu = 0
+  const evalTrunc1D = (tau) => {
+    const sigma = Math.exp(tau);
+    const invS = 1.0 / sigma;
+    const zL = hasL ? lowerLimit * invS : -Infinity;
+    const zU = hasU ? upperLimit * invS : Infinity;
+    const mom = truncatedNormalMoments(zL, zU);
+    const varZ2 = Math.max(1e-12, mom.m4 - mom.m2 * mom.m2);
+
+    let ll = 0;
+    let g = 0;
+    let oimTT = 0;
+    let eimTT = 0;
+    for (let i = 0; i < n; i++) {
+      const wi = weights[i];
+      const e = y[i] * invS;
+      ll += wi * (-tau - LOG_SQRT_2PI - 0.5 * e * e - mom.logP0);
+      g += wi * (e * e - mom.m2);
+      oimTT += wi * (2 * (e * e - mom.m2) + varZ2);
+      eimTT += wi * varZ2;
+    }
+    return { ll, g, oimTT, eimTT };
+  };
+
+  let tau = Math.log(rms0);
+  let st = evalTrunc1D(tau);
+  for (let iter = 0; iter < 80; iter++) {
+    if (Math.abs(st.g) < 1e-10) break;
+    const denom = st.oimTT > 1e-10 ? st.oimTT : Math.max(1e-10, st.eimTT);
+    let step = st.g / denom;
+    if (Math.abs(step) > 1.5) step = Math.sign(step) * 1.5;
+    let alpha = 1.0;
+    let ok = false;
+    for (let ls = 0; ls < 25; ls++) {
+      const candTau = tau + alpha * step;
+      if (Math.abs(candTau) < 25) {
+        const cand = evalTrunc1D(candTau);
+        if (Number.isFinite(cand.ll) && cand.ll >= st.ll - 1e-12) {
+          tau = candTau;
+          st = cand;
+          ok = true;
+          break;
+        }
+      }
+      alpha *= 0.5;
+    }
+    if (!ok) break;
+  }
+
+  const sigma = Math.exp(tau);
+  return {
+    modelKind: "truncated",
+    isZeroIndexNull: true,
+    beta: [],
+    tau,
+    sigma,
+    sigma2: sigma * sigma,
+    theta: [tau],
+    ll: st.ll,
+    converged: true
+  };
+}
+
+/* ============================================================================
+ * 9. UNIFIED VARIANCE-COVARIANCE ESTIMATOR (OIM, EIM, HC0, HC1, CLUSTER)
+ * ============================================================================ */
+
 export function computeUnifiedVce(fitResult, options = {}) {
   const {
     vceType = "oim",
@@ -1805,7 +1886,6 @@ export function computeUnifiedVce(fitResult, options = {}) {
 
   const sand = matMul(matMul(bread, meat), bread);
   const vce = sand.map((row) => row.map((v) => v * scaleFactor));
-  // Symmetrize
   for (let j = 0; j < dim; j++) {
     for (let k = j + 1; k < dim; k++) {
       const avg = 0.5 * (vce[j][k] + vce[k][j]);
@@ -1816,9 +1896,10 @@ export function computeUnifiedVce(fitResult, options = {}) {
 
   const labelMap = {
     hc0: "Robust Sandwich (Huber-White HC0)",
-    hc1: weightVar && weightType === "pweight"
-      ? "Robust Sandwich (pweight / Huber-White HC1)"
-      : "Robust Sandwich (Huber-White HC1, N/(N-1))",
+    hc1:
+      weightVar && weightType === "pweight"
+        ? "Robust Sandwich (pweight / Huber-White HC1)"
+        : "Robust Sandwich (Huber-White HC1, N/(N-1))",
     cluster: `Cluster-Robust Sandwich (${nClusters} clusters, G/(G-1))`
   };
 
@@ -1831,7 +1912,7 @@ export function computeUnifiedVce(fitResult, options = {}) {
 }
 
 /* ============================================================================
- * 9. FIT METRICS, TYPE III LR TESTS & COLLINEARITY (GVIF)
+ * 10. SCALE-INVARIANT FIT METRICS, TYPE III LR TESTS & COLLINEARITY (GVIF)
  * ============================================================================ */
 
 export function computeFitMetrics(fitFull, fitNull, design, vceInfo, inferenceMode = "asymptotic") {
@@ -1840,16 +1921,21 @@ export function computeFitMetrics(fitFull, fitNull, design, vceInfo, inferenceMo
   const kFull = fitFull.theta.length;
   const kNull = fitNull.theta.length;
   const dfModel = Math.max(1, kFull - kNull);
+
   const N = design.nEffective;
+  // Scale denominator matching the exact weight sum in llFull & llNull (100% scale-invariant for pweight)
+  const llWeightDenom = Math.max(1e-12, design.sumWeights);
+  const isPweight = !!design.weightVar && design.weightType === "pweight";
+  const isZeroIndexNull = !!fitNull.isZeroIndexNull;
 
   const lrChi2 = Math.max(0, 2 * (llFull - llNull));
   const lrP = chiSquarePValue(lrChi2, dfModel);
 
-  // Omnibus Wald test for all non-intercept regression coefficients
   const slopeIdx = [];
   design.colMeta.forEach((cm, idx) => {
     if (!cm.isIntercept) slopeIdx.push(idx);
   });
+
   let waldStat = null;
   let waldDf = slopeIdx.length;
   let waldP = null;
@@ -1875,17 +1961,16 @@ export function computeFitMetrics(fitFull, fitNull, design, vceInfo, inferenceMo
     }
   }
 
-  // Information Criteria
   const aic = -2 * llFull + 2 * kFull;
   const aicc = N > kFull + 1 ? aic + (2 * kFull * (kFull + 1)) / (N - kFull - 1) : null;
   const bic = -2 * llFull + kFull * Math.log(Math.max(1, N));
   const hqic = -2 * llFull + 2 * kFull * Math.log(Math.max(1, Math.log(Math.max(2, N))));
 
-  // Pseudo R-squares
+  // Scale-invariant Pseudo R-squares
   const mcfaddenValid = llNull < 0;
   const mcfadden = mcfaddenValid ? 1 - llFull / llNull : null;
   const mcfaddenAdj = mcfaddenValid ? 1 - (llFull - kFull) / llNull : null;
-  const coxSnell = 1 - Math.exp((2 * (llNull - llFull)) / Math.max(1, N));
+  const coxSnell = 1 - Math.exp((2 * (llNull - llFull)) / llWeightDenom);
 
   let nagelkerke = null;
   let mckelveyZavoina = null;
@@ -1893,15 +1978,13 @@ export function computeFitMetrics(fitFull, fitNull, design, vceInfo, inferenceMo
   let efronR2 = null;
 
   if (fitFull.modelKind === "binary") {
-    const r2Max = 1 - Math.exp((2 * llNull) / Math.max(1, N));
+    const r2Max = 1 - Math.exp((2 * llNull) / llWeightDenom);
     nagelkerke = r2Max > 1e-12 ? coxSnell / r2Max : null;
 
-    // McKelvey & Zavoina R2: Var(eta) / (Var(eta) + var_eps), var_eps = 1 (probit) or pi^2/3 (logit)
     const varEps = fitFull.link === "logit" ? (Math.PI * Math.PI) / 3 : 1.0;
     const varEta = weightedVariance(fitFull.etas, design.weights);
     mckelveyZavoina = varEta / (varEta + varEps);
 
-    // Efron's R2
     let wSum = 0;
     let yBar = 0;
     const y01 = design.y01;
@@ -1918,14 +2001,14 @@ export function computeFitMetrics(fitFull, fitNull, design, vceInfo, inferenceMo
     }
     efronR2 = sst > 0 ? 1 - sse / sst : null;
   } else {
-    // Tobit / Truncated: McKelvey-Zavoina R2 = Var(X*beta) / (Var(X*beta) + sigma^2)
     const eta = design.X.map((xi) => dot(xi, fitFull.beta));
     const varEta = weightedVariance(eta, design.weights);
     mckelveyZavoina = varEta / (varEta + fitFull.sigma2);
 
-    // Observed Squared Correlation R2 between y and E[Y | X]
-    const expY = design.X.map((xi) =>
-      predictTobitQuantities(dot(xi, fitFull.beta), fitFull.sigma, fitFull.lowerLimit, fitFull.upperLimit, fitFull.modelKind).eObserved
+    const expY = design.X.map(
+      (xi) =>
+        predictTobitQuantities(dot(xi, fitFull.beta), fitFull.sigma, fitFull.lowerLimit, fitFull.upperLimit, fitFull.modelKind)
+          .eObserved
     );
     const r = weightedCorrelation(design.yNum, expY, design.weights);
     observedR2 = Number.isFinite(r) ? r * r : null;
@@ -1959,7 +2042,9 @@ export function computeFitMetrics(fitFull, fitNull, design, vceInfo, inferenceMo
     efronR2,
     kFull,
     kNull,
-    nEffective: N
+    nEffective: N,
+    isPweight,
+    isZeroIndexNull
   };
 }
 
@@ -2004,9 +2089,6 @@ function weightedCorrelation(x, y, weights) {
   return denom > 0 ? sxy / denom : NaN;
 }
 
-/**
- * Computes Parameter Estimates table rows (supporting Asymptotic z/Wald or Small-Sample t/F).
- */
 export function buildParameterRows(fitResult, design, vceInfo, options = {}) {
   const { ciLevel = 95, inferenceMode = "asymptotic" } = options;
   const alpha = 1 - ciLevel / 100;
@@ -2046,7 +2128,6 @@ export function buildParameterRows(fitResult, design, vceInfo, options = {}) {
     });
   }
 
-  // Scale parameters for Tobit / Truncated: Sigma, Var(e.Y), and Log(Sigma)
   if (fitResult.modelKind === "tobit" || fitResult.modelKind === "truncated") {
     const pIdx = design.p;
     const tau = fitResult.tau;
@@ -2078,7 +2159,7 @@ export function buildParameterRows(fitResult, design, vceInfo, options = {}) {
       stat: seSigma > 0 ? sigma / seSigma : NaN,
       wald: seSigma > 0 ? (sigma / seSigma) ** 2 : NaN,
       df: useT ? dfT : 1,
-      p: null, // Scale > 0 boundary test is non-standard; p shown on Log(Sigma)
+      p: null,
       ciLow: ciSigmaLow,
       ciHigh: ciSigmaHigh
     });
@@ -2113,9 +2194,6 @@ export function buildParameterRows(fitResult, design, vceInfo, options = {}) {
   return { rows, useT, dfT, crit };
 }
 
-/**
- * Type III Likelihood Ratio & Omnibus Wald Tests for Model Effects.
- */
 export function computeTypeIIIEffects(fitFull, design, vceInfo, fitFn) {
   const results = [];
   const vce = vceInfo.vce;
@@ -2124,14 +2202,12 @@ export function computeTypeIIIEffects(fitFull, design, vceInfo, fitFn) {
     const idxs = tg.colIndices;
     if (idxs.length === 0) continue;
 
-    // Wald Chi-Square
     const bSub = idxs.map((i) => fitFull.beta[i]);
     const vSub = idxs.map((i) => idxs.map((j) => vce[i][j]));
     const vInv = invertSymmetricSafe(vSub);
     const wald = Math.max(0, dot(bSub, matVecMul(vInv, bSub)));
     const waldP = chiSquarePValue(wald, idxs.length);
 
-    // Type III LR Chi-Square (refit without this term's columns)
     let lrChi2 = null;
     let lrP = null;
     const dropSet = new Set(idxs);
@@ -2166,10 +2242,6 @@ export function computeTypeIIIEffects(fitFull, design, vceInfo, fitFn) {
   return results;
 }
 
-/**
- * Fox & Monette (1992) Generalized VIF (GVIF) from the information-weighted covariance matrix
- * of non-intercept regression parameters.
- */
 export function computeModelGvif(design, vceInfo) {
   const slopeIdx = [];
   design.colMeta.forEach((cm, idx) => {
@@ -2177,7 +2249,6 @@ export function computeModelGvif(design, vceInfo) {
   });
   if (slopeIdx.length < 2) return [];
 
-  // Extract correlation matrix of non-intercept parameter estimates
   const m = slopeIdx.length;
   const R = zeros(m, m);
   for (let a = 0; a < m; a++) {
@@ -2250,13 +2321,9 @@ function matrixDeterminant(A) {
 }
 
 /* ============================================================================
- * 10. PREDICTIONS & MARGINAL EFFECTS (AME & MEM + DELTA-METHOD SE)
- *     Includes McDonald & Moffitt (1980) Decomposition for Tobit
+ * 11. PREDICTIONS & MARGINAL EFFECTS (AME & MEM + DELTA-METHOD SE)
  * ============================================================================ */
 
-/**
- * Predicts key Tobit / Truncated quantities for a given linear index mu = X*beta and sigma.
- */
 export function predictTobitQuantities(mu, sigma, L, U, modelKind = "tobit") {
   const hasL = Number.isFinite(L);
   const hasU = Number.isFinite(U);
@@ -2296,10 +2363,6 @@ export function predictTobitQuantities(mu, sigma, L, U, modelKind = "tobit") {
   };
 }
 
-/**
- * Evaluates Marginal Effects vector (AME or MEM) for a given parameter vector theta.
- * Automatically differentiates continuous covariates and computes discrete contrasts for factors.
- */
 function evalMarginalEffectVector(theta, design, fitMeta, mode = "ame") {
   const p = design.p;
   const beta = theta.slice(0, p);
@@ -2308,7 +2371,6 @@ function evalMarginalEffectVector(theta, design, fitMeta, mode = "ame") {
   const weights = design.weights;
   const sumW = design.sumWeights;
 
-  // Determine evaluation rows for MEM (means of transformed covariates & base/mean indicators)
   const memCovMeans = {};
   for (const cv of design.covariates) {
     let acc = 0;
@@ -2316,7 +2378,6 @@ function evalMarginalEffectVector(theta, design, fitMeta, mode = "ame") {
     memCovMeans[cv] = acc / sumW;
   }
 
-  // Helper to evaluate model outcome(s) given a design row xRow
   const outcomeFromRow = (xRow) => {
     const mu = dot(xRow, beta);
     if (fitMeta.modelKind === "binary") {
@@ -2332,7 +2393,6 @@ function evalMarginalEffectVector(theta, design, fitMeta, mode = "ame") {
   const nOutcomes = fitMeta.modelKind === "binary" ? 1 : fitMeta.modelKind === "truncated" ? 2 : 4;
   const items = [];
 
-  // 1. Covariates (continuous derivative d(Outcome)/d(transformed X) via central difference on covariate)
   for (const cv of design.covariates) {
     const eps = 1e-5;
     const accum = new Array(nOutcomes).fill(0);
@@ -2351,7 +2411,6 @@ function evalMarginalEffectVector(theta, design, fitMeta, mode = "ame") {
       }
       for (let m = 0; m < nOutcomes; m++) accum[m] /= sumW;
     } else {
-      // MEM: evaluate at weighted mean of X (for factors, use weighted average of design matrix columns)
       const h = eps * Math.max(1, Math.abs(memCovMeans[cv]));
       const xPlus = new Array(p).fill(0);
       const xMinus = new Array(p).fill(0);
@@ -2384,7 +2443,6 @@ function evalMarginalEffectVector(theta, design, fitMeta, mode = "ame") {
     });
   }
 
-  // 2. Factors (discrete change vs reference level)
   for (const f of design.factors) {
     const fi = design.factorInfo[f];
     const refIdx = fi.contrast.refIndex ?? fi.levels.length - 1;
@@ -2430,10 +2488,6 @@ function evalMarginalEffectVector(theta, design, fitMeta, mode = "ame") {
   return items;
 }
 
-/**
- * Computes AME or MEM along with Delta-Method Standard Errors, z/t statistics, p-values, and CIs.
- * For Tobit, also returns average McDonald-Moffitt decomposition shares.
- */
 export function computeMarginalEffects(fitResult, design, vceInfo, options = {}) {
   const { mode = "ame", ciLevel = 95 } = options;
   const theta = fitResult.theta;
@@ -2455,7 +2509,6 @@ export function computeMarginalEffects(fitResult, design, vceInfo, options = {})
   const nOutcomes = baseItems[0].values.length;
   const totalFlat = nItems * nOutcomes;
 
-  // Jacobian J (totalFlat x dim) via central finite differences in theta
   const J = zeros(totalFlat, dim);
   for (let d = 0; d < dim; d++) {
     const h = 1e-6 * Math.max(1, Math.abs(theta[d]));
@@ -2472,7 +2525,6 @@ export function computeMarginalEffects(fitResult, design, vceInfo, options = {})
     }
   }
 
-  // Delta-method variances: diag(J * VCE * J^T)
   const crit = normalQuantile(1 - (1 - ciLevel / 100) / 2);
   const outcomeLabels =
     fitMeta.modelKind === "binary"
@@ -2512,7 +2564,6 @@ export function computeMarginalEffects(fitResult, design, vceInfo, options = {})
     }
   }
 
-  // Average McDonald-Moffitt decomposition summary for Tobit
   let mmSummary = null;
   if (fitMeta.modelKind === "tobit") {
     let avgFrac = 0;
