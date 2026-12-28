@@ -1,5 +1,5 @@
 /**
- * js/modules/regression/multinomialCore.js
+ * js/modules/regression/multinomialCore.js 
  * =============================================================================
  * Shared Multinomial Logistic Regression Engine (Polytomous Logit MLE)
  * Parity Targets:
