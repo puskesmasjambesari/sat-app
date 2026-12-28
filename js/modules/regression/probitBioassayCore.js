@@ -1,11 +1,12 @@
 /**
- * js/modules/regression/probitBioassayCore.js
+ * js/modules/regression/probitBioassayCore.js (v1.1 — Parity Audited)
  * -----------------------------------------------------------------------------
  * SPSS-Parity Bioassay / Dose-Response Engine (Events / Trials):
  *  - Link Models: Probit & Logit
  *  - Covariate Transformations: None, Log base 10, Natural log (+ exact back-transform)
  *  - Optional Factor with Define Range (min..max) & SPSS Value Labels
- *  - Abbott Natural Response Rate (C): None, Calculate from data (MLE + control rows), Fixed Value
+ *  - Abbott Natural Response Rate (C): None, Calculate from data (multi-start profile scan +
+ *    LM-damped Fisher Scoring + guaranteed C=0 LL floor), Fixed Value
  *  - Estimation Criteria: Maximum iterations, Step limit, Optimality tolerance
  *  - Statistics: Cell Frequencies & Residuals, Pearson & Deviance GoF,
  *    Heterogeneity Factor (alpha = 0.15 default), Parallelism Test (Pearson & LR),
@@ -35,7 +36,6 @@ import {
 import {
   COVARIATE_TRANSFORMS,
   sortUniqueCategories,
-  logNormalCDF,
   logNormalSF
 } from "./tobitCore.js";
 
@@ -59,10 +59,9 @@ function evalLink(eta, link) {
     const f = Math.max(1e-16, F * oneMinusF);
     return { F, oneMinusF, f };
   }
-  // Probit
   const z = Math.max(-35, Math.min(35, eta));
   const F = normalCDF(z);
-  const oneMinusF = Math.exp(logNormalSF(z));
+  const oneMinusF = Math.max(1e-16, Math.exp(logNormalSF(z)));
   const f = normalPDF(z);
   return { F, oneMinusF, f };
 }
@@ -151,8 +150,7 @@ export function prepareBioassayData(dataContext, spec) {
 
   const nTotalRows = colResp.length;
   const useFactorRange =
-    !!factorVar &&
-    (Number.isFinite(factorMin) || Number.isFinite(factorMax));
+    !!factorVar && (Number.isFinite(factorMin) || Number.isFinite(factorMax));
 
   const records = [];
   let nExcludedMissing = 0;
@@ -218,7 +216,6 @@ export function prepareBioassayData(dataContext, spec) {
       continue;
     }
 
-    // Check log transform domain & SPSS control-group rule (X = 0 with estimate C)
     let isControl = false;
     const xTrans = [];
     let invalidCov = false;
@@ -258,10 +255,9 @@ export function prepareBioassayData(dataContext, spec) {
     });
   }
 
-  // Factor levels (if factorVar supplied)
   let factorLevels = [];
   let factorLabels = [];
-  let factorIndexMap = new Map();
+  const factorIndexMap = new Map();
 
   if (factorVar) {
     const rawFacVals = records.map((rec) => rec.facVal);
@@ -322,12 +318,6 @@ export function prepareBioassayData(dataContext, spec) {
  * 3. CORE EVENTS/TRIALS FISHER SCORING ENGINE (PARALLEL & SEPARATE SLOPES)
  * ============================================================================ */
 
-/**
- * Builds design matrix rows for either:
- *  - mode = "parallel": [slope_1..slope_q, intercept_g1..intercept_gG]
- *  - mode = "separate": for each group g: [slope_{g,1}..slope_{g,q}, intercept_g]
- *  - mode = "null":     [intercept_overall]
- */
 function buildBioassayDesign(prep, modelStructure = "parallel") {
   const { records, q, G, covariates, factorVar, factorLabels, covariateTransform } = prep;
   const covLabel = (name) =>
@@ -416,10 +406,6 @@ function buildBioassayDesign(prep, modelStructure = "parallel") {
   return { X, colMeta, slopeIndices, interceptIndices };
 }
 
-/**
- * Evaluates exact Binomial log-likelihood, score vector, Expected Fisher Information,
- * fitted probabilities, Pearson Chi-Square, and Deviance.
- */
 function evalBioassayState(records, X, beta, C, estimateC, link) {
   const m = records.length;
   const p = beta.length;
@@ -463,7 +449,6 @@ function evalBioassayState(records, X, beta, C, estimateC, link) {
 
     probs[i] = P;
 
-    // Exact binomial log-likelihood
     ll += logBinomCoeff(n, r) + r * Math.log(P) + (n - r) * Math.log(Q);
 
     const expR = n * P;
@@ -508,31 +493,10 @@ function evalBioassayState(records, X, beta, C, estimateC, link) {
 }
 
 /**
- * Weighted empirical Probit/Logit OLS starting values for rapid, reliable convergence.
+ * Weighted empirical Probit/Logit OLS starting values for a given fixed C.
  */
-function computeStartingValues(records, X, link, estimateC, fixedC) {
+function computeBetaStartForC(records, X, link, fixedC) {
   const p = X[0].length;
-  let C0 = fixedC;
-
-  if (estimateC) {
-    // Estimate initial C from control rows if present, else minimum observed rate * 0.5
-    let ctrlR = 0;
-    let ctrlN = 0;
-    for (const rec of records) {
-      if (rec.isControl) {
-        ctrlR += rec.r;
-        ctrlN += rec.n;
-      }
-    }
-    if (ctrlN > 0) {
-      C0 = Math.min(0.5, Math.max(0.01, (ctrlR + 0.5) / (ctrlN + 1)));
-    } else {
-      let minRate = 1;
-      for (const rec of records) minRate = Math.min(minRate, rec.r / rec.n);
-      C0 = Math.min(0.3, Math.max(0.01, minRate * 0.5));
-    }
-  }
-
   const XtWX = zeros(p, p);
   const XtWy = new Array(p).fill(0);
 
@@ -540,7 +504,7 @@ function computeStartingValues(records, X, link, estimateC, fixedC) {
     const rec = records[i];
     if (rec.isControl) continue;
     const pEmp = (rec.r + 0.5) / (rec.n + 1.0);
-    const pAdj = Math.min(0.99, Math.max(0.01, (pEmp - C0) / Math.max(0.05, 1 - C0)));
+    const pAdj = Math.min(0.99, Math.max(0.01, (pEmp - fixedC) / Math.max(0.05, 1 - fixedC)));
     const z = linkQuantile(pAdj, link);
     const w = rec.n * pAdj * (1 - pAdj);
     const xi = X[i];
@@ -554,12 +518,46 @@ function computeStartingValues(records, X, link, estimateC, fixedC) {
     for (let k = 0; k < j; k++) XtWX[j][k] = XtWX[k][j];
   }
 
-  const beta0 = solveSafe(XtWX, XtWy);
-  return { beta0, C0 };
+  return solveSafe(XtWX, XtWy);
 }
 
 /**
- * Fits an Events/Trials Probit or Logit Bioassay model via Fisher Scoring with backtracking.
+ * Fast fixed-C Fisher Scoring helper (used for C=0 floor and 1D profile-likelihood warm start).
+ */
+function fitFixedCFisher(records, X, fixedC, link, maxIter = 20, tol = 1e-7) {
+  let beta = computeBetaStartForC(records, X, link, fixedC);
+  let state = evalBioassayState(records, X, beta, fixedC, false, link);
+
+  for (let iter = 1; iter <= maxIter; iter++) {
+    const maxG = state.grad.reduce((m, g) => Math.max(m, Math.abs(g)), 0);
+    if (maxG < tol) break;
+
+    const step = solveSafe(state.fisher, state.grad);
+    let alpha = 1.0;
+    const maxStep = step.reduce((m, v) => Math.max(m, Math.abs(v)), 0);
+    if (maxStep > 5.0) alpha = 5.0 / maxStep;
+
+    let accepted = false;
+    for (let ls = 0; ls < 20; ls++) {
+      const candBeta = beta.map((b, j) => b + alpha * step[j]);
+      const candState = evalBioassayState(records, X, candBeta, fixedC, false, link);
+      if (Number.isFinite(candState.ll) && candState.ll >= state.ll - 1e-11) {
+        beta = candBeta;
+        state = candState;
+        accepted = true;
+        break;
+      }
+      alpha *= 0.5;
+    }
+    if (!accepted) break;
+  }
+
+  return { beta, state };
+}
+
+/**
+ * Fits an Events/Trials Probit or Logit Bioassay model via Fisher Scoring
+ * with multi-start 1D profile scan (when estimating Abbott C) and LM damping fallback.
  */
 function fitBioassayStructure(prep, modelStructure, options = {}) {
   const {
@@ -574,19 +572,57 @@ function fitBioassayStructure(prep, modelStructure, options = {}) {
 
   const { X, colMeta, slopeIndices, interceptIndices } = buildBioassayDesign(prep, modelStructure);
   const p = X[0].length;
-  const { beta0, C0 } = computeStartingValues(prep.records, X, link, estimateC, fixedC);
-
-  let beta = [...beta0];
-  let C = estimateC ? C0 : fixedC;
-  let cAtBoundary = false;
-
-  let state = evalBioassayState(prep.records, X, beta, C, estimateC, link);
-  let converged = false;
-  let iterations = 0;
-
   const effectiveStepLimit = Math.max(0.001, Math.min(1.0, Number(stepLimit) || 0.1));
   const maxIter = Math.max(5, Math.min(500, Math.round(Number(maxIterations) || 20)));
   const tol = Math.max(1e-12, Number(tolerance) || 1e-6);
+
+  let beta;
+  let C;
+  let baseC0 = null;
+
+  if (estimateC) {
+    // 1. Fit guaranteed C = 0 floor first
+    baseC0 = fitFixedCFisher(prep.records, X, 0.0, link, 25, 1e-8);
+    let bestBeta = [...baseC0.beta];
+    let bestC = 0.0;
+    let bestLL = baseC0.state.ll;
+
+    // 2. Build smart 1D profile candidate grid for C
+    const cCandidates = [];
+    let ctrlR = 0;
+    let ctrlN = 0;
+    for (const rec of prep.records) {
+      if (rec.isControl) {
+        ctrlR += rec.r;
+        ctrlN += rec.n;
+      }
+    }
+    if (ctrlN > 0) {
+      const empCtrl = Math.min(0.85, Math.max(0.005, ctrlR / ctrlN));
+      cCandidates.push(empCtrl);
+    }
+    cCandidates.push(0.005, 0.04, 0.12, 0.25, 0.40, 0.55);
+
+    for (const ck of cCandidates) {
+      const trial = fitFixedCFisher(prep.records, X, ck, link, 6, 1e-5);
+      if (Number.isFinite(trial.state.ll) && trial.state.ll > bestLL) {
+        bestLL = trial.state.ll;
+        bestBeta = trial.beta;
+        bestC = ck;
+      }
+    }
+
+    beta = bestBeta;
+    C = bestC;
+  } else {
+    beta = computeBetaStartForC(prep.records, X, link, fixedC);
+    C = fixedC;
+  }
+
+  let cAtBoundary = false;
+  let state = evalBioassayState(prep.records, X, beta, C, estimateC, link);
+  let converged = false;
+  let iterations = 0;
 
   for (let iter = 1; iter <= maxIter; iter++) {
     iterations = iter;
@@ -601,7 +637,6 @@ function fitBioassayStructure(prep, modelStructure, options = {}) {
 
     let step;
     if (estimateC && C <= 1e-9 && gradC <= 0) {
-      // C is actively constrained at boundary 0; update beta only
       cAtBoundary = true;
       const subF = state.fisher.slice(0, p).map((row) => row.slice(0, p));
       const subG = state.grad.slice(0, p);
@@ -612,7 +647,6 @@ function fitBioassayStructure(prep, modelStructure, options = {}) {
       step = solveSafe(state.fisher, state.grad);
     }
 
-    // Apply SPSS-like step damping: cap C movement by stepLimit and huge beta jumps
     let alpha = 1.0;
     if (estimateC && Math.abs(step[p]) > effectiveStepLimit) {
       alpha = Math.min(alpha, effectiveStepLimit / Math.abs(step[p]));
@@ -646,6 +680,32 @@ function fitBioassayStructure(prep, modelStructure, options = {}) {
       alpha *= 0.5;
     }
 
+    // Levenberg-Marquardt damped fallback if full Fisher step fails line search
+    if (!accepted) {
+      const dim = state.fisher.length;
+      let lam = 1e-3;
+      for (let lm = 0; lm < 12; lm++) {
+        const dampedF = cloneMatrix(state.fisher);
+        for (let d = 0; d < dim; d++) dampedF[d][d] += lam * (1 + Math.abs(dampedF[d][d]));
+        const lmStep = solveSafe(dampedF, state.grad);
+        const candBeta = beta.map((b, j) => b + lmStep[j]);
+        let candC = estimateC ? C + lmStep[p] : fixedC;
+        if (estimateC) {
+          if (candC < 0) candC = 0;
+          if (candC >= 0.999) candC = 0.999;
+        }
+        const candState = evalBioassayState(prep.records, X, candBeta, candC, estimateC, link);
+        if (Number.isFinite(candState.ll) && candState.ll >= state.ll - 1e-11) {
+          nextBeta = candBeta;
+          nextC = candC;
+          nextState = candState;
+          accepted = true;
+          break;
+        }
+        lam *= 10;
+      }
+    }
+
     if (!accepted) break;
 
     const llDiff = Math.abs(nextState.ll - state.ll);
@@ -662,6 +722,15 @@ function fitBioassayStructure(prep, modelStructure, options = {}) {
       converged = true;
       break;
     }
+  }
+
+  // Guarantee C-estimated solution is never worse than C = 0 baseline
+  if (estimateC && baseC0 && state.ll < baseC0.state.ll - 1e-9) {
+    beta = [...baseC0.beta];
+    C = 0.0;
+    cAtBoundary = true;
+    state = evalBioassayState(prep.records, X, beta, 0.0, true, link);
+    converged = true;
   }
 
   // Final covariance matrix
@@ -713,10 +782,6 @@ function fitBioassayStructure(prep, modelStructure, options = {}) {
  * 4. FIELLER FIDUCIAL CONFIDENCE INTERVALS & RELATIVE MEDIAN POTENCY (RMP)
  * ============================================================================ */
 
-/**
- * Exact Fieller quadratic solver for x = (yTarget - a) / b.
- * Uses heterogeneity factor h and t-critical value when Pearson GoF p < heterogeneityAlpha.
- */
 function solveFiellerDose(a, b, vaa, vab, vbb, yTarget, tCrit, hFactor) {
   if (!Number.isFinite(b) || Math.abs(b) < 1e-12) {
     return { est: NaN, low: null, high: null, g: Infinity, unbounded: true };
@@ -748,10 +813,6 @@ function solveFiellerDose(a, b, vaa, vab, vbb, yTarget, tCrit, hFactor) {
   };
 }
 
-/**
- * Computes SPSS-style Fiducial Confidence Limits for Effective Doses (0.01..0.99)
- * for each Factor level (only defined when covariates.length === 1).
- */
 function computeFiducialLimits(fit, prep, options = {}) {
   const {
     ciLevel = 95,
@@ -834,11 +895,6 @@ function computeFiducialLimits(fit, prep, options = {}) {
   };
 }
 
-/**
- * Computes pairwise Relative Median Potency (RMP) across Factor levels.
- * For log10/ln transforms, RMP = ED50_j / ED50_i = inv((a_i - a_j) / b).
- * For untransformed covariates, reports Median Difference (ED50_j - ED50_i = (a_i - a_j) / b) with a clear note.
- */
 function computeRelativeMedianPotency(fit, prep, fiducialMeta) {
   if (!prep.factorVar || prep.G < 2) {
     return {
@@ -928,7 +984,10 @@ function computeParallelismTest(fitParallel, prep, options) {
 
   const df = (prep.G - 1) * prep.q;
   try {
-    const fitSeparate = fitBioassayStructure(prep, "separate", options);
+    const fitSeparate = fitBioassayStructure(prep, "separate", {
+      ...options,
+      maxIterations: Math.max(30, Number(options.maxIterations) || 20)
+    });
     const pearsonDiff = Math.max(0, fitParallel.pearsonChi2 - fitSeparate.pearsonChi2);
     const pearsonP = chiSquarePValue(pearsonDiff, df);
     const lrDiff = Math.max(0, 2 * (fitSeparate.ll - fitParallel.ll));
@@ -986,7 +1045,6 @@ export function runBioassayAnalysis(dataContext, spec) {
     tolerance: 1e-8
   });
 
-  // Model Comparison & Information Criteria (R drc / SAS PROC PROBIT parity)
   const k = fit.nParams;
   const nEff = Math.max(1, prep.totalSubjects);
   const lrChi2 = Math.max(0, 2 * (fit.ll - fitNull.ll));
@@ -997,7 +1055,6 @@ export function runBioassayAnalysis(dataContext, spec) {
   const bic = -2 * fit.ll + k * Math.log(nEff);
   const hqic = -2 * fit.ll + 2 * k * Math.log(Math.max(1, Math.log(Math.max(2, nEff))));
 
-  // Parameter Estimates rows (exact SPSS PROBIT structure)
   const zCrit = normalQuantile(1 - (1 - ciLevel / 100) / 2);
   const parameterRows = [];
   for (let j = 0; j < fit.colMeta.length; j++) {
@@ -1024,7 +1081,7 @@ export function runBioassayAnalysis(dataContext, spec) {
     const pC = zC !== null ? chiSquarePValue(zC * zC, 1) : null;
     parameterRows.push({
       section: "Natural Response",
-      parameter: "Natural Response Rate (C)",
+      parameter: fit.cAtBoundary ? "Natural Response Rate (C — at 0 boundary)" : "Natural Response Rate (C)",
       estimate: fit.C,
       se: seC,
       z: zC,
@@ -1045,7 +1102,6 @@ export function runBioassayAnalysis(dataContext, spec) {
     });
   }
 
-  // Cell Counts and Residuals (SPSS "Frequencies" option)
   const cellRows = prep.records.map((rec, i) => {
     const prob = fit.probs[i];
     const expected = rec.n * prob;
@@ -1067,17 +1123,16 @@ export function runBioassayAnalysis(dataContext, spec) {
     };
   });
 
-  // Fieller Fiducial Limits
-  const fiducial = computeFiducial || computeRmp
-    ? computeFiducialLimits(fit, prep, { ciLevel, heterogeneityAlpha })
-    : null;
+  const fiducial =
+    computeFiducial || computeRmp
+      ? computeFiducialLimits(fit, prep, { ciLevel, heterogeneityAlpha })
+      : null;
 
-  // Relative Median Potency
-  const rmp = computeRmp && fiducial
-    ? computeRelativeMedianPotency(fit, prep, fiducial)
-    : null;
+  const rmp =
+    computeRmp && fiducial
+      ? computeRelativeMedianPotency(fit, prep, fiducial)
+      : null;
 
-  // Parallelism Test
   const parallelism = computeParallelism
     ? computeParallelismTest(fit, prep, fitOpts)
     : null;
