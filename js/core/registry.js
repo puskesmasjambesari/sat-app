@@ -42,7 +42,7 @@ export const RIBBON_CATEGORIES = [
       { id: "binary-logistic", name: "Binary Logistic Regression", group: "Categorical & Limited", engine: "js-sync", status: "ready", path: "../modules/regression/binaryLogistic.js" },
       { id: "ordinal-regression", name: "Ordinal Regression", group: "Categorical & Limited", engine: "js-worker", status: "ready", path: "../modules/regression/ordinalRegression.js" },
       { id: "multinomial-regression", name: "Multinomial Regression", group: "Categorical & Limited", engine: "js-worker", status: "ready", path: "../modules/regression/multinomialRegression.js" },
-      { id: "probit-tobit", name: "Probit & Tobit Regression", group: "Categorical & Limited", engine: "js-worker", status: "planned", path: "../modules/regression/probitTobit.js" },
+      { id: "probit-tobit", name: "Probit & Tobit Regression", group: "Categorical & Limited", engine: "js-worker", status: "ready", path: "../modules/regression/probitTobit.js" },
 
       { id: "glm", name: "Generalized Linear Models (GLM)", group: "GLM & Survival", engine: "js-worker", status: "planned", path: "../modules/regression/glm.js" },
       { id: "survival-analysis", name: "Survival Analysis", group: "GLM & Survival", engine: "js-worker", status: "planned", path: "../modules/regression/survivalAnalysis.js" }
