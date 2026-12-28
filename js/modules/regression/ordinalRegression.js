@@ -2,9 +2,10 @@
  * ordinalRegression.js
  * SAT Module: Ordinal Regression (Cumulative Link Models — SPSS PLUM / STATA / R / Python Parity)
  *
- * Version: 1.1.0
+ * Version: 1.1.1
  * Engine: js-worker (Vanilla JS MLE in background thread; zero DOM access inside run())
- * Custom Panel: Dependent, Factors, Covariates, Interactions (a * b), Weight, Cluster
+ * Custom Panel: Checkbox Available Variables with Color-Coded Scale Badges (Scale/Ord/Nom/Mult),
+ *               Dependent, Factors, Covariates, Interactions (a * b), Weight, Cluster
  */
 
 import {
@@ -68,10 +69,64 @@ function pruneInvalidInteractions(custom) {
   );
 }
 
-function measureBadge(measure) {
-  if (measure === 'scale') return 'S';
-  if (measure === 'ordinal') return 'O';
-  return 'N';
+/**
+ * Resolves color-coded scale badge metadata matching Binary Logistic style:
+ *  - Scale -> "Scale" (Blue)
+ *  - Ordinal -> "Ord" (Purple)
+ *  - Nominal > 2 unique categories -> "Mult" (Amber)
+ *  - Nominal dichotomous / binary (<= 2 unique categories) -> "Nom" (Green)
+ */
+function getMeasureBadgeInfo(variable) {
+  const measure = variable && variable.measure ? String(variable.measure).toLowerCase() : 'nominal';
+  const uniqueCount = variable && Number.isFinite(variable.uniqueCount) ? variable.uniqueCount : 0;
+
+  if (measure === 'scale') {
+    return {
+      text: 'Scale',
+      bg: '#dbeafe',
+      color: '#1d4ed8',
+      border: '#93c5fd',
+      title: 'Scale (Continuous / Numeric)'
+    };
+  }
+  if (measure === 'ordinal') {
+    return {
+      text: 'Ord',
+      bg: '#ede9fe',
+      color: '#6d28d9',
+      border: '#c4b5fd',
+      title: 'Ordinal (Ordered Categorical)'
+    };
+  }
+  if (measure === 'multinomial' || (measure === 'nominal' && uniqueCount > 2)) {
+    return {
+      text: 'Mult',
+      bg: '#fef3c7',
+      color: '#b45309',
+      border: '#fcd34d',
+      title: `Multinomial Nominal (${uniqueCount || '3+'} categories)`
+    };
+  }
+  return {
+    text: 'Nom',
+    bg: '#dcfce7',
+    color: '#15803d',
+    border: '#86efac',
+    title: 'Nominal (Dichotomous / Binary)'
+  };
+}
+
+function createMeasureBadgeEl(variable, compact = false) {
+  const info = getMeasureBadgeInfo(variable);
+  const pad = compact ? '0px 4px' : '1px 6px';
+  const fSize = compact ? '9.5px' : '10px';
+  const el = createStyledEl(
+    'span',
+    `font-size:${fSize};font-weight:700;padding:${pad};border-radius:4px;background:${info.bg};color:${info.color};border:1px solid ${info.border};flex-shrink:0;line-height:1.4;letter-spacing:0.2px;`,
+    info.text
+  );
+  el.title = info.title;
+  return el;
 }
 
 function createStyledEl(tag, cssText = '', textContent = '') {
@@ -92,7 +147,7 @@ export default {
     category: 'regression',
     engine: 'js-worker',
     requiresData: true,
-    version: '1.1.0',
+    version: '1.1.1',
     customPanel: true
   },
 
@@ -261,48 +316,113 @@ export default {
     const varMap = new Map(variables.map(v => [v.name, v]));
     const availVars = variables.filter(v => !assignedSet.has(v.name));
     const selectedAvail = new Set();
+    const rowCheckboxes = [];
+    const addButtons = [];
 
     const root = createStyledEl('div', 'display:flex;flex-direction:column;gap:10px;font-size:12.5px;');
 
-    // --- 1. AVAILABLE VARIABLES (Scrollable Listbox) ---
+    // --- 1. AVAILABLE VARIABLES (Checkbox Listbox with Color-Coded Scale Badges) ---
     const availBox = createStyledEl('div', 'border:1px solid #cbd5e1;border-radius:6px;background:#ffffff;overflow:hidden;');
     const availHeader = createStyledEl(
       'div',
-      'padding:6px 10px;background:#f8fafc;border-bottom:1px solid #e2e8f0;font-weight:600;color:#334155;display:flex;justify-content:space-between;align-items:center;',
-      `Available Variables (${availVars.length})`
+      'padding:6px 10px;background:#f8fafc;border-bottom:1px solid #e2e8f0;font-weight:600;color:#334155;display:flex;justify-content:space-between;align-items:center;gap:6px;'
     );
-    const availList = createStyledEl('div', 'max-height:170px;overflow-y:auto;padding:4px;display:flex;flex-direction:column;gap:2px;');
+    const availTitle = createStyledEl('span', '', `Available Variables (${availVars.length})`);
+    const availRight = createStyledEl('div', 'display:flex;align-items:center;gap:6px;font-size:11px;font-weight:500;');
+    const selCountEl = createStyledEl('span', 'color:#1d4ed8;font-weight:600;display:none;', '');
+    const clearSelBtn = createStyledEl(
+      'button',
+      'border:none;background:transparent;color:#dc2626;font-size:11px;font-weight:600;cursor:pointer;padding:0;display:none;',
+      'Clear'
+    );
+    clearSelBtn.type = 'button';
+
+    availRight.appendChild(selCountEl);
+    availRight.appendChild(clearSelBtn);
+    availHeader.appendChild(availTitle);
+    availHeader.appendChild(availRight);
+
+    const availList = createStyledEl('div', 'max-height:185px;overflow-y:auto;padding:4px;display:flex;flex-direction:column;gap:2px;');
+
+    function updateSelectionUI() {
+      const count = selectedAvail.size;
+      if (count > 0) {
+        selCountEl.textContent = `${count} selected`;
+        selCountEl.style.display = 'inline';
+        clearSelBtn.style.display = 'inline';
+      } else {
+        selCountEl.style.display = 'none';
+        clearSelBtn.style.display = 'none';
+      }
+
+      addButtons.forEach(({ btn, isSingle }) => {
+        const canAdd = isSingle ? (count === 1) : (count >= 1);
+        btn.disabled = !canAdd;
+        if (canAdd) {
+          btn.style.opacity = '1';
+          btn.style.cursor = 'pointer';
+          btn.style.background = '#eff6ff';
+          btn.style.color = '#1d4ed8';
+          btn.style.borderColor = '#93c5fd';
+        } else {
+          btn.style.opacity = '0.5';
+          btn.style.cursor = 'not-allowed';
+          btn.style.background = '#f1f5f9';
+          btn.style.color = '#94a3b8';
+          btn.style.borderColor = '#e2e8f0';
+        }
+      });
+    }
+
+    clearSelBtn.addEventListener('click', () => {
+      selectedAvail.clear();
+      rowCheckboxes.forEach(({ cb, rowEl }) => {
+        cb.checked = false;
+        rowEl.style.background = '';
+        rowEl.style.borderColor = 'transparent';
+      });
+      updateSelectionUI();
+    });
 
     if (availVars.length === 0) {
       availList.appendChild(createStyledEl('div', 'padding:8px;color:#94a3b8;font-style:italic;text-align:center;', 'All variables assigned'));
     } else {
       availVars.forEach(v => {
-        const item = createStyledEl(
-          'div',
-          'padding:4px 8px;border-radius:4px;cursor:pointer;display:flex;align-items:center;justify-content:space-between;user-select:none;transition:background 0.12s;'
+        const badgeInfo = getMeasureBadgeInfo(v);
+        const rowEl = createStyledEl(
+          'label',
+          'padding:4px 7px;border-radius:4px;border:1px solid transparent;cursor:pointer;display:flex;align-items:center;justify-content:space-between;gap:6px;user-select:none;transition:background 0.12s;'
         );
-        const left = createStyledEl('span', 'overflow:hidden;text-overflow:ellipsis;white-space:nowrap;', v.name);
-        const badge = createStyledEl(
-          'span',
-          'font-size:10px;font-weight:700;padding:1px 5px;border-radius:3px;background:#e2e8f0;color:#475569;margin-left:6px;flex-shrink:0;',
-          measureBadge(v.measure)
-        );
-        item.appendChild(left);
-        item.appendChild(badge);
-        item.title = `${v.name} (${v.measure}, ${v.dataType})`;
+        rowEl.title = `${v.name} — ${badgeInfo.title} (${v.dataType})`;
 
-        item.addEventListener('click', () => {
-          if (selectedAvail.has(v.name)) {
-            selectedAvail.delete(v.name);
-            item.style.background = '';
-            item.style.color = '';
-          } else {
+        const leftWrap = createStyledEl('span', 'display:flex;align-items:center;gap:7px;min-width:0;flex:1;');
+        const cb = document.createElement('input');
+        cb.type = 'checkbox';
+        cb.style.cssText = 'margin:0;width:14px;height:14px;cursor:pointer;flex-shrink:0;accent-color:#1d4ed8;';
+
+        const nameEl = createStyledEl('span', 'overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#0f172a;', v.name);
+        leftWrap.appendChild(cb);
+        leftWrap.appendChild(nameEl);
+
+        const badgeEl = createMeasureBadgeEl(v, false);
+        rowEl.appendChild(leftWrap);
+        rowEl.appendChild(badgeEl);
+
+        cb.addEventListener('change', () => {
+          if (cb.checked) {
             selectedAvail.add(v.name);
-            item.style.background = '#dbeafe';
-            item.style.color = '#1e3a8a';
+            rowEl.style.background = '#eff6ff';
+            rowEl.style.borderColor = '#bfdbfe';
+          } else {
+            selectedAvail.delete(v.name);
+            rowEl.style.background = '';
+            rowEl.style.borderColor = 'transparent';
           }
+          updateSelectionUI();
         });
-        availList.appendChild(item);
+
+        rowCheckboxes.push({ cb, rowEl });
+        availList.appendChild(rowEl);
       });
     }
 
@@ -319,18 +439,28 @@ export default {
 
       const assignBtn = createStyledEl(
         'button',
-        'padding:3px 9px;font-size:11.5px;font-weight:600;border:1px solid #cbd5e1;border-radius:4px;background:#f8fafc;color:#1e293b;cursor:pointer;flex-shrink:0;',
+        'padding:3px 9px;font-size:11.5px;font-weight:600;border:1px solid #e2e8f0;border-radius:4px;background:#f1f5f9;color:#94a3b8;cursor:not-allowed;opacity:0.5;flex-shrink:0;transition:all 0.12s;',
         '+ Add'
       );
       assignBtn.type = 'button';
+      assignBtn.disabled = true;
+      assignBtn.title = isSingle
+        ? 'Check exactly 1 variable in Available Variables to add'
+        : 'Check 1 or more variables in Available Variables to add';
+
       assignBtn.addEventListener('click', () => {
         const chosen = Array.from(selectedAvail);
         if (chosen.length === 0) {
-          if (toast) toast('Select one or more variables from Available Variables first.', 'info');
+          if (toast) toast('Check one or more variables in Available Variables first.', 'info');
+          return;
+        }
+        if (isSingle && chosen.length > 1) {
+          if (toast) toast('Check only 1 variable for this slot.', 'warning');
           return;
         }
         onAssign(chosen);
       });
+      addButtons.push({ btn: assignBtn, isSingle });
 
       topRow.appendChild(titleWrap);
       topRow.appendChild(assignBtn);
@@ -345,10 +475,12 @@ export default {
         chipList.appendChild(createStyledEl('span', 'font-size:11px;color:#94a3b8;font-style:italic;', 'Empty'));
       } else {
         items.forEach(name => {
+          const vMeta = varMap.get(name);
           const chip = createStyledEl(
             'span',
-            'display:inline-flex;align-items:center;gap:5px;padding:2px 7px;border-radius:4px;background:#f1f5f9;border:1px solid #cbd5e1;font-size:11.5px;color:#0f172a;max-width:100%;'
+            'display:inline-flex;align-items:center;gap:5px;padding:2px 6px;border-radius:4px;background:#f8fafc;border:1px solid #cbd5e1;font-size:11.5px;color:#0f172a;max-width:100%;'
           );
+          if (vMeta) chip.appendChild(createMeasureBadgeEl(vMeta, true));
           const lbl = createStyledEl('span', 'overflow:hidden;text-overflow:ellipsis;white-space:nowrap;', name);
           const rm = createStyledEl(
             'button',
@@ -564,6 +696,7 @@ export default {
       }
     }));
 
+    updateSelectionUI();
     mountEl.appendChild(root);
   },
 
