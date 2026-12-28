@@ -468,18 +468,8 @@ export function prepareMultinomialDataset(dataContext, spec) {
     if (found >= 0) refPos = found;
   }
 
-  const refRaw = orderedRawCats[refPos];
-  const refKey = String(refRaw);
-  const refCategory = {
-    raw: refRaw,
-    key: refKey,
-    label: formatCatLabel(dataContext, dependent, refRaw),
-    weightedCount: catWeightedCounts.get(refKey),
-    unweightedCount: catUnweightedCounts.get(refKey),
-    pct: (catWeightedCounts.get(refKey) / sumWeights) * 100
-  };
-
   // Non-reference categories (indices 0 .. M-1), reference category gets index M
+  const M = J - 1;
   const nonRefCategories = [];
   const allCategoriesOrdered = [];
   const keyToEqIdx = new Map();
@@ -487,6 +477,8 @@ export function prepareMultinomialDataset(dataContext, spec) {
   for (let c = 0; c < J; c++) {
     const raw = orderedRawCats[c];
     const key = String(raw);
+    const isRef = c === refPos;
+    const eqIndex = isRef ? M : nonRefCategories.length;
     const info = {
       raw,
       key,
@@ -494,18 +486,16 @@ export function prepareMultinomialDataset(dataContext, spec) {
       weightedCount: catWeightedCounts.get(key),
       unweightedCount: catUnweightedCounts.get(key),
       pct: (catWeightedCounts.get(key) / sumWeights) * 100,
-      isReference: c === refPos
+      isReference: isRef,
+      eqIndex
     };
     allCategoriesOrdered.push(info);
-    if (c !== refPos) {
-      info.eqIndex = nonRefCategories.length;
-      keyToEqIdx.set(key, info.eqIndex);
+    keyToEqIdx.set(key, eqIndex);
+    if (!isRef) {
       nonRefCategories.push(info);
     }
   }
-  const M = nonRefCategories.length; // J - 1
-  refCategory.eqIndex = M;
-  keyToEqIdx.set(refKey, M);
+  const refCategory = allCategoriesOrdered[refPos];
 
   // Assign yIdx (0..M-1 non-ref, M = ref)
   const yIdx = new Int32Array(nObs);
@@ -2431,6 +2421,9 @@ export function computeMarginalEffects(dataset, design, fit, vceObj, mode = 'ame
   const { nObs, weights, sumWeights, M, J, allCategoriesOrdered, factorSpecs, covSpecs, rows } = dataset;
   const { activeColSpecs, K, terms } = design;
   const P = fit.P;
+  if (P === 0) {
+    return { mode, rows: [], predictedAtMeans: null };
+  }
   const vce = vceObj.vce;
   const zCrit = normalQuantile(1 - (1 - ciLevel / 100) / 2);
 
