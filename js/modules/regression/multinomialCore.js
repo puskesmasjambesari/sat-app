@@ -1,10 +1,11 @@
 /**
- * js/modules/regression/multinomialCore.js 
+ * js/modules/regression/multinomialCore.js
  * =============================================================================
  * Shared Multinomial Logistic Regression Engine (Polytomous Logit MLE)
  * Parity Targets:
  *   - IBM SPSS NOMREG (Main/Full/Custom, 1-Block Stepwise + 3 Hierarchy Modes,
- *     7 Factor Contrasts, Dispersion Scaling, Type III LRT, Aliasing)
+ *     7 Factor Contrasts, Wilkinson-Rogers Full-Level Non-Hierarchical Encoding,
+ *     Dispersion Scaling, Type III LRT, Aliasing)
  *   - STATA mlogit / mlogtest / margins (fweight/pweight, HC0/HC1/Cluster VCE,
  *     Omnibus Wald, Delta-Method AME & MEM)
  *   - SAS PROC LOGISTIC (Global Score & Global Wald Tests)
@@ -178,14 +179,12 @@ export function buildFactorContrastMatrix(levels, contrastType = 'indicator_last
     // Orthogonal polynomials via MGS2 on centered scores
     const scores = levels.map((_, a) => a - (L - 1) / 2);
     const basis = [];
-    // Column 0: constant vector (unit norm)
     const c0 = new Array(L).fill(1 / Math.sqrt(L));
     basis.push(c0);
 
     const polyNames = ['Linear', 'Quadratic', 'Cubic', 'Quartic', 'Quintic'];
     for (let deg = 1; deg <= cols; deg++) {
       const v = scores.map((s) => Math.pow(s, deg));
-      // Two-pass Modified Gram-Schmidt for numerical orthogonality
       for (let pass = 0; pass < 2; pass++) {
         for (let b = 0; b < basis.length; b++) {
           const proj = dot(v, basis[b]);
@@ -239,7 +238,6 @@ export function createTermDescriptor(termInput, factorSet, covariateSet) {
     return null;
   }
 
-  // Deduplicate variables within a term while preserving canonical order
   const uniqueVars = [];
   for (let i = 0; i < rawVars.length; i++) {
     const v = rawVars[i];
@@ -251,7 +249,6 @@ export function createTermDescriptor(termInput, factorSet, covariateSet) {
   const covVars = uniqueVars.filter((v) => covariateSet.has(v));
   if (factorVars.length + covVars.length !== uniqueVars.length) return null;
 
-  // Canonical ID sorts variable names so A*B and B*A map to the exact same ID
   const canonicalVars = uniqueVars.slice().sort();
   const id = canonicalVars.join('*');
   const label = uniqueVars.join(' * ');
@@ -574,7 +571,6 @@ export function prepareMultinomialDataset(dataContext, spec) {
     };
   }
 
-  // Cluster count summary
   let clusterCount = 0;
   if (clusters) {
     clusterCount = new Set(clusters).size;
@@ -595,7 +591,6 @@ export function prepareMultinomialDataset(dataContext, spec) {
     nExcludedMissing,
     nExcludedWeight,
     sumWeights,
-    // Effective N: sum of weights for fweight, raw observation count for unweighted/pweight
     nEffective: (weightVar && weightType === 'fweight') ? sumWeights : nObs,
     J,
     M,
@@ -617,15 +612,38 @@ export function prepareMultinomialDataset(dataContext, spec) {
 // =============================================================================
 
 /**
- * Generates column vectors and metadata for a single term descriptor.
+ * Evaluates a factor part value (supports both contrast & full-level indicator modes,
+ * for scalar observation indices as well as weighted mean points in MEM / Profile Plots).
  */
-export function buildTermColumns(dataset, term) {
-  const { nObs, factorSpecs, covSpecs } = dataset;
+function resolveFactorPartValue(part, pointVal, factorSpecs) {
+  const fSpec = factorSpecs[part.name];
+  if (pointVal && typeof pointVal === 'object' && !Array.isArray(pointVal)) {
+    if (part.mode === 'indicator') {
+      return pointVal.levelProps[part.levelIdx];
+    }
+    return pointVal.contrastMeans[part.colIdx];
+  }
+  if (Array.isArray(pointVal)) {
+    return pointVal[part.colIdx];
+  }
+  if (part.mode === 'indicator') {
+    return pointVal === part.levelIdx ? 1 : 0;
+  }
+  return fSpec.contrastMatrix[pointVal][part.colIdx];
+}
 
-  // Start with single unit column
+/**
+ * Generates column vectors and metadata for a single term descriptor.
+ * Implements Wilkinson-Rogers / IBM SPSS NOMREG full-level encoding when a lower-order
+ * sub-term (formed by dropping a factor from the term) is absent from the model.
+ */
+export function buildTermColumns(dataset, term, context = {}) {
+  const { nObs, factorSpecs, covSpecs } = dataset;
+  const { modelTermIds = null, includeIntercept = true } = context;
+
   let cols = [new Float64Array(nObs).fill(1)];
   let labels = [''];
-  let varParts = [[]]; // tracks which factor/cov level indices formed each column
+  let varParts = [[]];
 
   for (let vIdx = 0; vIdx < term.vars.length; vIdx++) {
     const vName = term.vars[vIdx];
@@ -635,17 +653,43 @@ export function buildTermColumns(dataset, term) {
 
     if (factorSpecs[vName]) {
       const fSpec = factorSpecs[vName];
-      const nC = fSpec.colLabels.length;
-      for (let prev = 0; prev < cols.length; prev++) {
-        for (let c = 0; c < nC; c++) {
-          const arr = new Float64Array(nObs);
-          for (let i = 0; i < nObs; i++) {
-            const lvIdx = fSpec.rowLevelIdx[i];
-            arr[i] = cols[prev][i] * fSpec.contrastMatrix[lvIdx][c];
+
+      // Determine whether the sub-term without this factor is present in the model
+      const remVars = term.vars.filter((u) => u !== vName).sort();
+      let useFullLevels = false;
+      if (remVars.length === 0) {
+        useFullLevels = includeIntercept === false;
+      } else if (modelTermIds) {
+        useFullLevels = !modelTermIds.has(remVars.join('*'));
+      }
+
+      if (useFullLevels) {
+        const L = fSpec.levels.length;
+        for (let prev = 0; prev < cols.length; prev++) {
+          for (let lv = 0; lv < L; lv++) {
+            const arr = new Float64Array(nObs);
+            for (let i = 0; i < nObs; i++) {
+              arr[i] = fSpec.rowLevelIdx[i] === lv ? cols[prev][i] : 0;
+            }
+            const lvTag = `[${vName}=${fSpec.levelLabels[lv]}]`;
+            nextCols.push(arr);
+            nextLabels.push(labels[prev] ? `${labels[prev]} * ${lvTag}` : lvTag);
+            nextParts.push([...varParts[prev], { type: 'factor', mode: 'indicator', name: vName, levelIdx: lv }]);
           }
-          nextCols.push(arr);
-          nextLabels.push(labels[prev] ? `${labels[prev]} * ${fSpec.colLabels[c]}` : fSpec.colLabels[c]);
-          nextParts.push([...varParts[prev], { type: 'factor', name: vName, colIdx: c }]);
+        }
+      } else {
+        const nC = fSpec.colLabels.length;
+        for (let prev = 0; prev < cols.length; prev++) {
+          for (let c = 0; c < nC; c++) {
+            const arr = new Float64Array(nObs);
+            for (let i = 0; i < nObs; i++) {
+              const lvIdx = fSpec.rowLevelIdx[i];
+              arr[i] = cols[prev][i] * fSpec.contrastMatrix[lvIdx][c];
+            }
+            nextCols.push(arr);
+            nextLabels.push(labels[prev] ? `${labels[prev]} * ${fSpec.colLabels[c]}` : fSpec.colLabels[c]);
+            nextParts.push([...varParts[prev], { type: 'factor', mode: 'contrast', name: vName, colIdx: c }]);
+          }
         }
       }
     } else if (covSpecs[vName]) {
@@ -687,14 +731,7 @@ export function evaluateColumnAtPoint(colSpec, pointValues, factorSpecs) {
     if (p.type === 'covariate') {
       val *= pointValues[p.name];
     } else if (p.type === 'factor') {
-      const fSpec = factorSpecs[p.name];
-      const lvIdx = pointValues[p.name];
-      if (Array.isArray(lvIdx)) {
-        // Weighted mean contrast vector (for MEM atmeans)
-        val *= lvIdx[p.colIdx];
-      } else {
-        val *= fSpec.contrastMatrix[lvIdx][p.colIdx];
-      }
+      val *= resolveFactorPartValue(p, pointValues[p.name], factorSpecs);
     }
   }
   return val;
@@ -714,13 +751,7 @@ export function evaluateColumnDerivWrtCov(colSpec, covName, pointValues, factorS
     } else if (p.type === 'covariate') {
       prod *= pointValues[p.name];
     } else if (p.type === 'factor') {
-      const fSpec = factorSpecs[p.name];
-      const lvIdx = pointValues[p.name];
-      if (Array.isArray(lvIdx)) {
-        prod *= lvIdx[p.colIdx];
-      } else {
-        prod *= fSpec.contrastMatrix[lvIdx][p.colIdx];
-      }
+      prod *= resolveFactorPartValue(p, pointValues[p.name], factorSpecs);
     }
   }
   return found ? prod : 0;
@@ -754,7 +785,6 @@ export function detectAliasedColumns(colSpecs, weights, tol = 1e-10) {
       continue;
     }
 
-    // Two-pass MGS against accepted orthonormal basis
     for (let pass = 0; pass < 2; pass++) {
       for (let b = 0; b < orthoBasis.length; b++) {
         const qb = orthoBasis[b];
@@ -798,8 +828,9 @@ export function assembleDesignMatrix(dataset, terms, includeIntercept = true) {
     });
   }
 
+  const modelTermIds = new Set(terms.map((t) => t.id));
   for (let t = 0; t < terms.length; t++) {
-    const tCols = buildTermColumns(dataset, terms[t]);
+    const tCols = buildTermColumns(dataset, terms[t], { modelTermIds, includeIntercept });
     for (let c = 0; c < tCols.length; c++) {
       allColSpecs.push(tCols[c]);
     }
@@ -809,7 +840,6 @@ export function assembleDesignMatrix(dataset, terms, includeIntercept = true) {
   const activeColSpecs = activeIndices.map((idx) => allColSpecs[idx]);
   const K = activeColSpecs.length;
 
-  // Row-major matrix X[i][k] for fast inner loops
   const X = new Array(nObs);
   for (let i = 0; i < nObs; i++) {
     const row = new Float64Array(K);
@@ -848,7 +878,7 @@ export function evaluateMultinomialLogLik(X, yIdx, weights, beta, M, K) {
   for (let i = 0; i < n; i++) {
     const xi = X[i];
     const eta = new Float64Array(J);
-    let maxEta = 0; // reference category M has eta = 0
+    let maxEta = 0;
 
     for (let m = 0; m < M; m++) {
       const off = m * K;
@@ -871,7 +901,6 @@ export function evaluateMultinomialLogLik(X, yIdx, weights, beta, M, K) {
     probs[i] = pRow;
 
     const yi = yIdx[i];
-    // Exact log-sum-exp log probability avoids Math.log(0)
     logLik += weights[i] * (eta[yi] - maxEta - Math.log(sumExp));
   }
 
@@ -893,7 +922,6 @@ export function computeGradAndFisher(X, yIdx, weights, probs, M, K) {
     const pi = probs[i];
     const yi = yIdx[i];
 
-    // Gradient
     for (let m = 0; m < M; m++) {
       const diff = wi * ((yi === m ? 1 : 0) - pi[m]);
       const offM = m * K;
@@ -902,12 +930,10 @@ export function computeGradAndFisher(X, yIdx, weights, probs, M, K) {
       }
     }
 
-    // Upper-triangle blocks of Expected Fisher Info (identical to -Hessian for canonical logit)
     for (let m = 0; m < M; m++) {
       const pm = pi[m];
       const offM = m * K;
 
-      // Diagonal block (m, m): wi * pm * (1 - pm) * xi * xi^T
       const wDiag = wi * pm * (1 - pm);
       for (let r = 0; r < K; r++) {
         const xr = wDiag * xi[r];
@@ -917,7 +943,6 @@ export function computeGradAndFisher(X, yIdx, weights, probs, M, K) {
         }
       }
 
-      // Off-diagonal blocks (m, q) with q > m: -wi * pm * pq * xi * xi^T
       for (let q = m + 1; q < M; q++) {
         const wOff = -wi * pm * pi[q];
         const offQ = q * K;
@@ -932,7 +957,6 @@ export function computeGradAndFisher(X, yIdx, weights, probs, M, K) {
     }
   }
 
-  // Symmetrize H
   for (let r = 0; r < P; r++) {
     for (let c = 0; c < r; c++) {
       H[r][c] = H[c][r];
@@ -961,7 +985,6 @@ export function fitMultinomialModel(dataset, design, options = {}) {
   const n = X.length;
   const P = M * K;
 
-  // Handle degenerate 0-column model (no intercept, no predictors -> uniform probabilities 1/J)
   if (K === 0) {
     const pUnif = 1 / J;
     const probs = new Array(n);
@@ -1004,7 +1027,6 @@ export function fitMultinomialModel(dataset, design, options = {}) {
     Z[i] = row;
   }
 
-  // Initialize scaled parameters gamma
   let gamma = new Array(P).fill(0);
   if (warmStartBeta && warmStartBeta.length === P) {
     for (let m = 0; m < M; m++) {
@@ -1013,7 +1035,6 @@ export function fitMultinomialModel(dataset, design, options = {}) {
       }
     }
   } else if (activeColSpecs[0] && activeColSpecs[0].isIntercept) {
-    // Start at exact intercept-only null MLE
     const refW = Math.max(refCategory.weightedCount, 1e-12);
     for (let m = 0; m < M; m++) {
       const mW = Math.max(nonRefCategories[m].weightedCount, 1e-12);
@@ -1055,7 +1076,6 @@ export function fitMultinomialModel(dataset, design, options = {}) {
       break;
     }
 
-    // Solve (H + lambda * I) * delta = grad with LM damping fallback
     let delta = null;
     for (let li = 0; li < lambdas.length; li++) {
       const lam = lambdas[li];
@@ -1082,7 +1102,6 @@ export function fitMultinomialModel(dataset, design, options = {}) {
       break;
     }
 
-    // Clamp extreme Newton jump to prevent overflow during separation
     let maxRawStep = 0;
     for (let p = 0; p < P; p++) {
       const a = Math.abs(delta[p]);
@@ -1094,7 +1113,6 @@ export function fitMultinomialModel(dataset, design, options = {}) {
       for (let p = 0; p < P; p++) delta[p] *= shrink;
     }
 
-    // Backtracking line search (step-halving)
     let stepScale = 1;
     let accepted = false;
     let nextGamma = null;
@@ -1114,7 +1132,6 @@ export function fitMultinomialModel(dataset, design, options = {}) {
     }
 
     if (!accepted) {
-      // Already at numerical maximum
       converged = maxGrad / (sumWeights + 1) < 1e-4;
       break;
     }
@@ -1144,7 +1161,6 @@ export function fitMultinomialModel(dataset, design, options = {}) {
       });
     }
 
-    // Separation guard: scaled parameter diverging past 30 while LL flattens
     if (maxAbsGamma > 30 && relLLDiff < 1e-8) {
       separationDetected = true;
       converged = false;
@@ -1157,13 +1173,11 @@ export function fitMultinomialModel(dataset, design, options = {}) {
     }
   }
 
-  // Final Fisher Information on scaled Z, then invert on well-conditioned matrix
   const finalScaled = computeGradAndFisher(Z, yIdx, weights, evalCur.probs, M, K);
   let invFisherZ = invertMatrix(finalScaled.fisher);
 
   if (!invFisherZ || invFisherZ.some((row) => row.some((v) => !Number.isFinite(v)))) {
     singularHessian = true;
-    // Regularized pseudo-inverse fallback so diagnostics don't crash
     const regH = finalScaled.fisher.map((row, r) => {
       const copy = row.slice();
       copy[r] += 1e-9 * Math.max(1, Math.abs(row[r]));
@@ -1172,7 +1186,6 @@ export function fitMultinomialModel(dataset, design, options = {}) {
     invFisherZ = invertMatrix(regH) || zeros(P, P);
   }
 
-  // Back-transform beta, Fisher Info, and Inverse Fisher Info to original X scale
   const beta = new Array(P);
   const invScaleVec = new Float64Array(P);
   const scaleVec = new Float64Array(P);
@@ -1194,7 +1207,6 @@ export function fitMultinomialModel(dataset, design, options = {}) {
     }
   }
 
-  // Post-fit quasi-complete separation check via explosive scaled SEs
   if (!separationDetected) {
     for (let p = 0; p < P; p++) {
       const seZ = invFisherZ[p][p] > 0 ? Math.sqrt(invFisherZ[p][p]) : Infinity;
@@ -1255,17 +1267,13 @@ export function computeNullModel(dataset, includeIntercept = true) {
 // 6. VARIANCE-COVARIANCE ESTIMATOR (CONVENTIONAL / DISPERSION / HC0 / HC1 / CLUSTER)
 // =============================================================================
 
-/**
- * Computes per-observation unweighted unit score vector u_i (length P = M*K)
- * and builds exact VCE under fweight vs pweight, dispersion scaling, HC0, HC1, and Cluster.
- */
 export function computeMultinomialVce(dataset, design, fit, options = {}) {
   const {
-    vceType = 'conventional',        // 'conventional' | 'hc0' | 'hc1' | 'cluster'
-    dispersionScale = 'none',        // 'none' | 'deviance' | 'pearson' | 'fixed'
+    vceType = 'conventional',
+    dispersionScale = 'none',
     fixedScaleValue = 1.0,
-    gofDevianceRatio = null,         // D / df_gof (supplied if dispersionScale === 'deviance')
-    gofPearsonRatio = null           // X2 / df_gof (supplied if dispersionScale === 'pearson')
+    gofDevianceRatio = null,
+    gofPearsonRatio = null
   } = options;
 
   const { nObs, sumWeights, yIdx, weights, clusters, clusterCount, weightType, M } = dataset;
@@ -1291,7 +1299,6 @@ export function computeMultinomialVce(dataset, design, fit, options = {}) {
     }
   }
 
-  // Dispersion scale applies ONLY to conventional VCE (no double-correction with robust/cluster/pweight)
   let phi = 1.0;
   let dispersionApplied = false;
   if (dispersionScale !== 'none') {
@@ -1349,12 +1356,10 @@ export function computeMultinomialVce(dataset, design, fit, options = {}) {
     };
   }
 
-  // Sandwich Meat matrix M_meat (P x P)
   const meat = zeros(P, P);
   let dofFactor = 1.0;
 
   if (effectiveVce === 'cluster') {
-    // Aggregate weighted scores S_g = sum_{i in g} w_i * u_i (exact for both fweight and pweight)
     const clusterScores = new Map();
     for (let i = 0; i < nObs; i++) {
       const ck = clusters[i];
@@ -1386,11 +1391,9 @@ export function computeMultinomialVce(dataset, design, fit, options = {}) {
         }
       }
     }
-    // STATA MLE Cluster finite-sample adjustment: G / (G - 1)
     const G = clusterScores.size;
     dofFactor = G > 1 ? G / (G - 1) : 1;
   } else {
-    // HC0 or HC1 (Huber-White Robust)
     const isPWeight = weightType === 'pweight';
     const u = new Float64Array(P);
 
@@ -1400,7 +1403,6 @@ export function computeMultinomialVce(dataset, design, fit, options = {}) {
       const pi = fit.probs[i];
       const yi = yIdx[i];
 
-      // fweight: sum(w_i * u_i * u_i^T); pweight: sum(w_i^2 * u_i * u_i^T)
       const mult = isPWeight ? (wi * wi) : wi;
 
       for (let m = 0; m < M; m++) {
@@ -1422,23 +1424,19 @@ export function computeMultinomialVce(dataset, design, fit, options = {}) {
     }
 
     if (effectiveVce === 'hc1') {
-      // STATA mlogit vce(robust) MLE adjustment: N / (N - 1)
-      // For fweight: sumWeights / (sumWeights - 1); for unweighted or pweight: nObs / (nObs - 1)
       const denomN = isPWeight ? nObs : sumWeights;
       dofFactor = denomN > 1 ? denomN / (denomN - 1) : 1;
     } else {
-      dofFactor = 1.0; // HC0 asymptotic
+      dofFactor = 1.0;
     }
   }
 
-  // Symmetrize meat
   for (let r = 0; r < P; r++) {
     for (let c = 0; c < r; c++) {
       meat[r][c] = meat[c][r];
     }
   }
 
-  // V = dofFactor * B * meat * B
   const BM = matMul(B, meat);
   const BMB = matMul(BM, B);
   const vce = zeros(P, P);
@@ -1491,18 +1489,15 @@ export function isHierarchicallyContained(termA, termB, hierarchyMode = 'include
   if (hierarchyMode === 'none') return false;
 
   if (hierarchyMode === 'include_covariates') {
-    // SPSS SINGLE: all variables (factors + covariates) follow strict subset hierarchy
     return isStrictSubset(termA.canonicalVars, termB.canonicalVars);
   }
 
   if (hierarchyMode === 'exclude_covariates') {
-    // SPSS SFACTOR: hierarchy applies only to pure factor terms; covariates unconstrained
     if (termA.covVars.length > 0 || termB.covVars.length > 0) return false;
     return isStrictSubset(termA.factorVars, termB.factorVars);
   }
 
   if (hierarchyMode === 'containment') {
-    // SPSS CONTAINMENT: identical covariate sets AND factor set of A is strict subset of B
     return sameStringSet(termA.covVars, termB.covVars) &&
            isStrictSubset(termA.factorVars, termB.factorVars);
   }
@@ -1518,10 +1513,14 @@ function computeScoreEntryTest(dataset, currentDesign, currentFit, candidateTerm
   const { nObs, yIdx, weights, M } = dataset;
   const { X: Xm, K: Km, activeColSpecs: curSpecs } = currentDesign;
 
-  const candRawCols = buildTermColumns(dataset, candidateTerm);
+  const candModelTermIds = new Set(currentDesign.terms.map((t) => t.id));
+  candModelTermIds.add(candidateTerm.id);
+  const candRawCols = buildTermColumns(dataset, candidateTerm, {
+    modelTermIds: candModelTermIds,
+    includeIntercept: currentDesign.includeIntercept
+  });
   if (candRawCols.length === 0) return { stat: 0, df: 0, pValue: 1 };
 
-  // Project candidate columns orthogonal to current Xm to drop any collinear columns
   const combinedSpecs = curSpecs.concat(candRawCols);
   const { activeIndices } = detectAliasedColumns(combinedSpecs, weights);
   const newCandLocalIndices = activeIndices.filter((idx) => idx >= Km);
@@ -1550,14 +1549,12 @@ function computeScoreEntryTest(dataset, currentDesign, currentFit, candidateTerm
     const pi = currentFit.probs[i];
     const yi = yIdx[i];
 
-    // Candidate gradient g_c
     for (let m = 0; m < M; m++) {
       const diff = wi * ((yi === m ? 1 : 0) - pi[m]);
       const offC = m * Kc;
       for (let c = 0; c < Kc; c++) gc[offC + c] += diff * xc[c];
     }
 
-    // Blocks I_cc and I_mc
     for (let m = 0; m < M; m++) {
       const pm = pi[m];
       const offCm = m * Kc;
@@ -1567,7 +1564,6 @@ function computeScoreEntryTest(dataset, currentDesign, currentFit, candidateTerm
         const wmq = wi * (m === q ? pm * (1 - pm) : -pm * pi[q]);
         const offCq = q * Kc;
 
-        // I_cc (m, q)
         if (q >= m) {
           for (let r = 0; r < Kc; r++) {
             const xr = wmq * xc[r];
@@ -1578,7 +1574,6 @@ function computeScoreEntryTest(dataset, currentDesign, currentFit, candidateTerm
           }
         }
 
-        // I_mc (m, q)
         for (let r = 0; r < Km; r++) {
           const xr = wmq * xm[r];
           const rowImc = Imc[offMm + r];
@@ -1590,12 +1585,10 @@ function computeScoreEntryTest(dataset, currentDesign, currentFit, candidateTerm
     }
   }
 
-  // Symmetrize Icc
   for (let r = 0; r < Pc; r++) {
     for (let c = 0; c < r; c++) Icc[r][c] = Icc[c][r];
   }
 
-  // Schur complement S_cc = I_cc - I_cm * invFisher_m * I_mc
   let Scc = Icc;
   if (Pm > 0) {
     const Icm = transpose(Imc);
@@ -1660,9 +1653,9 @@ function computeWaldTermTest(design, fit, vce, termId) {
 export function runStepwiseSelection(dataset, forcedTerms, stepwiseTerms, options = {}) {
   const {
     includeIntercept = true,
-    method = 'forward_entry', // 'forward_entry' | 'backward_elimination' | 'forward_stepwise' | 'backward_stepwise'
-    entryTest = 'lr',         // 'lr' | 'score'
-    removalTest = 'lr',       // 'lr' | 'wald'
+    method = 'forward_entry',
+    entryTest = 'lr',
+    removalTest = 'lr',
     pin = 0.05,
     pout = 0.10,
     hierarchyMode = 'include_covariates',
@@ -1671,7 +1664,6 @@ export function runStepwiseSelection(dataset, forcedTerms, stepwiseTerms, option
     vceOptions = {}
   } = options;
 
-  // Deduplicate stepwise terms against forced terms
   const forcedIds = new Set(forcedTerms.map((t) => t.id));
   const candidatePool = stepwiseTerms.filter((t) => !forcedIds.has(t.id));
   const allPool = forcedTerms.concat(candidatePool);
@@ -1789,7 +1781,6 @@ export function runStepwiseSelection(dataset, forcedTerms, stepwiseTerms, option
 
     if (!best || best.pValue >= pin) return false;
 
-    // Commit entry (if score test was used, fit the accepted model now)
     const finalDesign = best.candDesign || assembleDesignMatrix(dataset, best.nextTerms, includeIntercept);
     const finalFit = best.candFit || fitMultinomialModel(dataset, finalDesign);
 
@@ -1858,7 +1849,6 @@ export function runStepwiseSelection(dataset, forcedTerms, stepwiseTerms, option
 
     if (!worst || worst.pValue <= pout) return false;
 
-    // Commit removal
     const finalDesign = worst.redDesign || assembleDesignMatrix(dataset, worst.nextTerms, includeIntercept);
     const finalFit = worst.redFit || fitMultinomialModel(dataset, finalDesign);
 
@@ -1891,7 +1881,6 @@ export function runStepwiseSelection(dataset, forcedTerms, stepwiseTerms, option
     } else if (method === 'backward_elimination') {
       changed = attemptRemoval();
     } else if (method === 'forward_stepwise') {
-      // Standard SPSS Forward Stepwise: try entering first; after entry, repeatedly remove non-significant terms
       if (attemptEntry()) {
         changed = true;
         while (stepNum < maxSteps && attemptRemoval()) { /* prune */ }
@@ -1899,7 +1888,6 @@ export function runStepwiseSelection(dataset, forcedTerms, stepwiseTerms, option
         changed = true;
       }
     } else if (method === 'backward_stepwise') {
-      // Standard SPSS Backward Stepwise: try removing first; after removal, try re-entering eligible terms
       if (attemptRemoval()) {
         changed = true;
         while (stepNum < maxSteps && attemptEntry()) { /* re-enter */ }
@@ -1911,7 +1899,6 @@ export function runStepwiseSelection(dataset, forcedTerms, stepwiseTerms, option
     if (!changed) break;
   }
 
-  // Final refit with iteration history recorded on the selected model
   const finalFitWithHist = fitMultinomialModel(dataset, currentDesign, {
     recordHistory: true
   });
@@ -1929,12 +1916,8 @@ export function runStepwiseSelection(dataset, forcedTerms, stepwiseTerms, option
 // 8. GLOBAL TESTS (LR, SCORE, WALD), PSEUDO R2, & PARAMETER ESTIMATES
 // =============================================================================
 
-/**
- * Computes Global Score Test (SAS PROC LOGISTIC: Testing Global Null Hypothesis BETA=0)
- * and Global Wald Test (using active VCE — valid for Robust/Cluster/pweight).
- */
 export function computeGlobalTests(dataset, design, fit, nullModel, vceObj) {
-  const { yIdx, weights, sumWeights, M, J, nonRefCategories, refCategory } = dataset;
+  const { yIdx, weights, sumWeights, M, nonRefCategories, refCategory } = dataset;
   const { X, K, includeIntercept, activeColSpecs } = design;
   const P = fit.P;
   const dfModel = Math.max(0, P - nullModel.df);
@@ -1943,7 +1926,7 @@ export function computeGlobalTests(dataset, design, fit, nullModel, vceObj) {
   const lrChiSq = Math.max(0, 2 * (fit.logLik - nullModel.logLik));
   const lrPValue = dfModel > 0 ? chiSquarePValue(lrChiSq, dfModel) : null;
 
-  // 2. Global Score Test at beta = beta_null (intercepts = log(W_m / W_ref), slopes = 0)
+  // 2. Global Score Test at beta = beta_null
   let scoreChiSq = null;
   let scorePValue = null;
   if (dfModel > 0 && K > 0) {
@@ -1964,7 +1947,7 @@ export function computeGlobalTests(dataset, design, fit, nullModel, vceObj) {
     }
   }
 
-  // 3. Global Wald Test on all non-intercept (slope) parameters using active VCE
+  // 3. Global Wald Test on all non-intercept slope parameters using active VCE
   let waldChiSq = null;
   let waldPValue = null;
   const slopeIndices = [];
@@ -2032,16 +2015,12 @@ export function computeGlobalTests(dataset, design, fit, nullModel, vceObj) {
   };
 }
 
-/**
- * Formats full Parameter Estimates table rows (including aliased/redundant parameters set to 0 as in SPSS).
- */
 export function buildParameterEstimates(dataset, design, fit, vceObj, ciLevel = 95) {
   const { nonRefCategories, M } = dataset;
   const { allColSpecs, activeIndices, K } = design;
   const alpha = 1 - ciLevel / 100;
   const zCrit = normalQuantile(1 - alpha / 2);
 
-  // Map full column index -> active column index (-1 if aliased)
   const fullToActive = new Map();
   for (let a = 0; a < activeIndices.length; a++) {
     fullToActive.set(activeIndices[a], a);
@@ -2127,25 +2106,19 @@ export function buildParameterEstimates(dataset, design, fit, vceObj, ciLevel = 
 // 9. TYPE III LIKELIHOOD RATIO TESTS & OMNIBUS WALD TESTS PER EFFECT
 // =============================================================================
 
-/**
- * Computes SPSS-parity Likelihood Ratio Tests (including Intercept row when applicable)
- * and STATA-parity Omnibus Wald Tests (using active VCE) for every model effect.
- */
 export function computeEffectTests(dataset, design, fit, vceObj, options = {}) {
   const { computeLRT = true, computeOmnibusWald = false } = options;
-  const { terms, includeIntercept, activeColSpecs, K } = design;
+  const { terms, includeIntercept } = design;
   const { M } = dataset;
 
   const lrtRows = [];
   const waldRows = [];
 
-  // Check if any pure factor main effect is present (SPSS NOMREG overparameterized intercept equivalence rule)
   const hasFactorMainEffect = terms.some((t) => !t.isInteraction && t.factorVars.length === 1);
 
   if (includeIntercept) {
     if (computeLRT) {
       if (hasFactorMainEffect) {
-        // IBM SPSS NOMREG exact rule: omitting intercept when factor main effects exist does not change column space
         lrtRows.push({
           effect: 'Intercept',
           reducedNeg2LL: fit.neg2LL,
@@ -2192,7 +2165,6 @@ export function computeEffectTests(dataset, design, fit, vceObj, options = {}) {
     }
   }
 
-  // Test each term in final model
   for (let i = 0; i < terms.length; i++) {
     const term = terms[i];
 
@@ -2248,7 +2220,6 @@ function matrixDeterminant(A) {
   if (n === 1) return A[0][0];
   if (n === 2) return A[0][0] * A[1][1] - A[0][1] * A[1][0];
 
-  // Gaussian elimination with partial pivoting
   const M = A.map((r) => r.slice());
   let det = 1;
   for (let i = 0; i < n; i++) {
@@ -2272,9 +2243,6 @@ function matrixDeterminant(A) {
   return det;
 }
 
-/**
- * Computes GVIF, df, GVIF^(1/(2*df)), and Adjusted Tolerance per term on weighted predictor design matrix.
- */
 export function computeMultinomialGvif(dataset, design) {
   const { nObs, weights, sumWeights } = dataset;
   const { activeColSpecs, terms } = design;
@@ -2294,7 +2262,6 @@ export function computeMultinomialGvif(dataset, design) {
     });
   }
 
-  // Weighted correlation matrix R (p x p)
   const means = new Float64Array(p);
   const sds = new Float64Array(p);
   for (let j = 0; j < p; j++) {
@@ -2344,7 +2311,6 @@ export function computeMultinomialGvif(dataset, design) {
     }));
   }
 
-  // Fox & Monette (1992): GVIF_t = det(R_tt) * det((R^-1)_tt)
   return terms.map((t) => {
     const idxs = [];
     for (let j = 0; j < p; j++) {
@@ -2424,10 +2390,10 @@ export function computeMarginalEffects(dataset, design, fit, vceObj, mode = 'ame
   if (P === 0) {
     return { mode, rows: [], predictedAtMeans: null };
   }
+
   const vce = vceObj.vce;
   const zCrit = normalQuantile(1 - (1 - ciLevel / 100) / 2);
 
-  // Determine which raw covariates and factors actually appear in the final active model
   const activeVars = new Set();
   for (let t = 0; t < terms.length; t++) {
     for (let v = 0; v < terms[t].vars.length; v++) activeVars.add(terms[t].vars[v]);
@@ -2435,7 +2401,6 @@ export function computeMarginalEffects(dataset, design, fit, vceObj, mode = 'ame
   const activeCovs = dataset.covariates.filter((c) => activeVars.has(c));
   const activeFactors = dataset.factors.filter((f) => activeVars.has(f));
 
-  // Build evaluation points: all observations for AME, or single weighted mean point for MEM
   let evalPoints;
   let evalWeights;
   let totalW;
@@ -2449,16 +2414,17 @@ export function computeMarginalEffects(dataset, design, fit, vceObj, mode = 'ame
     for (let f = 0; f < dataset.factors.length; f++) {
       const fn = dataset.factors[f];
       const fSpec = factorSpecs[fn];
-      // Weighted mean of each contrast column for this factor
       const nC = fSpec.colLabels.length;
       const meanContrast = new Array(nC).fill(0);
+      const levelProps = new Array(fSpec.levels.length).fill(0);
       for (let lv = 0; lv < fSpec.levels.length; lv++) {
         const prop = fSpec.weightedCounts[lv] / sumWeights;
+        levelProps[lv] = prop;
         for (let c = 0; c < nC; c++) {
           meanContrast[c] += prop * fSpec.contrastMatrix[lv][c];
         }
       }
-      meanPt[fn] = meanContrast;
+      meanPt[fn] = { contrastMeans: meanContrast, levelProps };
     }
     evalPoints = [meanPt];
     evalWeights = [1];
@@ -2481,7 +2447,6 @@ export function computeMarginalEffects(dataset, design, fit, vceObj, mode = 'ame
     }
   }
 
-  // Precompute xRow and probabilities at each evaluation point
   const nEval = evalPoints.length;
   const evalX = new Array(nEval);
   const evalProbs = new Array(nEval);
@@ -2494,7 +2459,6 @@ export function computeMarginalEffects(dataset, design, fit, vceObj, mode = 'ame
     evalProbs[i] = softmaxSingleRow(xRow, fit.beta, M, K);
   }
 
-  // Predicted Probabilities at Means (returned alongside MEM)
   let predictedAtMeans = null;
   if (mode === 'mem') {
     const pBar = evalProbs[0];
@@ -2532,13 +2496,11 @@ export function computeMarginalEffects(dataset, design, fit, vceObj, mode = 'ame
       const xRow = evalX[i];
       const pi = evalProbs[i];
 
-      // d_k = d(x_k) / d(covName)
       const dVec = new Float64Array(K);
       for (let k = 0; k < K; k++) {
         dVec[k] = evaluateColumnDerivWrtCov(activeColSpecs[k], covName, evalPoints[i], factorSpecs);
       }
 
-      // c_q = d^T beta_q for q < M; c_M = 0
       const cEq = new Float64Array(J);
       let cBar = 0;
       for (let m = 0; m < M; m++) {
