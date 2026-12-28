@@ -17,8 +17,7 @@ import {
   dot,
   matMul,
   matVecMul,
-  solveLinear,
-  invertMatrix
+  solveLinear
 } from '../../core/math/linalg.js';
 
 import {
@@ -35,17 +34,11 @@ import {
 // 1. COVARIATE-PATTERN GOODNESS-OF-FIT & SUBPOPULATION PROBABILITIES (SPSS)
 // =============================================================================
 
-/**
- * Computes SPSS NOMREG Covariate-Pattern Pearson & Deviance Chi-Square GoF,
- * Dispersion Ratios (Deviance/df, Pearson/df), zero-cell counts, and
- * Subpopulation Observed/Predicted Frequencies (CELLPROB).
- */
 export function computeCovariatePatternGoF(dataset, design, fit, options = {}) {
   const { includeSubpopTable = false, maxSubpopPatterns = 150 } = options;
   const { nObs, yIdx, weights, J, M, allCategoriesOrdered, factorSpecs, covSpecs, rows } = dataset;
   const { terms } = design;
 
-  // Identify variables actively participating in the final model
   const activeVarSet = new Set();
   for (let t = 0; t < terms.length; t++) {
     for (let v = 0; v < terms[t].vars.length; v++) {
@@ -65,7 +58,6 @@ export function computeCovariatePatternGoF(dataset, design, fit, options = {}) {
     }
     for (let c = 0; c < activeCovs.length; c++) {
       const cn = activeCovs[c];
-      // Canonical numeric rounding avoids floating-point key drift
       keyParts.push(`C:${Number(covSpecs[cn].values[i]).toPrecision(12)}`);
     }
     const key = keyParts.length > 0 ? keyParts.join('|') : '__INTERCEPT_ONLY__';
@@ -77,7 +69,7 @@ export function computeCovariatePatternGoF(dataset, design, fit, options = {}) {
         firstRowIdx: i,
         totalW: 0,
         obsCounts: new Float64Array(J),
-        probs: fit.probs[i] // Identical predicted probabilities for all rows in same pattern
+        probs: fit.probs[i]
       };
       patternMap.set(key, entry);
     }
@@ -149,7 +141,6 @@ export function computeCovariatePatternGoF(dataset, design, fit, options = {}) {
     }
   }
 
-  // SPSS NOMREG df = S * (J - 1) - P_active = (S - K) * M
   const df = Math.max(0, S * M - fit.P);
   const pearsonPValue = df > 0 ? chiSquarePValue(pearsonChiSq, df) : null;
   const deviancePValue = df > 0 ? chiSquarePValue(devianceChiSq, df) : null;
@@ -176,16 +167,10 @@ export function computeCovariatePatternGoF(dataset, design, fit, options = {}) {
 // 2. FAGERLAND-HOSMER MULTINOMIAL GOODNESS-OF-FIT TEST (STATA MLOGITGOF)
 // =============================================================================
 
-/**
- * Computes the Fagerland, Hosmer & Bofin (2008) Multinomial Goodness-of-Fit test (C_g).
- * Sorts observations by (1 - P(Y = reference)) and partitions into g equal-weight quantiles.
- * Reference: Fagerland, M. W., Hosmer, D. W., & Bofin, A. M. (2008). Statistics in Medicine, 27(21), 4238-4253.
- */
 export function computeFagerlandHosmerGoF(dataset, fit, targetGroups = 10) {
   const { nObs, yIdx, weights, sumWeights, M, J } = dataset;
   const gReq = Math.max(3, Math.min(20, Math.floor(Number(targetGroups) || 10)));
 
-  // Score s_i = 1 - p_{i, ref} (where ref has index M)
   const items = new Array(nObs);
   for (let i = 0; i < nObs; i++) {
     items[i] = {
@@ -196,7 +181,6 @@ export function computeFagerlandHosmerGoF(dataset, fit, targetGroups = 10) {
   }
   items.sort((a, b) => a.score - b.score || a.idx - b.idx);
 
-  // Build quantile bins while keeping exact tied scores together when feasible
   const groups = [];
   const targetBinW = sumWeights / gReq;
   let curGroup = [];
@@ -224,7 +208,6 @@ export function computeFagerlandHosmerGoF(dataset, fit, targetGroups = 10) {
     groups.push({ indices: curGroup, totalW: curW });
   }
 
-  // Fallback if heavy ties collapsed too many groups (< 3)
   let effectiveGroups = groups;
   if (effectiveGroups.length < 3 && nObs >= 6) {
     const fallbackG = Math.min(gReq, Math.floor(nObs / 2));
@@ -300,10 +283,6 @@ export function computeFagerlandHosmerGoF(dataset, fit, targetGroups = 10) {
 // 3. IIA TESTS: HAUSMAN-MCFADDEN & SUEST-BASED ROBUST IIA (STATA MLOGTEST)
 // =============================================================================
 
-/**
- * Computes both Hausman-McFadden (1984) IIA test and Weesie (1999) SUEST-Based
- * Robust IIA test across every omitted outcome category (requires J >= 3).
- */
 export function computeIiaTests(dataset, design, fit, vceObj) {
   const { nObs, yIdx, weights, sumWeights, clusters, clusterCount, weightType, J, M, allCategoriesOrdered } = dataset;
   const { X, K, activeColSpecs } = design;
@@ -331,8 +310,6 @@ export function computeIiaTests(dataset, design, fit, vceObj) {
   const isCluster = vceObj && vceObj.effectiveVce === 'cluster' && clusters && clusterCount >= 2;
   const isPWeight = weightType === 'pweight';
 
-  // Precompute per-observation unrestricted influence vector psiU[i] = Bu * scoreU_i
-  // For cluster or pweight: score includes w_i; for unweighted/fweight: unit score u_i (weighted later in meat)
   const psiU = new Array(nObs);
   const scoreBuf = new Array(Pu);
 
@@ -355,12 +332,10 @@ export function computeIiaTests(dataset, design, fit, vceObj) {
   const hausmanRows = [];
   const suestRows = [];
 
-  // Test omitting each category c in allCategoriesOrdered
   for (let catPos = 0; catPos < allCategoriesOrdered.length; catPos++) {
     const omittedCat = allCategoriesOrdered[catPos];
-    const omitEq = omittedCat.eqIndex; // 0..M-1 for non-ref, M for ref
+    const omitEq = omittedCat.eqIndex;
 
-    // Filter observations where yIdx[i] !== omitEq
     const keepIdx = [];
     let subSumW = 0;
     for (let i = 0; i < nObs; i++) {
@@ -374,26 +349,11 @@ export function computeIiaTests(dataset, design, fit, vceObj) {
     const Jr = J - 1;
 
     if (nSub < K + 2) {
-      hausmanRows.push({
-        omitted: omittedCat.label,
-        chiSq: null,
-        df: 0,
-        pValue: null,
-        note: 'Insufficient cases remaining'
-      });
-      suestRows.push({
-        omitted: omittedCat.label,
-        chiSq: null,
-        df: 0,
-        pValue: null,
-        note: 'Insufficient cases remaining'
-      });
+      hausmanRows.push({ omitted: omittedCat.label, chiSq: null, df: 0, pValue: null, note: 'Insufficient cases remaining' });
+      suestRows.push({ omitted: omittedCat.label, chiSq: null, df: 0, pValue: null, note: 'Insufficient cases remaining' });
       continue;
     }
 
-    // Build equation mapping for restricted model:
-    // If omitting non-ref category c: ref stays M, remaining eqs are [0..M-1] \ {c}
-    // If omitting ref category M: new ref is eq 0, remaining eqs are [1..M-1]
     const omittingRef = omitEq === M;
     const newRefOrigEq = omittingRef ? 0 : M;
     const keptOrigEqs = [];
@@ -419,7 +379,6 @@ export function computeIiaTests(dataset, design, fit, vceObj) {
       else subNonRefCounts[newEq] += weights[origI];
     }
 
-    // Check collinearity on the restricted subset X_sub while keeping identical contrast basis
     const subColSpecsAll = activeColSpecs.map((col, k) => {
       const vals = new Float64Array(nSub);
       for (let s = 0; s < nSub; s++) vals[s] = X[keepIdx[s]][k];
@@ -458,7 +417,6 @@ export function computeIiaTests(dataset, design, fit, vceObj) {
       activeColSpecs: subActiveSpecs
     };
 
-    // Fit restricted multinomial model
     const subFit = fitMultinomialModel(subDataset, subDesign, { maxIter: 80 });
     const q = Mr * Kr;
 
@@ -468,7 +426,6 @@ export function computeIiaTests(dataset, design, fit, vceObj) {
       continue;
     }
 
-    // Build transformation matrix L (q x Pu) mapping unrestricted beta -> restricted parameterization
     const L = zeros(q, Pu);
     for (let r = 0; r < Mr; r++) {
       const origEq = keptOrigEqs[r];
@@ -486,8 +443,7 @@ export function computeIiaTests(dataset, design, fit, vceObj) {
     const diffBeta = new Array(q);
     for (let p = 0; p < q; p++) diffBeta[p] = subFit.beta[p] - betaU_mapped[p];
 
-    // --- A. Classic Hausman-McFadden IIA Test ---
-    // V_diff = V_R - L * V_U * L^T (using conventional inverse Fisher matrices)
+    // A. Classic Hausman-McFadden IIA Test
     const LBu = matMul(L, Bu);
     const Vu_mapped = zeros(q, q);
     for (let r = 0; r < q; r++) {
@@ -508,17 +464,10 @@ export function computeIiaTests(dataset, design, fit, vceObj) {
 
     const solH = solveLinear(Vdiff, diffBeta);
     if (!solH || solH.some((v) => !Number.isFinite(v))) {
-      hausmanRows.push({
-        omitted: omittedCat.label,
-        chiSq: null,
-        df: q,
-        pValue: null,
-        note: 'V_R - V_U singular'
-      });
+      hausmanRows.push({ omitted: omittedCat.label, chiSq: null, df: q, pValue: null, note: 'V_R - V_U singular' });
     } else {
       const hStat = dot(diffBeta, solH);
       if (hStat < 0) {
-        // Hausman & McFadden (1984): negative chi2 is evidence that IIA has not been violated
         hausmanRows.push({
           omitted: omittedCat.label,
           chiSq: hStat,
@@ -537,7 +486,7 @@ export function computeIiaTests(dataset, design, fit, vceObj) {
       }
     }
 
-    // --- B. SUEST-Based Robust IIA Test (Weesie 1999; positive semi-definite guaranteed) ---
+    // B. SUEST-Based Robust IIA Test (Weesie 1999)
     const origToSubRow = new Int32Array(nObs).fill(-1);
     for (let s = 0; s < nSub; s++) origToSubRow[keepIdx[s]] = s;
 
@@ -555,7 +504,6 @@ export function computeIiaTests(dataset, design, fit, vceObj) {
           clusterDiffs.set(ck, dg);
         }
 
-        // Unrestricted contribution (mapped via L)
         const pU = psiU[i];
         for (let r = 0; r < Mr; r++) {
           const origEq = keptOrigEqs[r];
@@ -569,7 +517,6 @@ export function computeIiaTests(dataset, design, fit, vceObj) {
           }
         }
 
-        // Restricted contribution (0 if obs was omitted)
         const sIdx = origToSubRow[i];
         if (sIdx >= 0) {
           const xi = Xsub[sIdx];
@@ -654,13 +601,7 @@ export function computeIiaTests(dataset, design, fit, vceObj) {
 
     const solS = solveLinear(meatSuest, diffBeta);
     if (!solS || solS.some((v) => !Number.isFinite(v))) {
-      suestRows.push({
-        omitted: omittedCat.label,
-        chiSq: null,
-        df: q,
-        pValue: null,
-        note: 'SUEST covariance singular'
-      });
+      suestRows.push({ omitted: omittedCat.label, chiSq: null, df: q, pValue: null, note: 'SUEST covariance singular' });
     } else {
       const sStat = Math.max(0, dot(diffBeta, solS));
       suestRows.push({
@@ -684,16 +625,11 @@ export function computeIiaTests(dataset, design, fit, vceObj) {
 // 4. WALD TEST FOR COMBINING OUTCOME CATEGORIES (STATA MLOGTEST, COMBINE)
 // =============================================================================
 
-/**
- * Tests H0: beta_{a, slopes} = beta_{b, slopes} for every pair of outcome categories (a, b),
- * using the active VCE (Conventional / Dispersion / HC0 / HC1 / Cluster).
- */
 export function computeCombineCategoriesTest(dataset, design, fit, vceObj) {
   const { allCategoriesOrdered, M } = dataset;
   const { activeColSpecs, K } = design;
   const vce = vceObj.vce;
 
-  // Slope column indices (excluding Intercept, matching STATA mlogtest, combine)
   const slopeCols = [];
   for (let k = 0; k < K; k++) {
     if (!activeColSpecs[k].isIntercept) slopeCols.push(k);
@@ -767,9 +703,6 @@ export function computeCombineCategoriesTest(dataset, design, fit, vceObj) {
 // 5. CLASSIFICATION MATRIX, UNWEIGHTED KAPPA, BRIER, LOG-LOSS & MULTI-CLASS ROC
 // =============================================================================
 
-/**
- * Exact weighted binary ROC AUC and curve points (handles ties via trapezoidal rule).
- */
 function computeBinaryWeightedRoc(scores, isPos, weights, maxPoints = 120) {
   const n = scores.length;
   const order = new Array(n);
@@ -786,7 +719,6 @@ function computeBinaryWeightedRoc(scores, isPos, weights, maxPoints = 120) {
     return { auc: null, points: [{ fpr: 0, tpr: 0 }, { fpr: 1, tpr: 1 }] };
   }
 
-  // Sort descending by predicted score
   order.sort((a, b) => scores[b] - scores[a]);
 
   const rawPts = [{ fpr: 0, tpr: 0 }];
@@ -819,7 +751,6 @@ function computeBinaryWeightedRoc(scores, isPos, weights, maxPoints = 120) {
     prevTpr = tpr;
   }
 
-  // Downsample curve points evenly if very large (for lightweight SVG)
   let pts = rawPts;
   if (rawPts.length > maxPoints) {
     pts = [];
@@ -834,19 +765,14 @@ function computeBinaryWeightedRoc(scores, isPos, weights, maxPoints = 120) {
   return { auc, points: pts };
 }
 
-/**
- * Computes Confusion Matrix (weighted), Per-Class Precision/Recall/F1, Unweighted Cohen's Kappa,
- * Adjusted Count R2, Multi-class Brier Score, Log-Loss, and OvR + Hand-Till M ROC AUC.
- */
 export function computeClassificationAndCalibration(dataset, fit, options = {}) {
   const { computeRoc = false } = options;
   const { nObs, yIdx, weights, sumWeights, J, allCategoriesOrdered } = dataset;
 
-  // Map internal eqIndex -> display position (0..J-1 in allCategoriesOrdered)
   const eqToDisplay = new Int32Array(J);
   for (let d = 0; d < J; d++) eqToDisplay[allCategoriesOrdered[d].eqIndex] = d;
 
-  const matrix = zeros(J, J); // matrix[obsDisplay][predDisplay]
+  const matrix = zeros(J, J);
   const rowTotals = new Float64Array(J);
   const colTotals = new Float64Array(J);
   let totalCorrect = 0;
@@ -858,7 +784,6 @@ export function computeClassificationAndCalibration(dataset, fit, options = {}) 
     const obsEq = yIdx[i];
     const obsDisp = eqToDisplay[obsEq];
 
-    // Argmax predicted category (ties broken by ordered display position)
     let bestDisp = 0;
     let bestP = -1;
     for (let d = 0; d < J; d++) {
@@ -874,7 +799,6 @@ export function computeClassificationAndCalibration(dataset, fit, options = {}) 
     colTotals[bestDisp] += wi;
     if (obsDisp === bestDisp) totalCorrect += wi;
 
-    // Multi-class Brier score: sum_j (y_ij - p_ij)^2
     let rowBrier = 0;
     for (let eq = 0; eq < J; eq++) {
       const diff = (obsEq === eq ? 1 : 0) - pi[eq];
@@ -887,7 +811,6 @@ export function computeClassificationAndCalibration(dataset, fit, options = {}) 
   const brierScore = sumWeights > 0 ? brierSum / sumWeights : null;
   const logLoss = sumWeights > 0 ? -fit.logLik / sumWeights : null;
 
-  // Adjusted Count R2 (Long & Freese / STATA fitstat)
   let maxRowCount = 0;
   for (let d = 0; d < J; d++) {
     if (rowTotals[d] > maxRowCount) maxRowCount = rowTotals[d];
@@ -896,15 +819,13 @@ export function computeClassificationAndCalibration(dataset, fit, options = {}) 
     ? (totalCorrect - maxRowCount) / (sumWeights - maxRowCount)
     : 0;
 
-  // Unweighted Cohen's Kappa + Fleiss-Cohen-Everitt asymptotic SE (nominal outcomes)
-  let po = overallAccuracy;
+  const po = overallAccuracy;
   let pe = 0;
   for (let d = 0; d < J; d++) {
     pe += (rowTotals[d] / sumWeights) * (colTotals[d] / sumWeights);
   }
   const kappa = (1 - pe) > 1e-12 ? (po - pe) / (1 - pe) : 0;
 
-  // Asymptotic SE under H0 (kappa = 0) and general SE (Fleiss et al., 1969)
   let sumDiagTerms = 0;
   let sumOffTerms = 0;
   for (let a = 0; a < J; a++) {
@@ -930,7 +851,6 @@ export function computeClassificationAndCalibration(dataset, fit, options = {}) 
     kappaSE = Math.sqrt(Math.max(0, num / (denomK * sumWeights)));
   }
 
-  // Per-class Precision, Recall, F1
   const classMetrics = [];
   let sumPrec = 0;
   let sumRec = 0;
@@ -960,7 +880,6 @@ export function computeClassificationAndCalibration(dataset, fit, options = {}) 
     });
   }
 
-  // Optional Multi-Class ROC AUC (One-vs-Rest + Hand-Till M)
   let rocResult = null;
   if (computeRoc) {
     const ovrList = [];
@@ -991,7 +910,6 @@ export function computeClassificationAndCalibration(dataset, fit, options = {}) 
       }
     }
 
-    // Hand-Till (2001) Multi-Class M-Statistic
     let pairSum = 0;
     let pairCount = 0;
     for (let a = 0; a < J; a++) {
@@ -1103,7 +1021,6 @@ export function buildOddsRatioForestPlotSVG(paramResult, dataset) {
   const plotW = width - padLeft - padRight;
   const height = Math.max(210, padTop + shown.length * rowH + padBottom);
 
-  // Determine log-axis bounds safely (clamped to avoid extreme separation bars ruining scale)
   let minLog = Math.log(0.5);
   let maxLog = Math.log(2.0);
   for (let i = 0; i < shown.length; i++) {
@@ -1121,9 +1038,7 @@ export function buildOddsRatioForestPlotSVG(paramResult, dataset) {
   maxLog += span * 0.08;
 
   const xScale = (logVal) => padLeft + ((logVal - minLog) / (maxLog - minLog)) * plotW;
-  const xZero = xScale(0); // Exp(B) = 1
 
-  // Generate clean log-scale ticks
   const candidateTicks = [0.01, 0.02, 0.05, 0.1, 0.2, 0.5, 1, 2, 5, 10, 20, 50, 100];
   const ticks = candidateTicks.filter((t) => {
     const lt = Math.log(t);
@@ -1132,7 +1047,6 @@ export function buildOddsRatioForestPlotSVG(paramResult, dataset) {
   if (!ticks.includes(1)) ticks.push(1);
   ticks.sort((a, b) => a - b);
 
-  // Assign consistent color per non-reference category
   const catColor = new Map();
   dataset.nonRefCategories.forEach((c, idx) => {
     catColor.set(c.label, PALETTE[idx % PALETTE.length]);
@@ -1143,7 +1057,6 @@ export function buildOddsRatioForestPlotSVG(paramResult, dataset) {
   parts.push(`<text x="${width / 2}" y="22" text-anchor="middle" font-size="13" font-weight="700" fill="#0f172a">Relative Risk Ratio — Exp(B) Forest Plot (${paramResult.ciLevel}% CI)</text>`);
   parts.push(`<text x="${width / 2}" y="38" text-anchor="middle" font-size="10.5" fill="#475569">Reference Category: ${escXml(dataset.refCategory.label)}${plotRows.length > maxRows ? ` (showing first ${maxRows} of ${plotRows.length} terms)` : ''}</text>`);
 
-  // Gridlines & ticks
   const yStart = padTop - 4;
   const yEnd = padTop + shown.length * rowH;
 
@@ -1155,12 +1068,10 @@ export function buildOddsRatioForestPlotSVG(paramResult, dataset) {
     parts.push(`<text x="${tx.toFixed(1)}" y="${yEnd + 15}" text-anchor="middle" font-size="10" fill="${isRef ? '#0f172a' : '#475569'}" font-weight="${isRef ? '700' : '400'}">${tv}</text>`);
   }
 
-  // Axis frame
   parts.push(`<line x1="${padLeft}" y1="${yEnd}" x2="${width - padRight}" y2="${yEnd}" stroke="#334155" stroke-width="1.2"/>`);
   parts.push(`<text x="${padLeft + plotW / 2}" y="${height - 10}" text-anchor="middle" font-size="11" font-weight="600" fill="#1e293b">Exp(B) / Odds Ratio (Log Scale)</text>`);
   parts.push(`<text x="${width - padRight + 8}" y="${yStart - 6}" font-size="10" font-weight="700" fill="#334155">Exp(B) [CI]</text>`);
 
-  // Rows
   for (let i = 0; i < shown.length; i++) {
     const r = shown[i];
     const y = padTop + i * rowH + rowH * 0.5;
@@ -1197,7 +1108,7 @@ export function buildOddsRatioForestPlotSVG(paramResult, dataset) {
 
 /**
  * SVG 2: Predicted Probability Profile Plot across primary active covariate or factor.
- * Holds other covariates at weighted means and other factors at weighted mean contrast vectors.
+ * Holds other covariates at weighted means and other factors at weighted mean contrast/indicator vectors.
  */
 export function buildPredictedProbPlotSVG(dataset, design, fit, targetPredictor = null) {
   const { sumWeights, M, J, allCategoriesOrdered, factorSpecs, covSpecs } = dataset;
@@ -1226,7 +1137,6 @@ export function buildPredictedProbPlotSVG(dataset, design, fit, targetPredictor 
     return null;
   }
 
-  // Baseline point (weighted means for covariates & weighted mean contrast vectors for factors)
   const basePoint = {};
   for (let c = 0; c < dataset.covariates.length; c++) {
     const cn = dataset.covariates[c];
@@ -1237,11 +1147,13 @@ export function buildPredictedProbPlotSVG(dataset, design, fit, targetPredictor 
     const fSpec = factorSpecs[fn];
     const nC = fSpec.colLabels.length;
     const meanC = new Array(nC).fill(0);
+    const levelProps = new Array(fSpec.levels.length).fill(0);
     for (let lv = 0; lv < fSpec.levels.length; lv++) {
       const prop = fSpec.weightedCounts[lv] / sumWeights;
+      levelProps[lv] = prop;
       for (let c = 0; c < nC; c++) meanC[c] += prop * fSpec.contrastMatrix[lv][c];
     }
-    basePoint[fn] = meanC;
+    basePoint[fn] = { contrastMeans: meanC, levelProps };
   }
 
   const evalProbsAt = (pt) => {
@@ -1283,7 +1195,6 @@ export function buildPredictedProbPlotSVG(dataset, design, fit, targetPredictor 
   parts.push(`<text x="${padLeft + plotW / 2}" y="22" text-anchor="middle" font-size="13" font-weight="700" fill="#0f172a">Predicted Probability Profile by ${escXml(chosenVar)}</text>`);
   parts.push(`<text x="${padLeft + plotW / 2}" y="37" text-anchor="middle" font-size="10" fill="#475569">Other predictors held at weighted sample means</text>`);
 
-  // Horizontal gridlines (0.0 to 1.0)
   for (let g = 0; g <= 5; g++) {
     const pv = g * 0.2;
     const y = yScale(pv);
@@ -1315,7 +1226,6 @@ export function buildPredictedProbPlotSVG(dataset, design, fit, targetPredictor 
 
     const xScale = (xv) => padLeft + ((xv - xMin) / (xMax - xMin)) * plotW;
 
-    // X ticks
     for (let t = 0; t <= 4; t++) {
       const xv = xMin + (t / 4) * (xMax - xMin);
       const tx = xScale(xv);
@@ -1323,14 +1233,12 @@ export function buildPredictedProbPlotSVG(dataset, design, fit, targetPredictor 
       parts.push(`<text x="${tx.toFixed(1)}" y="${padTop + plotH + 18}" text-anchor="middle" font-size="10" fill="#475569">${Number.isInteger(xv) ? xv : xv.toFixed(2)}</text>`);
     }
 
-    // Curves
     for (let d = 0; d < J; d++) {
       const color = PALETTE[d % PALETTE.length];
       const pts = gridX.map((xv, i) => `${xScale(xv).toFixed(1)},${yScale(series[d][i]).toFixed(1)}`).join(' ');
       parts.push(`<polyline fill="none" stroke="${color}" stroke-width="2.2" points="${pts}"/>`);
     }
   } else {
-    // Factor level profile
     const fSpec = factorSpecs[chosenVar];
     const L = fSpec.levels.length;
     const xPos = (lv) => (L === 1 ? padLeft + plotW / 2 : padLeft + ((lv + 0.5) / L) * plotW);
@@ -1357,7 +1265,6 @@ export function buildPredictedProbPlotSVG(dataset, design, fit, targetPredictor 
 
   parts.push(`<text x="${padLeft + plotW / 2}" y="${height - 10}" text-anchor="middle" font-size="11" font-weight="600" fill="#1e293b">${escXml(chosenVar)}</text>`);
 
-  // Legend
   const legX = padLeft + plotW + 14;
   parts.push(`<text x="${legX}" y="${padTop + 6}" font-size="10.5" font-weight="700" fill="#0f172a">${escXml(truncText(dataset.dependent, 18))}</text>`);
   for (let d = 0; d < J; d++) {
@@ -1396,7 +1303,6 @@ export function buildMultiClassRocSVG(rocResult, dataset) {
   parts.push(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${width} ${height}" width="${width}" height="${height}" style="font-family: 'Segoe UI', Arial, sans-serif; background:#ffffff;">`);
   parts.push(`<text x="${width / 2}" y="22" text-anchor="middle" font-size="13" font-weight="700" fill="#0f172a">Multi-Class ROC Curves (One-vs-Rest)</text>`);
 
-  // Gridlines
   for (let g = 0; g <= 5; g++) {
     const v = g * 0.2;
     const x = xScale(v);
@@ -1407,10 +1313,8 @@ export function buildMultiClassRocSVG(rocResult, dataset) {
     parts.push(`<text x="${x.toFixed(1)}" y="${padTop + plotH + 16}" text-anchor="middle" font-size="10" fill="#475569">${v.toFixed(1)}</text>`);
   }
 
-  // Diagonal reference line
   parts.push(`<line x1="${xScale(0)}" y1="${yScale(0)}" x2="${xScale(1)}" y2="${yScale(1)}" stroke="#94a3b8" stroke-width="1.2" stroke-dasharray="5,4"/>`);
 
-  // ROC Curves
   for (let d = 0; d < rocResult.ovr.length; d++) {
     const item = rocResult.ovr[d];
     const color = PALETTE[d % PALETTE.length];
@@ -1418,11 +1322,9 @@ export function buildMultiClassRocSVG(rocResult, dataset) {
     parts.push(`<polyline fill="none" stroke="${color}" stroke-width="2" points="${pts}"/>`);
   }
 
-  // Axes titles
   parts.push(`<text x="${padLeft + plotW / 2}" y="${padTop + plotH + 38}" text-anchor="middle" font-size="11" font-weight="600" fill="#1e293b">1 − Specificity (False Positive Rate)</text>`);
   parts.push(`<text x="16" y="${padTop + plotH / 2}" text-anchor="middle" font-size="11" font-weight="600" fill="#1e293b" transform="rotate(-90 16 ${padTop + plotH / 2})">Sensitivity (True Positive Rate)</text>`);
 
-  // Legend
   const legX = padLeft + plotW + 18;
   parts.push(`<text x="${legX}" y="${padTop + 8}" font-size="10.5" font-weight="700" fill="#0f172a">Category (OvR AUC)</text>`);
   for (let d = 0; d < rocResult.ovr.length; d++) {
