@@ -1,5 +1,5 @@
 /**
- * js/modules/regression/probitTobit.js
+ * js/modules/regression/probitTobit.js (v1.1 — Parity Audited)
  * -----------------------------------------------------------------------------
  * SAT Module: Probit & Tobit Regression (3-Mode Unified Suite)
  *  Mode 1: Binary Probit / Logit (Case-Level 0/1)
@@ -21,6 +21,7 @@ import {
   fitTobitModel,
   fitTruncatedModel,
   fitBinaryModel,
+  fitZeroIndexNull,
   computeUnifiedVce,
   computeFitMetrics,
   buildParameterRows,
@@ -120,9 +121,9 @@ function createDefaultCustomConfig() {
     includeMainEffects: true,
 
     // Binary mode specifics
-    binaryLink: "probit",           // "probit" | "logit"
+    binaryLink: "probit",            // "probit" | "logit"
     binaryEventCategory: "__last__", // "__last__" | "__first__" | exact string key
-    binaryTransform: "none",        // "none" | "log10" | "ln"
+    binaryTransform: "none",         // "none" | "log10" | "ln"
 
     // Bioassay (SPSS PROBIT) specifics
     bioResponse: null,
@@ -131,17 +132,17 @@ function createDefaultCustomConfig() {
     bioFactorMin: "",
     bioFactorMax: "",
     bioCovariates: [],
-    bioLink: "probit",              // "probit" | "logit"
-    bioTransform: "none",           // "none" | "log10" | "ln"
-    bioNaturalMode: "none",         // "none" | "estimate" | "fixed"
+    bioLink: "probit",               // "probit" | "logit"
+    bioTransform: "none",            // "none" | "log10" | "ln"
+    bioNaturalMode: "none",          // "none" | "estimate" | "fixed"
     bioNaturalValue: 0,
 
     // Tobit / Truncated specifics
-    tobitVariant: "tobit",          // "tobit" | "truncated"
-    censoringType: "left",          // "left" | "right" | "two_limit"
+    tobitVariant: "tobit",           // "tobit" | "truncated"
+    censoringType: "left",           // "left" | "right" | "two_limit"
     lowerLimit: 0,
     upperLimit: 100,
-    tobitTransform: "none",         // "none" | "log10" | "ln"
+    tobitTransform: "none",          // "none" | "log10" | "ln"
 
     // Estimation & Inference Options (Strict SPSS / JASP Defaults)
     opts: {
@@ -149,8 +150,8 @@ function createDefaultCustomConfig() {
       includeIntercept: true,
       ci: true,
       ciLevel: 95,
-      vceType: "oim",               // "oim" | "eim" | "hc0" | "hc1" | "cluster"
-      inferenceMode: "asymptotic",  // "asymptotic" | "small_sample" (Tobit)
+      vceType: "oim",                // "oim" | "eim" | "hc0" | "hc1" | "cluster"
+      inferenceMode: "asymptotic",   // "asymptotic" | "small_sample" (Tobit)
 
       // Shared standard tables (SPSS/JASP defaults = checked)
       caseSummary: true,
@@ -203,7 +204,7 @@ function createDefaultCustomConfig() {
       tobPlotGenResid: false
     },
 
-    // UI transient state (persisted nicely across rerenders)
+    // UI transient state
     _selectedAvail: [],
     _openAccordions: {
       estimation: true,
@@ -279,9 +280,6 @@ function buildActiveTerms(c) {
   return terms;
 }
 
-/**
- * Filters a prepared regression design strictly to lowerLimit < Y < upperLimit for Truncated Normal MLE.
- */
 function subsetDesignForTruncation(design, lowerLimit, upperLimit) {
   const hasL = Number.isFinite(lowerLimit);
   const hasU = Number.isFinite(upperLimit);
@@ -326,10 +324,6 @@ function subsetDesignForTruncation(design, lowerLimit, upperLimit) {
   return design;
 }
 
-/**
- * Computes Case-Level Binary Dose-Response Effective Doses (ED10, ED25, ED50, ED75, ED90)
- * using exact Fieller Theorem when 1 continuous covariate + intercept (and no factors).
- */
 function computeBinaryEffectiveDoses(fitResult, design, vceInfo, ciLevel = 95) {
   if (design.covariates.length !== 1 || design.factors.length > 0 || !design.includeIntercept || design.p !== 2) {
     return null;
@@ -378,9 +372,6 @@ function computeBinaryEffectiveDoses(fitResult, design, vceInfo, ciLevel = 95) {
   return { isLog, fiellerG: g, covariate: design.covariates[0], rows };
 }
 
-/**
- * Builds Parameter Correlation Matrix table block (safe explicit row-label table).
- */
 function buildParamCorrelationBlock(vce, paramNames) {
   const m = paramNames.length;
   const columns = [
@@ -429,7 +420,6 @@ function renderCustomPanelUI(mountEl, ctx) {
 
   const usedSet = getUsedVarSet(c);
   const availVars = variables.filter((v) => !usedSet.has(v.name));
-  // Keep only currently available names in _selectedAvail
   const availSet = new Set(availVars.map((v) => v.name));
   c._selectedAvail = c._selectedAvail.filter((name) => availSet.has(name));
   const selectedSet = new Set(c._selectedAvail);
@@ -437,13 +427,11 @@ function renderCustomPanelUI(mountEl, ctx) {
   const mode = c.analysisMode;
   const guide = METHOD_GUIDES[mode] || METHOD_GUIDES.binary;
 
-  // Determine binary unique levels for Target Event selector
   let binaryDepMeta = null;
   if (mode === "binary" && c.dependent && varMap.has(c.dependent)) {
     binaryDepMeta = varMap.get(c.dependent);
   }
 
-  // Conditional capability flags for smart option locking
   const bioHasFactor = !!c.bioFactor;
   const bioSingleCov = c.bioCovariates.length === 1;
   const binSingleScaleNoFac =
@@ -452,7 +440,6 @@ function renderCustomPanelUI(mountEl, ctx) {
   const tobIsCensored = c.tobitVariant === "tobit";
   const hasCluster = !!c.cluster;
 
-  // Compact inline CSS scoped inside mountEl
   const styleBlock = `
     <style>
       .pt-wrap { display: flex; flex-direction: column; gap: 10px; font-size: 12.5px; color: #1e293b; }
@@ -507,7 +494,6 @@ function renderCustomPanelUI(mountEl, ctx) {
     </style>
   `;
 
-  // Helper to render variable chip
   const renderChip = (varName, slotKey, extraHtml = "") => {
     const vm = varMap.get(varName);
     const b = vm ? getScaleBadgeMeta(vm) : { text: "Var", bg: "#f1f5f9", fg: "#475569", bd: "#cbd5e1" };
@@ -521,7 +507,6 @@ function renderCustomPanelUI(mountEl, ctx) {
     `;
   };
 
-  // Mode-Specific Setup Box HTML
   let modeSetupHtml = "";
   if (mode === "binary") {
     modeSetupHtml = `
@@ -589,7 +574,6 @@ function renderCustomPanelUI(mountEl, ctx) {
       </div>
     `;
   } else {
-    // Tobit / Truncated
     modeSetupHtml = `
       <div class="pt-card">
         <div class="pt-card-head"><span>Censoring / Truncation Specification</span></div>
@@ -632,7 +616,6 @@ function renderCustomPanelUI(mountEl, ctx) {
     `;
   }
 
-  // Available Variables Checkbox-First Listbox (SPEC.md v2.0 Section 7.2)
   const availListHtml = `
     <div class="pt-card">
       <div class="pt-card-head">
@@ -664,7 +647,6 @@ function renderCustomPanelUI(mountEl, ctx) {
     </div>
   `;
 
-  // Variable Slots HTML (Mode-Adaptive)
   const canAddSingle = c._selectedAvail.length === 1;
   const canAddMulti = c._selectedAvail.length >= 1;
   let slotsHtml = "";
@@ -720,7 +702,6 @@ function renderCustomPanelUI(mountEl, ctx) {
       </div>
     `;
   } else {
-    // Binary & Tobit shared slots
     const allPredictors = [...c.factors, ...c.covariates];
     const depHint =
       mode === "binary"
@@ -838,7 +819,6 @@ function renderCustomPanelUI(mountEl, ctx) {
     `;
   }
 
-  // Adaptive Options Accordions (Strict Mode Filtering & Smart Conditional Disabling)
   let optionsHtml = "";
 
   if (mode === "bioassay") {
@@ -919,7 +899,6 @@ function renderCustomPanelUI(mountEl, ctx) {
       </details>
     `;
   } else {
-    // Shared Estimation & Statistics for Binary & Tobit, plus mode-exclusive Diagnostics & Plots
     optionsHtml = `
       <details class="pt-acc" data-acc="estimation" ${c._openAccordions.estimation ? "open" : ""}>
         <summary>Estimation & Standard Errors</summary>
@@ -1148,7 +1127,6 @@ function renderCustomPanelUI(mountEl, ctx) {
     `;
   }
 
-  // Assemble full panel HTML
   mountEl.innerHTML = `
     ${styleBlock}
     <div class="pt-wrap">
@@ -1181,7 +1159,6 @@ function renderCustomPanelUI(mountEl, ctx) {
 
   /* ---- Wire DOM Events ---- */
 
-  // 1. Mode switch tabs
   mountEl.querySelectorAll(".pt-mode-btn").forEach((btn) => {
     btn.addEventListener("click", () => {
       const nextMode = btn.dataset.mode;
@@ -1194,7 +1171,6 @@ function renderCustomPanelUI(mountEl, ctx) {
     });
   });
 
-  // 2. Mode setup controls
   mountEl.querySelectorAll('input[name="pt_bin_link"]').forEach((el) => {
     el.addEventListener("change", () => {
       c.binaryLink = el.value;
@@ -1253,7 +1229,6 @@ function renderCustomPanelUI(mountEl, ctx) {
     clearErrors();
   });
 
-  // 3. Checkbox-first Available Variables (no full rerender on toggle -> preserves scroll)
   const syncSelectionButtons = () => {
     const count = c._selectedAvail.length;
     const countEl = mountEl.querySelector("#pt-sel-count");
@@ -1286,7 +1261,6 @@ function renderCustomPanelUI(mountEl, ctx) {
     syncSelectionButtons();
   });
 
-  // 4. Add to slot buttons
   mountEl.querySelectorAll(".pt-add-btn").forEach((btn) => {
     btn.addEventListener("click", () => {
       const slot = btn.dataset.addSlot;
@@ -1316,7 +1290,6 @@ function renderCustomPanelUI(mountEl, ctx) {
     });
   });
 
-  // 5. Remove from slot buttons
   mountEl.querySelectorAll("[data-remove-slot]").forEach((btn) => {
     btn.addEventListener("click", () => {
       const slot = btn.dataset.removeSlot;
@@ -1341,7 +1314,6 @@ function renderCustomPanelUI(mountEl, ctx) {
     });
   });
 
-  // Factor contrast selectors, Weight type, Bioassay range, Interaction builder
   mountEl.querySelectorAll(".pt-contrast-sel").forEach((sel) => {
     sel.addEventListener("change", () => {
       c.contrastMap[sel.dataset.factor] = sel.value;
@@ -1384,7 +1356,6 @@ function renderCustomPanelUI(mountEl, ctx) {
     });
   });
 
-  // 6. Accordions persistence & Option controls
   mountEl.querySelectorAll(".pt-acc").forEach((det) => {
     det.addEventListener("toggle", () => {
       c._openAccordions[det.dataset.acc] = det.open;
@@ -1395,7 +1366,6 @@ function renderCustomPanelUI(mountEl, ctx) {
     chk.addEventListener("change", () => {
       const key = chk.dataset.opt;
       opts[key] = chk.checked;
-      // Rerender if this checkbox controls a dependent sub-input or smart lock
       if (
         key === "ci" ||
         key === "includeIntercept" ||
@@ -1484,7 +1454,6 @@ function validateConfig(dataContext, config) {
     return { valid: errors.length === 0, errors, warnings };
   }
 
-  // Shared validation for Binary & Tobit
   if (!c.dependent) errors.push("Select a Dependent Variable (Y).");
   const activeTerms = buildActiveTerms(c);
   if (c.factors.length + c.covariates.length === 0) {
@@ -1526,7 +1495,6 @@ function validateConfig(dataContext, config) {
       }
     }
   } else {
-    // Tobit / Truncated
     if (depMeta && depMeta.dataType !== "number") {
       errors.push("Tobit / Truncated Regression requires a numeric Dependent Variable.");
     }
@@ -1607,8 +1575,9 @@ function runBinaryPipeline(dataContext, c, runtime) {
 
   runtime?.reportProgress?.(`Estimating Binary ${linkLabel} MLE...`);
   const fitFull = fitBinaryModel(design.X, design.y01, design.weights, { link: c.binaryLink });
-  const Xnull = Array.from({ length: design.n }, () => [1]);
-  const fitNull = fitBinaryModel(Xnull, design.y01, design.weights, { link: c.binaryLink });
+  const fitNull = opts.includeIntercept
+    ? fitBinaryModel(Array.from({ length: design.n }, () => [1]), design.y01, design.weights, { link: c.binaryLink })
+    : fitZeroIndexNull("binary", design.y01, design.weights);
 
   const vceInfo = computeUnifiedVce(fitFull, {
     vceType: opts.vceType,
@@ -1671,7 +1640,7 @@ function runBinaryPipeline(dataContext, c, runtime) {
         { item: "Excluded (Missing / Invalid)", code: "—", n: design.nExcluded, pct: design.nExcluded / Math.max(1, design.nTotal) }
       ],
       footnotes: [
-        `Note. Link: ${linkLabel}; Covariate transform: ${COVARIATE_TRANSFORMS[c.binaryTransform]?.label || "None"}; VCE: ${vceInfo.vceLabel}.`
+        `Note. Link: ${linkLabel}; Covariate transform: ${COVARIATE_TRANSFORMS[c.binaryTransform]?.label || "None"}; VCE: ${vceInfo.vceLabel}.${c.weight ? ` Weight: ${c.weight} (${c.weightType}).` : ""}`
       ]
     });
   }
@@ -1680,6 +1649,18 @@ function runBinaryPipeline(dataContext, c, runtime) {
 
   // 2. Model Fitting Information
   if (opts.modelFit) {
+    const nullRowLabel = fitMetrics.isZeroIndexNull ? "Zero-Index Null (η = 0)" : "Intercept Only (Null)";
+    const extraFitNote = [
+      fitMetrics.isPweight
+        ? "With pweight, log-likelihood values represent pseudo-log-likelihood; Omnibus Wald test is used for formal inference."
+        : "",
+      fitMetrics.isZeroIndexNull
+        ? "No-intercept model compared against nested zero-index null (p = 0.5)."
+        : ""
+    ]
+      .filter(Boolean)
+      .join(" ");
+
     blocks.push({
       id: "tbl_model_fit",
       type: "table",
@@ -1693,18 +1674,26 @@ function runBinaryPipeline(dataContext, c, runtime) {
         { key: "p", label: "p", align: "right", format: "pvalue", decimals: 3 }
       ],
       rows: [
-        { model: "Intercept Only (Null)", ll: fitMetrics.llNull, neg2ll: fitMetrics.neg2LLNull, chi2: null, df: null, p: null },
+        { model: nullRowLabel, ll: fitMetrics.llNull, neg2ll: fitMetrics.neg2LLNull, chi2: null, df: null, p: null },
         { model: "Final (Likelihood Ratio)", ll: fitMetrics.llFull, neg2ll: fitMetrics.neg2LLFull, chi2: fitMetrics.lrChi2, df: fitMetrics.dfModel, p: fitMetrics.lrP },
         { model: "Omnibus Wald Test", ll: null, neg2ll: null, chi2: fitMetrics.waldStat, df: fitMetrics.waldDf, p: fitMetrics.waldP }
       ],
       footnotes: [
-        `Note. AIC = ${fitMetrics.aic.toFixed(3)}; AICc = ${fitMetrics.aicc !== null ? fitMetrics.aicc.toFixed(3) : "—"}; BIC = ${fitMetrics.bic.toFixed(3)}; HQIC = ${fitMetrics.hqic.toFixed(3)}.`
+        `Note. AIC = ${fitMetrics.aic.toFixed(3)}; AICc = ${fitMetrics.aicc !== null ? fitMetrics.aicc.toFixed(3) : "—"}; BIC = ${fitMetrics.bic.toFixed(3)}; HQIC = ${fitMetrics.hqic.toFixed(3)}.${extraFitNote ? ` ${extraFitNote}` : ""}`
       ]
     });
   }
 
   // 3. Pseudo R-Square
   if (opts.pseudoR2) {
+    const r2Notes = [
+      `McKelvey & Zavoina uses latent error variance ${c.binaryLink === "logit" ? "π²/3" : "1.000"}.`,
+      fitMetrics.isPweight ? "Cox & Snell and Nagelkerke are scale-normalized by Σw_i for pweight invariance." : "",
+      fitMetrics.isZeroIndexNull ? "Uncentered pseudo R² relative to zero-index null (η = 0)." : ""
+    ]
+      .filter(Boolean)
+      .join(" ");
+
     blocks.push({
       id: "tbl_pseudo_r2",
       type: "table",
@@ -1721,7 +1710,7 @@ function runBinaryPipeline(dataContext, c, runtime) {
         { measure: "McKelvey & Zavoina", val: fitMetrics.mckelveyZavoina },
         { measure: "Efron", val: fitMetrics.efronR2 }
       ],
-      footnotes: [`Note. McKelvey & Zavoina uses latent error variance ${c.binaryLink === "logit" ? "π²/3" : "1.000"}.`]
+      footnotes: [`Note. ${r2Notes}`]
     });
   }
 
@@ -1778,7 +1767,9 @@ function runBinaryPipeline(dataContext, c, runtime) {
         { key: "waldP", label: "Wald p", align: "right", format: "pvalue", decimals: 3 }
       ],
       rows: eff,
-      footnotes: ["Note. Type III tests evaluate dropping each model term while retaining all remaining terms."]
+      footnotes: [
+        `Note. Type III tests evaluate dropping each model term while retaining all remaining terms.${fitMetrics.isPweight ? " Under pweight, refer to Wald Chi-Square." : ""}`
+      ]
     });
   }
 
@@ -1896,7 +1887,9 @@ function runBinaryPipeline(dataContext, c, runtime) {
         { test: "Pearson Chi-Square", val: gof.pearsonChi2, df: gof.df, ratio: gof.pearsonRatio, p: gof.pearsonP },
         { test: "Deviance", val: gof.devianceChi2, df: gof.df, ratio: gof.devianceRatio, p: gof.devianceP }
       ],
-      footnotes: [`Note. Based on ${gof.nPatterns} distinct covariate pattern(s).`]
+      footnotes: [
+        `Note. Based on ${gof.nPatterns} distinct covariate pattern(s).${fitMetrics.isPweight ? " Weighted with raw pweight totals (pseudo-count scale)." : ""}`
+      ]
     });
   }
 
@@ -2149,7 +2142,7 @@ function runBioassayPipeline(dataContext, c, runtime) {
     ]
   });
 
-  // 2. Parameter Estimates (SPSS PROBIT format)
+  // 2. Parameter Estimates
   blocks.push({
     id: "tbl_bio_params",
     type: "table",
@@ -2192,7 +2185,7 @@ function runBioassayPipeline(dataContext, c, runtime) {
     ]
   });
 
-  // 4. Optional Model Comparison & Info Criteria (R drc / SAS PROC PROBIT)
+  // 4. Optional Model Comparison & Info Criteria
   if (opts.bioModelFitCriteria) {
     blocks.push({
       id: "tbl_bio_ic",
@@ -2434,8 +2427,9 @@ function runTobitPipeline(dataContext, c, runtime) {
 
   runtime?.reportProgress?.(`Running ${modelTitle} Maximum Likelihood...`);
   const fitFull = fitOne(design.X);
-  const Xnull = Array.from({ length: design.n }, () => [1]);
-  const fitNull = fitOne(Xnull);
+  const fitNull = opts.includeIntercept
+    ? fitOne(Array.from({ length: design.n }, () => [1]))
+    : fitZeroIndexNull(isTrunc ? "truncated" : "tobit", design.yNum, design.weights, { lowerLimit, upperLimit });
 
   const vceInfo = computeUnifiedVce(fitFull, {
     vceType: opts.vceType,
@@ -2499,7 +2493,7 @@ function runTobitPipeline(dataContext, c, runtime) {
       ],
       rows: sumRows,
       footnotes: [
-        `Note. ${limitDesc}; VCE: ${vceInfo.vceLabel}; Inference: ${opts.inferenceMode === "small_sample" ? "Small-sample t / F (STATA)" : "Asymptotic z / χ² (EViews/R/SPSS)"}.`
+        `Note. ${limitDesc}; VCE: ${vceInfo.vceLabel}; Inference: ${opts.inferenceMode === "small_sample" ? "Small-sample t / F (STATA)" : "Asymptotic z / χ² (EViews/R/SPSS)"}.${c.weight ? ` Weight: ${c.weight} (${c.weightType}).` : ""}`
       ]
     });
   }
@@ -2508,8 +2502,9 @@ function runTobitPipeline(dataContext, c, runtime) {
 
   // 2. Model Fitting Information
   if (opts.modelFit) {
+    const nullRowLabel = fitMetrics.isZeroIndexNull ? "Zero-Index Null (η = 0, σ only)" : "Intercept Only (Null)";
     const modRows = [
-      { model: "Intercept Only (Null)", ll: fitMetrics.llNull, neg2ll: fitMetrics.neg2LLNull, stat: null, df: null, p: null },
+      { model: nullRowLabel, ll: fitMetrics.llNull, neg2ll: fitMetrics.neg2LLNull, stat: null, df: null, p: null },
       { model: "Final (Likelihood Ratio χ²)", ll: fitMetrics.llFull, neg2ll: fitMetrics.neg2LLFull, stat: fitMetrics.lrChi2, df: fitMetrics.dfModel, p: fitMetrics.lrP }
     ];
     if (opts.inferenceMode === "small_sample" && fitMetrics.fStat !== null) {
@@ -2532,6 +2527,13 @@ function runTobitPipeline(dataContext, c, runtime) {
       });
     }
 
+    const extraNote = [
+      fitMetrics.isPweight ? "With pweight, log-likelihood values represent pseudo-log-likelihood; Omnibus Wald/F test is used for formal inference." : "",
+      fitMetrics.isZeroIndexNull ? "No-intercept model compared against nested zero-index null (μ = 0, σ free)." : ""
+    ]
+      .filter(Boolean)
+      .join(" ");
+
     blocks.push({
       id: "tbl_model_fit",
       type: "table",
@@ -2546,13 +2548,23 @@ function runTobitPipeline(dataContext, c, runtime) {
       ],
       rows: modRows,
       footnotes: [
-        `Note. AIC = ${fitMetrics.aic.toFixed(3)}; AICc = ${fitMetrics.aicc !== null ? fitMetrics.aicc.toFixed(3) : "—"}; BIC = ${fitMetrics.bic.toFixed(3)}; HQIC = ${fitMetrics.hqic.toFixed(3)}.`
+        `Note. AIC = ${fitMetrics.aic.toFixed(3)}; AICc = ${fitMetrics.aicc !== null ? fitMetrics.aicc.toFixed(3) : "—"}; BIC = ${fitMetrics.bic.toFixed(3)}; HQIC = ${fitMetrics.hqic.toFixed(3)}.${extraNote ? ` ${extraNote}` : ""}`
       ]
     });
   }
 
-  // 3. Pseudo R-Square (Mathematically valid for continuous censored likelihood)
+  // 3. Pseudo R-Square
   if (opts.pseudoR2) {
+    const r2Notes = [
+      fitMetrics.mcfaddenValid
+        ? "McKelvey & Zavoina R² = Var(Xβ) / (Var(Xβ) + σ²) is always bounded in [0, 1] for continuous censored models."
+        : "McFadden R² is omitted because the continuous null log-likelihood is non-negative (LL₀ ≥ 0); use McKelvey & Zavoina R² or Observed R².",
+      fitMetrics.isPweight ? "Cox & Snell is scale-normalized by Σw_i for pweight invariance." : "",
+      fitMetrics.isZeroIndexNull ? "Uncentered pseudo R² relative to zero-index null (μ = 0)." : ""
+    ]
+      .filter(Boolean)
+      .join(" ");
+
     blocks.push({
       id: "tbl_pseudo_r2",
       type: "table",
@@ -2567,11 +2579,7 @@ function runTobitPipeline(dataContext, c, runtime) {
         { measure: "McFadden's Pseudo R²", val: fitMetrics.mcfadden },
         { measure: "Cox & Snell Pseudo R²", val: fitMetrics.coxSnell }
       ],
-      footnotes: [
-        fitMetrics.mcfaddenValid
-          ? "Note. McKelvey & Zavoina R² = Var(Xβ) / (Var(Xβ) + σ²) is always bounded in [0, 1] for continuous censored models."
-          : "Note. McFadden R² is omitted because the continuous null log-likelihood is non-negative (LL₀ ≥ 0); use McKelvey & Zavoina R² or Observed R²."
-      ]
+      footnotes: [`Note. ${r2Notes}`]
     });
   }
 
@@ -2580,7 +2588,7 @@ function runTobitPipeline(dataContext, c, runtime) {
     inferenceMode: opts.inferenceMode
   });
 
-  // 4. Parameter Estimates (including clean Sigma, Var(e.Y), Log(Sigma))
+  // 4. Parameter Estimates
   if (opts.paramEstimates) {
     const statLabel = paramRes.useT ? "t" : "z";
     const cols = [
@@ -2627,7 +2635,9 @@ function runTobitPipeline(dataContext, c, runtime) {
         { key: "waldP", label: "Wald p", align: "right", format: "pvalue", decimals: 3 }
       ],
       rows: eff,
-      footnotes: ["Note. Type III tests compare the full model against restricted models omitting each term."]
+      footnotes: [
+        `Note. Type III tests compare the full model against restricted models omitting each term.${fitMetrics.isPweight ? " Under pweight, refer to Wald Chi-Square." : ""}`
+      ]
     });
   }
 
@@ -2689,7 +2699,7 @@ function runTobitPipeline(dataContext, c, runtime) {
     }
   }
 
-  // 9. Tobit Conditional Moment LM Tests (Normality & Homoskedasticity)
+  // 9. Tobit Conditional Moment LM Tests
   if (opts.tobConditionalMoment && !isTrunc) {
     runtime?.reportProgress?.("Running Conditional Moment LM tests (Normality & Homoskedasticity)...");
     const cm = computeTobitConditionalMomentTests(fitFull, design);
@@ -2837,7 +2847,7 @@ export default {
     category: "regression",
     engine: "js-worker",
     requiresData: true,
-    version: "1.0.0",
+    version: "1.1.0",
     customPanel: true
   },
 
