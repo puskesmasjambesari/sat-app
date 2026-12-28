@@ -1,3369 +1,2673 @@
 /**
  * js/modules/regression/multinomialCore.js
- * Core Polytomous / Multinomial Logistic Regression Engine for SAT (Pure Vanilla JS, DOM-Free)
- *
- * Implements:
- * - Analytical Newton-Raphson with Block Expected Fisher Info (= -Observed Hessian) & LM damping
- * - Column-centered/scaled internal parameterization with exact back-transformation T
- * - 7 SPSS Contrast Schemes (Indicator, Deviation, Simple, Difference, Helmert, Repeated, Polynomial)
- * - Exact SPSS NOMREG 1-Block Stepwise Selection:
- *     Methods: forward_entry, backward_elimination, forward_stepwise, backward_stepwise
- *     Entry tests: lr, score (Rao Schur-complement)
- *     Removal tests: lr, wald
- *     Hierarchy: include_covariates (SINGLE), exclude_covariates (SFACTOR), containment, none
- * - Weighted MLE: Frequency Weight (fweight) vs Sampling Weight (pweight)
- * - Variance/SE Estimators: conventional, dispersion scaled (deviance/pearson/fixed), hc0, hc1, cluster
- *     Exact MLE finite-sample corrections: W/(W-1) for fweight robust, n/(n-1) for pweight robust, G/(G-1) for cluster
- * - Global LR / Score / Wald tests, Type III LR & Omnibus Wald tests (incl. Intercept)
- * - Multicollinearity Diagnostics (Fox & Monette GVIF, GVIF^(1/(2*df)), Tolerance)
- * - Average Marginal Effects (AME) & Marginal Effects at the Means (MEM) with exact analytical Delta-Method SE
+ * =============================================================================
+ * Shared Multinomial Logistic Regression Engine (Polytomous Logit MLE)
+ * Parity Targets:
+ *   - IBM SPSS NOMREG (Main/Full/Custom, 1-Block Stepwise + 3 Hierarchy Modes,
+ *     7 Factor Contrasts, Dispersion Scaling, Type III LRT, Aliasing)
+ *   - STATA mlogit / mlogtest / margins (fweight/pweight, HC0/HC1/Cluster VCE,
+ *     Omnibus Wald, Delta-Method AME & MEM)
+ *   - SAS PROC LOGISTIC (Global Score & Global Wald Tests)
+ *   - R nnet::multinom / car::vif (GVIF & Tolerance)
+ * =============================================================================
  */
 
 import {
-  invertMatrix,
-  solveLinear,
+  zeros,
   transpose,
-  matMul
-} from "../../core/math/linalg.js";
+  dot,
+  matMul,
+  matVecMul,
+  solveLinear,
+  invertMatrix
+} from '../../core/math/linalg.js';
+
 import {
-  chiSquarePValue,
   normalCDF,
-  normalQuantile
-} from "../../core/math/distributions.js";
+  normalQuantile,
+  chiSquarePValue
+} from '../../core/math/distributions.js';
 
-/* =========================================================================
-   1. CONSTANTS & CONTRAST SCHEMES (SPSS NOMREG / LOGISTIC PARITY)
-   ========================================================================= */
+// =============================================================================
+// 1. CONSTANTS & CATEGORY / VALUE UTILITIES
+// =============================================================================
 
-export const CONTRAST_SCHEME_OPTIONS = [
-  { value: "indicator_last", label: "Indicator (Last)" },
-  { value: "indicator_first", label: "Indicator (First)" },
-  { value: "deviation_last", label: "Deviation (Last)" },
-  { value: "deviation_first", label: "Deviation (First)" },
-  { value: "simple_last", label: "Simple (Last)" },
-  { value: "simple_first", label: "Simple (First)" },
-  { value: "difference", label: "Difference (Reverse Helmert)" },
-  { value: "helmert", label: "Helmert" },
-  { value: "repeated", label: "Repeated" },
-  { value: "polynomial", label: "Polynomial" }
+export const MULTINOMIAL_CONTRASTS = [
+  { id: 'indicator_last',  label: 'Indicator (Reference: Last — SPSS Default)' },
+  { id: 'indicator_first', label: 'Indicator (Reference: First)' },
+  { id: 'deviation_last',  label: 'Deviation (Reference: Last)' },
+  { id: 'deviation_first', label: 'Deviation (Reference: First)' },
+  { id: 'simple_last',     label: 'Simple (Reference: Last)' },
+  { id: 'simple_first',    label: 'Simple (Reference: First)' },
+  { id: 'difference',      label: 'Difference (Reverse Helmert)' },
+  { id: 'helmert',         label: 'Helmert (Forward)' },
+  { id: 'repeated',        label: 'Repeated (Adjacent Categories)' },
+  { id: 'polynomial',      label: 'Polynomial (Orthogonal)' }
 ];
 
-const POLY_SUFFIXES = [".L", ".Q", ".C"];
-
-function isNumericStrict(val) {
-  if (val === null || val === undefined) return false;
-  if (typeof val === "number") return Number.isFinite(val);
-  const s = String(val).trim();
-  if (s === "") return false;
-  const n = Number(s);
-  return Number.isFinite(n);
+export function isMissingValue(v) {
+  return v === null || v === undefined || v === '' || (typeof v === 'number' && !Number.isFinite(v));
 }
 
-function isMissingCell(val) {
-  if (val === null || val === undefined) return true;
-  if (typeof val === "number") return !Number.isFinite(val);
-  return String(val).trim() === "";
-}
-
-function makeZeros(rows, cols) {
-  return Array.from({ length: rows }, () => new Array(cols).fill(0));
-}
-
-function makeIdentity(n) {
-  const out = makeZeros(n, n);
-  for (let i = 0; i < n; i++) out[i][i] = 1;
-  return out;
-}
-
-function cloneMat(A) {
-  return A.map((row) => row.slice());
-}
-
-function symmetrizeMat(A) {
-  const n = A.length;
-  const out = makeZeros(n, n);
-  for (let i = 0; i < n; i++) {
-    out[i][i] = A[i][i];
-    for (let j = i + 1; j < n; j++) {
-      const avg = 0.5 * (A[i][j] + A[j][i]);
-      out[i][j] = avg;
-      out[j][i] = avg;
+export function isNumericCategoryList(values) {
+  if (!values || values.length === 0) return false;
+  for (let i = 0; i < values.length; i++) {
+    const v = values[i];
+    if (typeof v === 'number') {
+      if (!Number.isFinite(v)) return false;
+    } else {
+      const s = String(v).trim();
+      if (s === '' || !Number.isFinite(Number(s))) return false;
     }
   }
-  return out;
+  return true;
 }
 
-function safeChi2P(stat, df) {
-  if (!Number.isFinite(df) || df <= 0) return null;
-  if (!Number.isFinite(stat)) return null;
-  if (stat <= 0) return 1;
-  try {
-    const p = chiSquarePValue(stat, df);
-    return Number.isFinite(p) ? Math.min(1, Math.max(0, p)) : null;
-  } catch {
-    return null;
-  }
-}
-
-function safeTwoTailNormalP(z) {
-  if (!Number.isFinite(z)) return null;
-  try {
-    const absZ = Math.abs(z);
-    const p = 2 * (1 - normalCDF(absZ));
-    return Number.isFinite(p) ? Math.min(1, Math.max(0, p)) : null;
-  } catch {
-    return null;
-  }
-}
-
-function getZCrit(ciLevelPct = 95) {
-  const level = Math.min(99.9, Math.max(50, Number(ciLevelPct) || 95));
-  const alpha = 1 - level / 100;
-  try {
-    const z = normalQuantile(1 - alpha / 2);
-    return Number.isFinite(z) && z > 0 ? z : 1.959963984540054;
-  } catch {
-    return 1.959963984540054;
-  }
-}
-
-function safeInvert(A, ridgeFallback = false) {
-  const n = A.length;
-  if (n === 0) return [];
-  try {
-    const inv = invertMatrix(A);
-    if (inv && inv.length === n && Number.isFinite(inv[0][0])) {
-      return symmetrizeMat(inv);
-    }
-  } catch {
-    // Fall through to optional ridge
-  }
-  if (!ridgeFallback) return null;
-  const scales = [1e-10, 1e-8, 1e-6, 1e-4];
-  for (let s = 0; s < scales.length; s++) {
-    const lam = scales[s];
-    const Ar = cloneMat(A);
-    for (let i = 0; i < n; i++) {
-      Ar[i][i] += lam * Math.max(1, Math.abs(Ar[i][i]));
-    }
-    try {
-      const inv = invertMatrix(Ar);
-      if (inv && inv.length === n && Number.isFinite(inv[0][0])) {
-        return symmetrizeMat(inv);
-      }
-    } catch {
-      // Keep escalating ridge
-    }
-  }
-  return null;
-}
-
-function safeSolve(A, b) {
-  const n = A.length;
-  if (n === 0) return [];
-  try {
-    const sol = solveLinear(A, b);
-    if (sol && sol.length === n && sol.every((v) => Number.isFinite(v))) {
-      return sol;
-    }
-  } catch {
-    // Return null so caller can apply LM damping
-  }
-  return null;
-}
-
-function logDeterminant(A) {
-  // Gaussian elimination with partial pivoting (returns -Infinity if singular)
-  const n = A.length;
-  if (n === 0) return 0;
-  const M = cloneMat(A);
-  let logDet = 0;
-  for (let k = 0; k < n; k++) {
-    let pivotRow = k;
-    let maxAbs = Math.abs(M[k][k]);
-    for (let i = k + 1; i < n; i++) {
-      const v = Math.abs(M[i][k]);
-      if (v > maxAbs) {
-        maxAbs = v;
-        pivotRow = i;
-      }
-    }
-    if (maxAbs < 1e-15) return -Infinity;
-    if (pivotRow !== k) {
-      const tmp = M[k];
-      M[k] = M[pivotRow];
-      M[pivotRow] = tmp;
-    }
-    logDet += Math.log(Math.abs(M[k][k]));
-    const pivot = M[k][k];
-    for (let i = k + 1; i < n; i++) {
-      const factor = M[i][k] / pivot;
-      for (let j = k + 1; j < n; j++) {
-        M[i][j] -= factor * M[k][j];
-      }
-    }
-  }
-  return logDet;
-}
-
-function quadraticForm(vec, mat) {
-  let sum = 0;
-  const n = vec.length;
-  for (let i = 0; i < n; i++) {
-    let rowSum = 0;
-    const mi = mat[i];
-    for (let j = 0; j < n; j++) {
-      rowSum += mi[j] * vec[j];
-    }
-    sum += vec[i] * rowSum;
-  }
-  return sum;
-}
-
-/**
- * Compute quadratic form v^T A^{-1} v with rank-safe handling of redundant blocks.
- * Uses eigenspace? No, for SPD/PSD blocks we use direct solve/invert with zero-variance drop.
- */
-function waldQuadraticForm(vec, covBlock) {
-  const n = vec.length;
-  if (n === 0) return { stat: 0, df: 0 };
-
-  // Drop indices with numerically zero variance
-  const keep = [];
-  for (let i = 0; i < n; i++) {
-    if (Number.isFinite(covBlock[i][i]) && covBlock[i][i] > 1e-15) {
-      keep.push(i);
-    }
-  }
-  if (keep.length === 0) return { stat: 0, df: 0 };
-
-  const m = keep.length;
-  const subV = keep.map((i) => vec[i]);
-  const subC = keep.map((i) => keep.map((j) => covBlock[i][j]));
-
-  const sol = safeSolve(subC, subV);
-  if (sol) {
-    let q = 0;
-    for (let i = 0; i < m; i++) q += subV[i] * sol[i];
-    if (Number.isFinite(q) && q >= -1e-9) {
-      return { stat: Math.max(0, q), df: m };
-    }
-  }
-
-  // Fallback: pivot-based rank pruning on normalized correlation matrix
-  const invC = safeInvert(subC, true);
-  if (!invC) return { stat: NaN, df: 0 };
-  let q = quadraticForm(subV, invC);
-  return { stat: Number.isFinite(q) ? Math.max(0, q) : NaN, df: m };
-}
-
-/**
- * Build SPSS contrast coding matrix C (L x (L-1)) for a factor with L levels.
- * Returns { matrix, colLabels, baseLevelIndex, isIndicator }.
- */
-export function buildContrastMatrix(numLevels, scheme = "indicator_last", levelLabels = null) {
-  const L = numLevels;
-  const K = L - 1;
-  const labels = levelLabels || Array.from({ length: L }, (_, i) => String(i + 1));
-  const mat = makeZeros(L, K);
-  const colLabels = [];
-  let baseLevelIndex = L - 1;
-  let isIndicator = false;
-
-  if (L < 2) {
-    return { matrix: mat, colLabels, baseLevelIndex: 0, isIndicator: false };
-  }
-
-  switch (scheme) {
-    case "indicator_first": {
-      isIndicator = true;
-      baseLevelIndex = 0;
-      for (let j = 0; j < K; j++) {
-        const lvlIdx = j + 1;
-        mat[lvlIdx][j] = 1;
-        colLabels.push(`(${labels[lvlIdx]} vs ${labels[0]})`);
-      }
-      break;
-    }
-    case "indicator_last": {
-      isIndicator = true;
-      baseLevelIndex = L - 1;
-      for (let j = 0; j < K; j++) {
-        mat[j][j] = 1;
-        colLabels.push(`(${labels[j]} vs ${labels[L - 1]})`);
-      }
-      break;
-    }
-    case "deviation_first": {
-      baseLevelIndex = 0;
-      for (let j = 0; j < K; j++) {
-        const lvlIdx = j + 1;
-        mat[0][j] = -1;
-        mat[lvlIdx][j] = 1;
-        colLabels.push(`(${labels[lvlIdx]} vs Mean)`);
-      }
-      break;
-    }
-    case "deviation_last": {
-      baseLevelIndex = L - 1;
-      for (let j = 0; j < K; j++) {
-        mat[j][j] = 1;
-        mat[L - 1][j] = -1;
-        colLabels.push(`(${labels[j]} vs Mean)`);
-      }
-      break;
-    }
-    case "simple_first": {
-      baseLevelIndex = 0;
-      for (let j = 0; j < K; j++) {
-        const lvlIdx = j + 1;
-        for (let i = 0; i < L; i++) {
-          mat[i][j] = i === lvlIdx ? 1 - 1 / L : -1 / L;
-        }
-        colLabels.push(`(${labels[lvlIdx]} vs ${labels[0]})`);
-      }
-      break;
-    }
-    case "simple_last": {
-      baseLevelIndex = L - 1;
-      for (let j = 0; j < K; j++) {
-        for (let i = 0; i < L; i++) {
-          mat[i][j] = i === j ? 1 - 1 / L : -1 / L;
-        }
-        colLabels.push(`(${labels[j]} vs ${labels[L - 1]})`);
-      }
-      break;
-    }
-    case "difference": {
-      // Reverse Helmert: level k vs mean(0..k-1)
-      baseLevelIndex = 0;
-      for (let j = 0; j < K; j++) {
-        const k = j + 1;
-        for (let i = 0; i < L; i++) {
-          if (i < k) mat[i][j] = -1 / (k + 1);
-          else if (i === k) mat[i][j] = k / (k + 1);
-          else mat[i][j] = 0;
-        }
-        colLabels.push(`(${labels[k]} vs prev)`);
-      }
-      break;
-    }
-    case "helmert": {
-      // Level k vs mean(k+1..L-1)
-      baseLevelIndex = L - 1;
-      for (let j = 0; j < K; j++) {
-        const m = L - 1 - j;
-        for (let i = 0; i < L; i++) {
-          if (i < j) mat[i][j] = 0;
-          else if (i === j) mat[i][j] = m / (m + 1);
-          else mat[i][j] = -1 / (m + 1);
-        }
-        colLabels.push(`(${labels[j]} vs later)`);
-      }
-      break;
-    }
-    case "repeated": {
-      // Adjacent level k vs k+1
-      baseLevelIndex = L - 1;
-      for (let j = 0; j < K; j++) {
-        for (let i = 0; i < L; i++) {
-          mat[i][j] = i <= j ? (L - 1 - j) / L : -(j + 1) / L;
-        }
-        colLabels.push(`(${labels[j]} vs ${labels[j + 1]})`);
-      }
-      break;
-    }
-    case "polynomial": {
-      baseLevelIndex = 0;
-      const meanIdx = (L - 1) / 2;
-      const cols = [];
-      for (let d = 1; d <= K; d++) {
-        const v = Array.from({ length: L }, (_, i) => Math.pow(i - meanIdx, d));
-        // Subtract mean (orthogonal to constant)
-        let vm = 0;
-        for (let i = 0; i < L; i++) vm += v[i];
-        vm /= L;
-        for (let i = 0; i < L; i++) v[i] -= vm;
-        // Orthogonalize against previous columns
-        for (let p = 0; p < cols.length; p++) {
-          let proj = 0;
-          for (let i = 0; i < L; i++) proj += v[i] * cols[p][i];
-          for (let i = 0; i < L; i++) v[i] -= proj * cols[p][i];
-        }
-        let norm2 = 0;
-        for (let i = 0; i < L; i++) norm2 += v[i] * v[i];
-        const norm = Math.sqrt(norm2) || 1;
-        for (let i = 0; i < L; i++) v[i] /= norm;
-        cols.push(v);
-        const sfx = d <= 3 ? POLY_SUFFIXES[d - 1] : `^${d}`;
-        colLabels.push(sfx);
-      }
-      for (let j = 0; j < K; j++) {
-        for (let i = 0; i < L; i++) mat[i][j] = cols[j][i];
-      }
-      break;
-    }
-    default:
-      return buildContrastMatrix(numLevels, "indicator_last", levelLabels);
-  }
-
-  return { matrix: mat, colLabels, baseLevelIndex, isIndicator };
-}
-
-/* =========================================================================
-   2. TERM SPECIFICATION & HIERARCHY CONSTRAINTS (SPSS NOMREG)
-   ========================================================================= */
-
-export function canonicalTermKey(vars) {
-  return vars.slice().sort((a, b) => a.localeCompare(b)).join("*");
-}
-
-export function parseTermKey(key) {
-  if (!key || key === "(Intercept)") return [];
-  return String(key)
-    .split("*")
-    .map((s) => s.trim())
-    .filter(Boolean);
-}
-
-/**
- * Normalize term keys into structured term objects using factorSet/covariateSet.
- */
-export function buildTermSpecs(termKeys, factorSet, covariateSet) {
-  const seen = new Set();
-  const specs = [];
-  for (const rawKey of termKeys || []) {
-    const vars = parseTermKey(rawKey);
-    if (vars.length === 0) continue;
-    // Allow repeated covariate (e.g., X*X) while sorting factors before covariates for clean display
-    const sortedVars = vars.slice().sort((a, b) => {
-      const aFac = factorSet.has(a) ? 0 : 1;
-      const bFac = factorSet.has(b) ? 0 : 1;
-      if (aFac !== bFac) return aFac - bFac;
-      return a.localeCompare(b);
-    });
-    const key = sortedVars.join("*");
-    if (seen.has(key)) continue;
-    seen.add(key);
-
-    const uniqueVars = Array.from(new Set(sortedVars));
-    const factors = uniqueVars.filter((v) => factorSet.has(v));
-    const covariates = sortedVars.filter((v) => covariateSet.has(v));
-    const uniqueCovariates = Array.from(new Set(covariates));
-
-    specs.push({
-      key,
-      vars: sortedVars,
-      uniqueVars,
-      factors,
-      covariates,
-      uniqueCovariates,
-      order: sortedVars.length,
-      isIntercept: false
-    });
-  }
-  return specs;
-}
-
-export function buildFullFactorialTerms(factors) {
-  const out = [];
-  const n = factors.length;
-  const limit = Math.min(n, 6); // Guard combinatorial explosion
-  const total = 1 << limit;
-  for (let mask = 1; mask < total; mask++) {
-    const combo = [];
-    for (let i = 0; i < limit; i++) {
-      if (mask & (1 << i)) combo.push(factors[i]);
-    }
-    out.push(combo.join("*"));
-  }
-  return out.sort((a, b) => {
-    const oa = parseTermKey(a).length;
-    const ob = parseTermKey(b).length;
-    return oa !== ob ? oa - ob : a.localeCompare(b);
-  });
-}
-
-function multisetCounts(arr) {
+export function sortUniqueValues(rawValues, order = 'ascending') {
   const map = new Map();
-  for (const x of arr) map.set(x, (map.get(x) || 0) + 1);
-  return map;
-}
-
-function isStrictSubMultiset(a, b) {
-  if (a.length >= b.length) return false;
-  const ca = multisetCounts(a);
-  const cb = multisetCounts(b);
-  for (const [k, v] of ca.entries()) {
-    if ((cb.get(k) || 0) < v) return false;
+  for (let i = 0; i < rawValues.length; i++) {
+    const v = rawValues[i];
+    if (isMissingValue(v)) continue;
+    const key = String(v);
+    if (!map.has(key)) map.set(key, v);
   }
-  return true;
-}
+  const vals = Array.from(map.values());
+  const allNum = isNumericCategoryList(vals);
 
-function sameMultiset(a, b) {
-  if (a.length !== b.length) return false;
-  const ca = multisetCounts(a);
-  const cb = multisetCounts(b);
-  if (ca.size !== cb.size) return false;
-  for (const [k, v] of ca.entries()) {
-    if (cb.get(k) !== v) return false;
-  }
-  return true;
-}
-
-function isStrictSubset(a, b) {
-  if (a.length >= b.length) return false;
-  const setB = new Set(b);
-  return a.every((x) => setB.has(x));
-}
-
-/**
- * Check whether term e1 is strictly contained inside e2 under SPSS NOMREG hierarchy rule:
- * - "include_covariates" (SINGLE): all vars (factors & covariates) obey strict subset hierarchy
- * - "exclude_covariates" (SFACTOR): factor-only terms obey hierarchy; covariate terms unconstrained
- * - "containment" (CONTAINMENT): identical covariate multisets & strict subset of factors
- * - "none": no constraints
- */
-export function termContains(e1, e2, hierarchyMode = "include_covariates") {
-  if (!e1 || !e2 || e1.key === e2.key) return false;
-  switch (hierarchyMode) {
-    case "none":
-      return false;
-    case "exclude_covariates":
-      return (
-        e1.covariates.length === 0 &&
-        e2.covariates.length === 0 &&
-        isStrictSubset(e1.factors, e2.factors)
-      );
-    case "containment":
-      return (
-        sameMultiset(e1.covariates, e2.covariates) &&
-        isStrictSubset(e1.factors, e2.factors)
-      );
-    case "include_covariates":
-    default:
-      return isStrictSubMultiset(e1.vars, e2.vars);
-  }
-}
-
-/* =========================================================================
-   3. DATA PREPARATION, VALUE LABELS, WEIGHTS & CLUSTERS
-   ========================================================================= */
-
-function sortUniqueValues(rawValues, isNumeric, order = "ascending") {
-  const uniqueMap = new Map();
-  for (const v of rawValues) {
-    const key = isNumeric ? String(Number(v)) : String(v).trim();
-    if (!uniqueMap.has(key)) {
-      uniqueMap.set(key, isNumeric ? Number(v) : String(v).trim());
-    }
-  }
-  const items = Array.from(uniqueMap.entries()).map(([key, raw]) => ({ key, raw }));
-  items.sort((a, b) => {
-    const cmp = isNumeric
-      ? a.raw - b.raw
-      : String(a.raw).localeCompare(String(b.raw), undefined, { numeric: true });
-    return order === "descending" ? -cmp : cmp;
+  vals.sort((a, b) => {
+    if (allNum) return Number(a) - Number(b);
+    return String(a).localeCompare(String(b), undefined, { numeric: true, sensitivity: 'base' });
   });
-  return items;
+
+  if (order === 'descending') vals.reverse();
+  return vals;
+}
+
+export function formatCatLabel(dataContext, varName, rawVal) {
+  if (dataContext && typeof dataContext.formatValueLabel === 'function') {
+    const formatted = dataContext.formatValueLabel(varName, rawVal);
+    if (formatted !== undefined && formatted !== null && String(formatted) !== '') {
+      return String(formatted);
+    }
+  }
+  return String(rawVal);
+}
+
+// =============================================================================
+// 2. SPSS FACTOR CONTRAST MATRICES (7 COMPLETE SCHEMES)
+// =============================================================================
+
+/**
+ * Builds the L x (L - 1) design coding matrix C for a categorical factor with L levels.
+ * Row a (0..L-1) represents level a; Column c (0..L-2) represents contrast parameter c.
+ */
+export function buildFactorContrastMatrix(levels, contrastType = 'indicator_last', varName = '', dataContext = null) {
+  const L = levels.length;
+  const cols = L - 1;
+  const C = zeros(L, cols);
+  const colLabels = [];
+  const levelLabels = levels.map((lv) => formatCatLabel(dataContext, varName, lv));
+
+  let baseLevelIndex = L - 1; // Used for discrete AME comparisons
+
+  if (contrastType === 'indicator_first') {
+    baseLevelIndex = 0;
+    for (let c = 0; c < cols; c++) {
+      C[c + 1][c] = 1;
+      colLabels.push(`[${varName}=${levelLabels[c + 1]}]`);
+    }
+  } else if (contrastType === 'deviation_last') {
+    baseLevelIndex = L - 1;
+    for (let c = 0; c < cols; c++) {
+      C[c][c] = 1;
+      C[L - 1][c] = -1;
+      colLabels.push(`[${varName}=${levelLabels[c]} vs Mean]`);
+    }
+  } else if (contrastType === 'deviation_first') {
+    baseLevelIndex = 0;
+    for (let c = 0; c < cols; c++) {
+      C[c + 1][c] = 1;
+      C[0][c] = -1;
+      colLabels.push(`[${varName}=${levelLabels[c + 1]} vs Mean]`);
+    }
+  } else if (contrastType === 'simple_last') {
+    baseLevelIndex = L - 1;
+    for (let c = 0; c < cols; c++) {
+      for (let a = 0; a < L; a++) {
+        C[a][c] = (a === c ? 1 : 0) - 1 / L;
+      }
+      colLabels.push(`[${varName}=${levelLabels[c]} vs ${levelLabels[L - 1]}]`);
+    }
+  } else if (contrastType === 'simple_first') {
+    baseLevelIndex = 0;
+    for (let c = 0; c < cols; c++) {
+      for (let a = 0; a < L; a++) {
+        C[a][c] = (a === c + 1 ? 1 : 0) - 1 / L;
+      }
+      colLabels.push(`[${varName}=${levelLabels[c + 1]} vs ${levelLabels[0]}]`);
+    }
+  } else if (contrastType === 'difference') {
+    // Reverse Helmert: level c+1 vs mean of levels 0..c
+    baseLevelIndex = 0;
+    for (let c = 0; c < cols; c++) {
+      const denom = c + 2;
+      for (let a = 0; a <= c; a++) C[a][c] = -1 / denom;
+      C[c + 1][c] = (c + 1) / denom;
+      colLabels.push(`[${varName}=${levelLabels[c + 1]} vs Prev]`);
+    }
+  } else if (contrastType === 'helmert') {
+    // Forward Helmert: level c vs mean of levels c+1..L-1
+    baseLevelIndex = L - 1;
+    for (let c = 0; c < cols; c++) {
+      const denom = L - c;
+      C[c][c] = (L - 1 - c) / denom;
+      for (let a = c + 1; a < L; a++) C[a][c] = -1 / denom;
+      colLabels.push(`[${varName}=${levelLabels[c]} vs Later]`);
+    }
+  } else if (contrastType === 'repeated') {
+    // Adjacent: level c vs level c+1
+    baseLevelIndex = L - 1;
+    for (let c = 0; c < cols; c++) {
+      for (let a = 0; a < L; a++) {
+        C[a][c] = a <= c ? (L - 1 - c) / L : -(c + 1) / L;
+      }
+      colLabels.push(`[${varName}=${levelLabels[c]} vs ${levelLabels[c + 1]}]`);
+    }
+  } else if (contrastType === 'polynomial') {
+    baseLevelIndex = 0;
+    // Orthogonal polynomials via MGS2 on centered scores
+    const scores = levels.map((_, a) => a - (L - 1) / 2);
+    const basis = [];
+    // Column 0: constant vector (unit norm)
+    const c0 = new Array(L).fill(1 / Math.sqrt(L));
+    basis.push(c0);
+
+    const polyNames = ['Linear', 'Quadratic', 'Cubic', 'Quartic', 'Quintic'];
+    for (let deg = 1; deg <= cols; deg++) {
+      const v = scores.map((s) => Math.pow(s, deg));
+      // Two-pass Modified Gram-Schmidt for numerical orthogonality
+      for (let pass = 0; pass < 2; pass++) {
+        for (let b = 0; b < basis.length; b++) {
+          const proj = dot(v, basis[b]);
+          for (let a = 0; a < L; a++) v[a] -= proj * basis[b][a];
+        }
+      }
+      const norm = Math.sqrt(dot(v, v)) || 1;
+      for (let a = 0; a < L; a++) {
+        v[a] /= norm;
+        C[a][deg - 1] = v[a];
+      }
+      basis.push(v);
+      const degName = polyNames[deg - 1] || `Order ${deg}`;
+      colLabels.push(`[${varName}: ${degName}]`);
+    }
+  } else {
+    // Default: indicator_last (IBM SPSS NOMREG standard)
+    baseLevelIndex = L - 1;
+    for (let c = 0; c < cols; c++) {
+      C[c][c] = 1;
+      colLabels.push(`[${varName}=${levelLabels[c]}]`);
+    }
+  }
+
+  return {
+    matrix: C,
+    colLabels,
+    levelLabels,
+    baseLevelIndex,
+    contrastType
+  };
+}
+
+// =============================================================================
+// 3. TERM DESCRIPTORS & DATASET PREPARATION
+// =============================================================================
+
+/**
+ * Normalizes a term specification (e.g. "Age", "Region*Age", or ["Region", "Age"])
+ * into a canonical descriptor.
+ */
+export function createTermDescriptor(termInput, factorSet, covariateSet) {
+  let rawVars;
+  if (Array.isArray(termInput)) {
+    rawVars = termInput.slice();
+  } else if (typeof termInput === 'string') {
+    rawVars = termInput.split('*').map((s) => s.trim()).filter(Boolean);
+  } else if (termInput && Array.isArray(termInput.vars)) {
+    rawVars = termInput.vars.slice();
+  } else {
+    return null;
+  }
+
+  // Deduplicate variables within a term while preserving canonical order
+  const uniqueVars = [];
+  for (let i = 0; i < rawVars.length; i++) {
+    const v = rawVars[i];
+    if (!uniqueVars.includes(v)) uniqueVars.push(v);
+  }
+  if (uniqueVars.length === 0) return null;
+
+  const factorVars = uniqueVars.filter((v) => factorSet.has(v));
+  const covVars = uniqueVars.filter((v) => covariateSet.has(v));
+  if (factorVars.length + covVars.length !== uniqueVars.length) return null;
+
+  // Canonical ID sorts variable names so A*B and B*A map to the exact same ID
+  const canonicalVars = uniqueVars.slice().sort();
+  const id = canonicalVars.join('*');
+  const label = uniqueVars.join(' * ');
+
+  return {
+    id,
+    vars: uniqueVars,
+    canonicalVars,
+    factorVars,
+    covVars,
+    order: uniqueVars.length,
+    isInteraction: uniqueVars.length > 1,
+    label
+  };
 }
 
 /**
- * Prepare complete listwise dataset for Multinomial Regression.
- * Ensures Forced + Stepwise + Main/Factorial models compare on the exact same sample.
+ * Generates all non-empty subsets of variables for Full Factorial specification.
  */
-export function prepareMultinomialDataset(dataContext, config = {}) {
-  const warnings = [];
-  const errors = [];
-
-  const depVar = config.dependent || null;
-  if (!depVar) {
-    return { valid: false, errors: ["Please select a dependent variable."], warnings };
-  }
-
-  const factors = Array.from(new Set((config.factors || []).filter((v) => v && v !== depVar)));
-  const covariates = Array.from(
-    new Set((config.covariates || []).filter((v) => v && v !== depVar && !factors.includes(v)))
-  );
-  const weightVar = config.weightVar || null;
-  const weightType = config.weightType === "pweight" ? "pweight" : "fweight";
-  const clusterVar = config.clusterVar || null;
-  const categoryOrder = config.categoryOrder === "descending" ? "descending" : "ascending";
-  const refMode = config.refMode || "last";
-  const refCustomValue = config.refCustomValue !== undefined ? String(config.refCustomValue) : null;
-
-  if (factors.length === 0 && covariates.length === 0) {
-    return {
-      valid: false,
-      errors: ["Please specify at least one factor or covariate predictor."],
-      warnings
-    };
-  }
-
+export function buildFullFactorialTerms(factors, covariates, maxOrder = 3) {
   const factorSet = new Set(factors);
-  const covariateSet = new Set(covariates);
+  const covSet = new Set(covariates);
+  const terms = [];
+  const seen = new Set();
 
-  // Pull raw columns
-  const allNeeded = Array.from(
-    new Set([depVar, ...factors, ...covariates, ...(weightVar ? [weightVar] : []), ...(clusterVar ? [clusterVar] : [])])
-  );
-  const colData = {};
-  for (const v of allNeeded) {
-    const col = dataContext.getColumn(v);
-    if (!col) {
-      return { valid: false, errors: [`Variable "${v}" was not found in the active dataset.`], warnings };
+  // SPSS NOMREG Full Factorial: all factor main effects + all factor-by-factor interactions + covariate main effects
+  const nF = factors.length;
+  const maxK = Math.min(nF, maxOrder);
+
+  function combine(start, k, current) {
+    if (current.length === k) {
+      const desc = createTermDescriptor(current, factorSet, covSet);
+      if (desc && !seen.has(desc.id)) {
+        seen.add(desc.id);
+        terms.push(desc);
+      }
+      return;
     }
-    colData[v] = col;
+    for (let i = start; i < nF; i++) {
+      current.push(factors[i]);
+      combine(i + 1, k, current);
+      current.pop();
+    }
   }
 
-  const nTotalRows = colData[depVar].length;
+  for (let k = 1; k <= maxK; k++) {
+    combine(0, k, []);
+  }
+
+  for (let i = 0; i < covariates.length; i++) {
+    const desc = createTermDescriptor([covariates[i]], factorSet, covSet);
+    if (desc && !seen.has(desc.id)) {
+      seen.add(desc.id);
+      terms.push(desc);
+    }
+  }
+
+  return terms;
+}
+
+/**
+ * Prepares the clean, listwise-complete dataset for Multinomial Logistic Regression.
+ * All nested models (Null, Forced, Stepwise, LRT) share this exact observation set.
+ */
+export function prepareMultinomialDataset(dataContext, spec) {
+  const {
+    dependent,
+    factors = [],
+    covariates = [],
+    weightVar = null,
+    weightType = 'fweight',
+    clusterVar = null,
+    categoryOrder = 'ascending',
+    refMode = 'last',
+    customRef = null,
+    contrastType = 'indicator_last',
+    factorContrasts = {}
+  } = spec;
+
+  const yCol = dataContext.getColumn(dependent) || [];
+  const nTotal = yCol.length;
+
+  const factorCols = {};
+  for (let i = 0; i < factors.length; i++) {
+    factorCols[factors[i]] = dataContext.getColumn(factors[i]) || [];
+  }
+  const covCols = {};
+  for (let i = 0; i < covariates.length; i++) {
+    covCols[covariates[i]] = dataContext.getColumn(covariates[i]) || [];
+  }
+  const wCol = weightVar ? (dataContext.getColumn(weightVar) || []) : null;
+  const cCol = clusterVar ? (dataContext.getColumn(clusterVar) || []) : null;
+
+  const rows = [];
   const usedIndices = [];
   let nExcludedMissing = 0;
-  let nExcludedNonPositiveWeight = 0;
-  let hasNonIntegerFWeight = false;
+  let nExcludedWeight = 0;
 
-  const depRaw = [];
-  const factorRaw = {};
-  for (const f of factors) factorRaw[f] = [];
-  const covarVals = {};
-  for (const c of covariates) covarVals[c] = [];
-  const weights = [];
-  const clusterRaw = clusterVar ? [] : null;
-
-  for (let i = 0; i < nTotalRows; i++) {
-    let missing = false;
-    if (isMissingCell(colData[depVar][i])) missing = true;
-    if (!missing) {
-      for (const f of factors) {
-        if (isMissingCell(colData[f][i])) {
-          missing = true;
-          break;
-        }
-      }
-    }
-    if (!missing) {
-      for (const c of covariates) {
-        if (!isNumericStrict(colData[c][i])) {
-          missing = true;
-          break;
-        }
-      }
-    }
-    if (!missing && clusterVar && isMissingCell(colData[clusterVar][i])) {
-      missing = true;
-    }
-
-    let w = 1;
-    if (!missing && weightVar) {
-      const wRaw = colData[weightVar][i];
-      if (!isNumericStrict(wRaw)) {
-        missing = true;
-      } else {
-        w = Number(wRaw);
-        if (w <= 0) {
-          nExcludedNonPositiveWeight++;
-          continue;
-        }
-        if (weightType === "fweight" && Math.abs(w - Math.round(w)) > 1e-9) {
-          hasNonIntegerFWeight = true;
-        }
-      }
-    }
-
-    if (missing) {
+  for (let i = 0; i < nTotal; i++) {
+    const yv = yCol[i];
+    if (isMissingValue(yv)) {
       nExcludedMissing++;
       continue;
     }
 
-    usedIndices.push(i);
-    depRaw.push(colData[depVar][i]);
-    for (const f of factors) factorRaw[f].push(colData[f][i]);
-    for (const c of covariates) covarVals[c].push(Number(colData[c][i]));
-    weights.push(w);
-    if (clusterVar) clusterRaw.push(String(colData[clusterVar][i]).trim());
-  }
+    let ok = true;
+    const fRow = {};
+    for (let j = 0; j < factors.length; j++) {
+      const fn = factors[j];
+      const fv = factorCols[fn][i];
+      if (isMissingValue(fv)) { ok = false; break; }
+      fRow[fn] = fv;
+    }
+    if (!ok) { nExcludedMissing++; continue; }
 
-  const n = usedIndices.length;
-  if (n < 3) {
-    return {
-      valid: false,
-      errors: ["Insufficient valid cases after listwise deletion (minimum 3 required)."],
-      warnings
-    };
-  }
-
-  if (weightVar && weightType === "fweight" && hasNonIntegerFWeight) {
-    warnings.push(
-      "Non-integer frequency weights detected. Calculations proceed using exact fractional weights (SPSS WEIGHT BY behavior)."
-    );
-  }
-
-  // Dependent categories
-  const depIsNumeric = depRaw.every((v) => isNumericStrict(v));
-  const depSorted = sortUniqueValues(depRaw, depIsNumeric, categoryOrder);
-  const J = depSorted.length;
-
-  if (J < 2) {
-    return {
-      valid: false,
-      errors: [`Dependent variable "${depVar}" must contain at least 2 unique categories (found ${J}).`],
-      warnings
-    };
-  }
-  if (J === 2) {
-    warnings.push(
-      `Dependent variable "${depVar}" has only 2 categories. Results are mathematically equivalent to Binary Logistic Regression.`
-    );
-  }
-  if (J > 15) {
-    warnings.push(
-      `Dependent variable "${depVar}" has ${J} categories. Estimation and diagnostics may take longer.`
-    );
-  }
-
-  const depKeyToIdx = new Map();
-  const categories = depSorted.map((item, idx) => {
-    depKeyToIdx.set(item.key, idx);
-    const label = dataContext.formatValueLabel(depVar, item.raw);
-    return {
-      index: idx,
-      key: item.key,
-      raw: item.raw,
-      label: label !== undefined && label !== null && String(label) !== "" ? String(label) : item.key,
-      count: 0,
-      weightedCount: 0
-    };
-  });
-
-  const yIdx = new Int32Array(n);
-  let sumWeights = 0;
-  for (let i = 0; i < n; i++) {
-    const key = depIsNumeric ? String(Number(depRaw[i])) : String(depRaw[i]).trim();
-    const cIdx = depKeyToIdx.get(key);
-    yIdx[i] = cIdx;
-    categories[cIdx].count += 1;
-    categories[cIdx].weightedCount += weights[i];
-    sumWeights += weights[i];
-  }
-
-  // Determine Reference Category Index
-  let refIndex = J - 1;
-  if (refMode === "first") {
-    refIndex = 0;
-  } else if (refMode === "most_frequent") {
-    let maxW = -Infinity;
-    for (let j = 0; j < J; j++) {
-      if (categories[j].weightedCount > maxW) {
-        maxW = categories[j].weightedCount;
-        refIndex = j;
+    const xRow = {};
+    for (let j = 0; j < covariates.length; j++) {
+      const xn = covariates[j];
+      const xv = covCols[xn][i];
+      if (isMissingValue(xv) || typeof xv !== 'number') {
+        const num = Number(xv);
+        if (isMissingValue(xv) || !Number.isFinite(num)) { ok = false; break; }
+        xRow[xn] = num;
+      } else {
+        xRow[xn] = xv;
       }
     }
-  } else if (refMode === "custom" && refCustomValue !== null) {
-    const found = categories.findIndex(
-      (c) => c.key === refCustomValue || c.label === refCustomValue
-    );
-    if (found >= 0) {
-      refIndex = found;
-    } else {
-      warnings.push(
-        `Custom reference category "${refCustomValue}" was not found among valid cases; defaulting to Last category ("${categories[J - 1].label}").`
-      );
-      refIndex = J - 1;
+    if (!ok) { nExcludedMissing++; continue; }
+
+    let w = 1;
+    if (wCol) {
+      const wv = wCol[i];
+      const wn = typeof wv === 'number' ? wv : Number(wv);
+      if (isMissingValue(wv) || !Number.isFinite(wn)) {
+        nExcludedMissing++;
+        continue;
+      }
+      if (wn <= 0) {
+        nExcludedWeight++;
+        continue;
+      }
+      w = wn;
     }
-  } else {
-    refIndex = J - 1;
-  }
 
-  // Non-reference equations (keep sorted order)
-  const nonRefIndices = [];
-  for (let j = 0; j < J; j++) {
-    if (j !== refIndex) nonRefIndices.push(j);
-  }
-  const M = nonRefIndices.length; // J - 1 equations
-
-  // Factors encoding & contrasts
-  const factorInfo = {};
-  const factorIdx = {};
-  const factorContrastMap =
-    typeof config.factorContrasts === "string"
-      ? {}
-      : config.factorContrasts || {};
-  const globalContrast =
-    typeof config.factorContrasts === "string"
-      ? config.factorContrasts
-      : config.contrastScheme || "indicator_last";
-
-  const activeFactors = [];
-  for (const f of factors) {
-    const isNum = factorRaw[f].every((v) => isNumericStrict(v));
-    const sorted = sortUniqueValues(factorRaw[f], isNum, "ascending");
-    const L = sorted.length;
-    if (L < 2) {
-      warnings.push(`Factor "${f}" has only 1 valid category and was dropped from modeling.`);
-      factorSet.delete(f);
-      continue;
+    let clusterVal = null;
+    if (cCol) {
+      const cv = cCol[i];
+      if (isMissingValue(cv)) {
+        nExcludedMissing++;
+        continue;
+      }
+      clusterVal = String(cv);
     }
-    const keyMap = new Map();
-    const levels = sorted.map((item, idx) => {
-      keyMap.set(item.key, idx);
-      const label = dataContext.formatValueLabel(f, item.raw);
-      return {
-        index: idx,
-        key: item.key,
-        raw: item.raw,
-        label: label !== undefined && label !== null && String(label) !== "" ? String(label) : item.key,
-        count: 0,
-        weightedCount: 0
-      };
+
+    rows.push({
+      origIndex: i,
+      yRaw: yv,
+      yKey: String(yv),
+      factors: fRow,
+      covariates: xRow,
+      weight: w,
+      cluster: clusterVal
     });
-    const idxArr = new Int32Array(n);
-    for (let i = 0; i < n; i++) {
-      const k = isNum ? String(Number(factorRaw[f][i])) : String(factorRaw[f][i]).trim();
-      const li = keyMap.get(k);
-      idxArr[i] = li;
-      levels[li].count += 1;
-      levels[li].weightedCount += weights[i];
-    }
-    const scheme = factorContrastMap[f] || globalContrast;
-    const contrast = buildContrastMatrix(
-      L,
-      scheme,
-      levels.map((lv) => lv.label)
-    );
-    factorInfo[f] = {
-      name: f,
-      isNumeric: isNum,
-      levels,
-      scheme,
-      contrast,
-      numLevels: L
-    };
-    factorIdx[f] = idxArr;
-    activeFactors.push(f);
+    usedIndices.push(i);
   }
 
-  // Cluster encoding
-  let clusterIds = null;
-  let numClusters = 0;
-  let clusterLabels = [];
-  if (clusterVar) {
-    const cMap = new Map();
-    clusterIds = new Int32Array(n);
-    for (let i = 0; i < n; i++) {
-      const key = clusterRaw[i];
-      if (!cMap.has(key)) {
-        cMap.set(key, cMap.size);
-        clusterLabels.push(key);
+  const nObs = rows.length;
+  const nExcluded = nTotal - nObs;
+  if (nObs === 0) {
+    throw new Error('No valid cases remain after listwise deletion.');
+  }
+
+  // Sort dependent categories
+  const orderedRawCats = sortUniqueValues(rows.map((r) => r.yRaw), categoryOrder);
+  if (orderedRawCats.length < 2) {
+    throw new Error(`Dependent variable "${dependent}" must have at least 2 valid categories (found ${orderedRawCats.length}).`);
+  }
+
+  const J = orderedRawCats.length;
+  const catWeightedCounts = new Map();
+  const catUnweightedCounts = new Map();
+  let sumWeights = 0;
+
+  for (let c = 0; c < J; c++) {
+    const k = String(orderedRawCats[c]);
+    catWeightedCounts.set(k, 0);
+    catUnweightedCounts.set(k, 0);
+  }
+  for (let i = 0; i < nObs; i++) {
+    const k = rows[i].yKey;
+    catWeightedCounts.set(k, catWeightedCounts.get(k) + rows[i].weight);
+    catUnweightedCounts.set(k, catUnweightedCounts.get(k) + 1);
+    sumWeights += rows[i].weight;
+  }
+
+  // Determine Reference Category
+  let refPos = J - 1; // Default: Last (SPSS NOMREG)
+  if (refMode === 'first') {
+    refPos = 0;
+  } else if (refMode === 'most_frequent') {
+    let bestCount = -1;
+    let bestIdx = 0;
+    for (let c = 0; c < J; c++) {
+      const cnt = catWeightedCounts.get(String(orderedRawCats[c]));
+      if (cnt > bestCount) {
+        bestCount = cnt;
+        bestIdx = c;
       }
-      clusterIds[i] = cMap.get(key);
     }
-    numClusters = cMap.size;
-    if (numClusters < 2) {
-      return {
-        valid: false,
-        errors: [`Cluster variable "${clusterVar}" must have at least 2 unique clusters (found ${numClusters}).`],
-        warnings
-      };
-    }
-    if (numClusters < 20) {
-      warnings.push(
-        `Only ${numClusters} clusters detected for "${clusterVar}". Cluster-robust standard errors may be downward-biased when G < 20.`
-      );
-    }
+    refPos = bestIdx;
+  } else if (refMode === 'custom' && customRef !== null && customRef !== undefined && String(customRef) !== '') {
+    const targetKey = String(customRef);
+    const found = orderedRawCats.findIndex((v) => String(v) === targetKey);
+    if (found >= 0) refPos = found;
   }
 
-  // Precompute weighted means and SDs for covariates
-  const covarStats = {};
-  for (const c of covariates) {
-    const arr = covarVals[c];
-    let mu = 0;
-    for (let i = 0; i < n; i++) mu += weights[i] * arr[i];
-    mu /= sumWeights;
-    let ss = 0;
-    for (let i = 0; i < n; i++) {
-      const d = arr[i] - mu;
-      ss += weights[i] * d * d;
+  const refRaw = orderedRawCats[refPos];
+  const refKey = String(refRaw);
+  const refCategory = {
+    raw: refRaw,
+    key: refKey,
+    label: formatCatLabel(dataContext, dependent, refRaw),
+    weightedCount: catWeightedCounts.get(refKey),
+    unweightedCount: catUnweightedCounts.get(refKey),
+    pct: (catWeightedCounts.get(refKey) / sumWeights) * 100
+  };
+
+  // Non-reference categories (indices 0 .. M-1), reference category gets index M
+  const nonRefCategories = [];
+  const allCategoriesOrdered = [];
+  const keyToEqIdx = new Map();
+
+  for (let c = 0; c < J; c++) {
+    const raw = orderedRawCats[c];
+    const key = String(raw);
+    const info = {
+      raw,
+      key,
+      label: formatCatLabel(dataContext, dependent, raw),
+      weightedCount: catWeightedCounts.get(key),
+      unweightedCount: catUnweightedCounts.get(key),
+      pct: (catWeightedCounts.get(key) / sumWeights) * 100,
+      isReference: c === refPos
+    };
+    allCategoriesOrdered.push(info);
+    if (c !== refPos) {
+      info.eqIndex = nonRefCategories.length;
+      keyToEqIdx.set(key, info.eqIndex);
+      nonRefCategories.push(info);
     }
-    const sd = Math.sqrt(ss / sumWeights);
-    if (sd < 1e-14) {
-      warnings.push(`Covariate "${c}" is constant across valid cases and will be marked redundant.`);
+  }
+  const M = nonRefCategories.length; // J - 1
+  refCategory.eqIndex = M;
+  keyToEqIdx.set(refKey, M);
+
+  // Assign yIdx (0..M-1 non-ref, M = ref)
+  const yIdx = new Int32Array(nObs);
+  const weights = new Float64Array(nObs);
+  const clusters = clusterVar ? new Array(nObs) : null;
+
+  for (let i = 0; i < nObs; i++) {
+    yIdx[i] = keyToEqIdx.get(rows[i].yKey);
+    weights[i] = rows[i].weight;
+    if (clusters) clusters[i] = rows[i].cluster;
+  }
+
+  // Build factor metadata and contrast coding matrices
+  const factorSpecs = {};
+  for (let f = 0; f < factors.length; f++) {
+    const fn = factors[f];
+    const levels = sortUniqueValues(rows.map((r) => r.factors[fn]), 'ascending');
+    if (levels.length < 2) {
+      throw new Error(`Factor "${fn}" has fewer than 2 unique levels in valid cases.`);
     }
-    covarStats[c] = { mean: mu, sd };
+    const cType = factorContrasts[fn] || contrastType || 'indicator_last';
+    const contrast = buildFactorContrastMatrix(levels, cType, fn, dataContext);
+    const levelToIdx = new Map();
+    const levelWeightedCounts = new Array(levels.length).fill(0);
+    const levelUnweightedCounts = new Array(levels.length).fill(0);
+
+    for (let lv = 0; lv < levels.length; lv++) {
+      levelToIdx.set(String(levels[lv]), lv);
+    }
+
+    const rowLevelIdx = new Int32Array(nObs);
+    for (let i = 0; i < nObs; i++) {
+      const idx = levelToIdx.get(String(rows[i].factors[fn]));
+      rowLevelIdx[i] = idx;
+      levelWeightedCounts[idx] += weights[i];
+      levelUnweightedCounts[idx] += 1;
+    }
+
+    factorSpecs[fn] = {
+      name: fn,
+      levels,
+      levelKeys: levels.map((lv) => String(lv)),
+      levelLabels: contrast.levelLabels,
+      levelToIdx,
+      rowLevelIdx,
+      contrastType: cType,
+      contrastMatrix: contrast.matrix,
+      colLabels: contrast.colLabels,
+      baseLevelIndex: contrast.baseLevelIndex,
+      weightedCounts: levelWeightedCounts,
+      unweightedCounts: levelUnweightedCounts
+    };
+  }
+
+  // Build covariate metadata (weighted means & SDs)
+  const covSpecs = {};
+  for (let c = 0; c < covariates.length; c++) {
+    const xn = covariates[c];
+    const vals = new Float64Array(nObs);
+    let wMean = 0;
+    for (let i = 0; i < nObs; i++) {
+      vals[i] = rows[i].covariates[xn];
+      wMean += weights[i] * vals[i];
+    }
+    wMean /= sumWeights;
+    let wVar = 0;
+    for (let i = 0; i < nObs; i++) {
+      const d = vals[i] - wMean;
+      wVar += weights[i] * d * d;
+    }
+    covSpecs[xn] = {
+      name: xn,
+      values: vals,
+      weightedMean: wMean,
+      weightedSD: Math.sqrt(wVar / sumWeights)
+    };
+  }
+
+  // Cluster count summary
+  let clusterCount = 0;
+  if (clusters) {
+    clusterCount = new Set(clusters).size;
   }
 
   return {
-    valid: true,
-    errors,
-    warnings,
-    depVar,
-    depIsNumeric,
-    categories,
+    dependent,
+    factors,
+    covariates,
+    weightVar,
+    weightType: weightVar ? weightType : 'none',
+    hasWeights: Boolean(weightVar),
+    clusterVar,
+    clusterCount,
+    nTotal,
+    nObs,
+    nExcluded,
+    nExcludedMissing,
+    nExcludedWeight,
+    sumWeights,
+    // Effective N: sum of weights for fweight, raw observation count for unweighted/pweight
+    nEffective: (weightVar && weightType === 'fweight') ? sumWeights : nObs,
     J,
     M,
-    refIndex,
-    refCategory: categories[refIndex],
-    nonRefIndices,
-    nonRefCategories: nonRefIndices.map((idx) => categories[idx]),
+    allCategoriesOrdered,
+    nonRefCategories,
+    refCategory,
     yIdx,
-    factors: activeFactors,
-    factorSet,
-    factorInfo,
-    factorIdx,
-    covariates,
-    covariateSet,
-    covarVals,
-    covarStats,
-    weightVar,
-    weightType,
     weights,
-    sumWeights,
-    n,
-    nTotalRows,
-    nExcludedMissing,
-    nExcludedNonPositiveWeight,
-    nEffective: weightType === "pweight" ? n : sumWeights,
+    clusters,
     usedIndices,
-    clusterVar,
-    clusterIds,
-    numClusters,
-    clusterLabels
+    rows,
+    factorSpecs,
+    covSpecs
   };
 }
 
-/* =========================================================================
-   4. DESIGN MATRIX BUILDER & WEIGHTED MGS2 QR RANK CHECK
-   ========================================================================= */
+// =============================================================================
+// 4. DESIGN MATRIX ASSEMBLY & RANK-REVEALING COLLINEARITY CHECK
+// =============================================================================
 
 /**
- * Column-pivoted-order Modified Gram-Schmidt (MGS2) rank detector on weighted columns.
- * Always checks columns in order (keeping Intercept first if provided).
- * Returns { keptIndices, droppedIndices, ranks }.
+ * Generates column vectors and metadata for a single term descriptor.
  */
-export function detectCollinearColumns(X, weights, interceptIndex = -1, tol = 1e-9) {
-  const n = X.length;
-  const K = n > 0 ? X[0].length : 0;
-  if (K === 0) return { keptIndices: [], droppedIndices: [] };
+export function buildTermColumns(dataset, term) {
+  const { nObs, factorSpecs, covSpecs } = dataset;
 
-  const order = [];
-  if (interceptIndex >= 0 && interceptIndex < K) order.push(interceptIndex);
-  for (let j = 0; j < K; j++) {
-    if (j !== interceptIndex) order.push(j);
-  }
+  // Start with single unit column
+  let cols = [new Float64Array(nObs).fill(1)];
+  let labels = [''];
+  let varParts = [[]]; // tracks which factor/cov level indices formed each column
 
-  const sqrtW = weights
-    ? weights.map((w) => Math.sqrt(Math.max(0, w)))
-    : new Array(n).fill(1);
+  for (let vIdx = 0; vIdx < term.vars.length; vIdx++) {
+    const vName = term.vars[vIdx];
+    const nextCols = [];
+    const nextLabels = [];
+    const nextParts = [];
 
-  const qBasis = [];
-  const keptIndices = [];
-  const droppedIndices = [];
-
-  for (const colIdx of order) {
-    const v = new Array(n);
-    let rawNorm2 = 0;
-    for (let i = 0; i < n; i++) {
-      const val = X[i][colIdx] * sqrtW[i];
-      v[i] = val;
-      rawNorm2 += val * val;
-    }
-    const rawNorm = Math.sqrt(rawNorm2);
-    if (!Number.isFinite(rawNorm) || rawNorm < 1e-14) {
-      droppedIndices.push(colIdx);
-      continue;
-    }
-
-    // Two-pass Modified Gram-Schmidt (MGS2) for numerical orthogonality
-    for (let pass = 0; pass < 2; pass++) {
-      for (let b = 0; b < qBasis.length; b++) {
-        const qb = qBasis[b];
-        let dot = 0;
-        for (let i = 0; i < n; i++) dot += v[i] * qb[i];
-        for (let i = 0; i < n; i++) v[i] -= dot * qb[i];
+    if (factorSpecs[vName]) {
+      const fSpec = factorSpecs[vName];
+      const nC = fSpec.colLabels.length;
+      for (let prev = 0; prev < cols.length; prev++) {
+        for (let c = 0; c < nC; c++) {
+          const arr = new Float64Array(nObs);
+          for (let i = 0; i < nObs; i++) {
+            const lvIdx = fSpec.rowLevelIdx[i];
+            arr[i] = cols[prev][i] * fSpec.contrastMatrix[lvIdx][c];
+          }
+          nextCols.push(arr);
+          nextLabels.push(labels[prev] ? `${labels[prev]} * ${fSpec.colLabels[c]}` : fSpec.colLabels[c]);
+          nextParts.push([...varParts[prev], { type: 'factor', name: vName, colIdx: c }]);
+        }
+      }
+    } else if (covSpecs[vName]) {
+      const xVals = covSpecs[vName].values;
+      for (let prev = 0; prev < cols.length; prev++) {
+        const arr = new Float64Array(nObs);
+        for (let i = 0; i < nObs; i++) {
+          arr[i] = cols[prev][i] * xVals[i];
+        }
+        nextCols.push(arr);
+        nextLabels.push(labels[prev] ? `${labels[prev]} * ${vName}` : vName);
+        nextParts.push([...varParts[prev], { type: 'covariate', name: vName }]);
       }
     }
 
-    let resNorm2 = 0;
-    for (let i = 0; i < n; i++) resNorm2 += v[i] * v[i];
-    const resNorm = Math.sqrt(resNorm2);
-
-    if (resNorm <= tol * rawNorm) {
-      droppedIndices.push(colIdx);
-    } else {
-      for (let i = 0; i < n; i++) v[i] /= resNorm;
-      qBasis.push(v);
-      keptIndices.push(colIdx);
-    }
+    cols = nextCols;
+    labels = nextLabels;
+    varParts = nextParts;
   }
 
-  keptIndices.sort((a, b) => a - b);
-  droppedIndices.sort((a, b) => a - b);
-  return { keptIndices, droppedIndices };
+  return cols.map((values, idx) => ({
+    termId: term.id,
+    termLabel: term.label,
+    label: labels[idx],
+    isIntercept: false,
+    parts: varParts[idx],
+    values
+  }));
 }
 
-function buildFactorDescriptor(fInfo, useFullIndicator) {
-  if (useFullIndicator) {
-    const L = fInfo.numLevels;
-    const mat = makeIdentity(L);
-    const colLabels = fInfo.levels.map((lv) => `=${lv.label}`);
-    return { matrix: mat, colLabels, isFullIndicator: true, fName: fInfo.name };
-  }
-  return {
-    matrix: fInfo.contrast.matrix,
-    colLabels: fInfo.contrast.colLabels,
-    isFullIndicator: false,
-    fName: fInfo.name
-  };
-}
-
-function cartesianExpandTerm(termSpec, dataset, activeKeySet) {
-  const descriptors = termSpec.factors.map((fName) => {
-    const fInfo = dataset.factorInfo[fName];
-    const schemeIsIndicator = fInfo.contrast.isIndicator;
-    // Match SPSS NOMREG indicator expansion when lower-order term is omitted
-    const needsFull =
-      schemeIsIndicator &&
-      termSpec.order > 1 &&
-      !activeKeySet.has(fName) &&
-      (termSpec.factors.length > 1 || termSpec.uniqueCovariates.some((cv) => !activeKeySet.has(cv)));
-    // Wait: if factor A is omitted in A*B, check whether B is present; both omitted uses full
-    const otherVarsInTerm = termSpec.uniqueVars.filter((v) => v !== fName);
-    const anyLowerPresent = otherVarsInTerm.some((v) => activeKeySet.has(v));
-    const useFull =
-      schemeIsIndicator &&
-      ((termSpec.order === 1 && false) ||
-        (termSpec.order > 1 && !activeKeySet.has(fName) && (needsFull || !anyLowerPresent)));
-    return buildFactorDescriptor(fInfo, useFull);
-  });
-
-  // For single covariate or interaction of covariates only
-  if (descriptors.length === 0) {
-    const label = termSpec.vars.join(" * ");
-    return [
-      {
-        termKey: termSpec.key,
-        paramLabel: label,
-        factorParts: [],
-        covarParts: termSpec.covariates.slice()
-      }
-    ];
-  }
-
-  // Cartesian product across factor descriptors
-  let combos = [{ labelParts: [], factorParts: [] }];
-  for (const desc of descriptors) {
-    const next = [];
-    for (const c of combos) {
-      for (let colIdx = 0; colIdx < desc.colLabels.length; colIdx++) {
-        next.push({
-          labelParts: c.labelParts.concat([`${desc.fName}${desc.colLabels[colIdx]}`]),
-          factorParts: c.factorParts.concat([
-            {
-              fName: desc.fName,
-              matrix: desc.matrix,
-              colIdx
-            }
-          ])
-        });
-      }
-    }
-    combos = next;
-  }
-
-  return combos.map((c) => {
-    const covLabel = termSpec.covariates.length > 0 ? " * " + termSpec.covariates.join(" * ") : "";
-    return {
-      termKey: termSpec.key,
-      paramLabel: c.labelParts.join(" * ") + covLabel,
-      factorParts: c.factorParts,
-      covarParts: termSpec.covariates.slice()
-    };
-  });
-}
-
-function evalColDescriptor(desc, rowIdx, dataset) {
-  if (desc.isIntercept) return 1;
+/**
+ * Evaluates a column's value at a specific synthetic point (used for AME/MEM/Plots).
+ */
+export function evaluateColumnAtPoint(colSpec, pointValues, factorSpecs) {
+  if (colSpec.isIntercept) return 1;
   let val = 1;
-  for (let p = 0; p < desc.factorParts.length; p++) {
-    const fp = desc.factorParts[p];
-    const lv = dataset.factorIdx[fp.fName][rowIdx];
-    val *= fp.matrix[lv][fp.colIdx];
-  }
-  for (let p = 0; p < desc.covarParts.length; p++) {
-    val *= dataset.covarVals[desc.covarParts[p]][rowIdx];
+  for (let i = 0; i < colSpec.parts.length; i++) {
+    const p = colSpec.parts[i];
+    if (p.type === 'covariate') {
+      val *= pointValues[p.name];
+    } else if (p.type === 'factor') {
+      const fSpec = factorSpecs[p.name];
+      const lvIdx = pointValues[p.name];
+      if (Array.isArray(lvIdx)) {
+        // Weighted mean contrast vector (for MEM atmeans)
+        val *= lvIdx[p.colIdx];
+      } else {
+        val *= fSpec.contrastMatrix[lvIdx][p.colIdx];
+      }
+    }
   }
   return val;
 }
 
 /**
- * Assemble design matrix X, perform rank-revealing redundancy detection,
- * and build standardization transformation T_0 (beta_orig = T_0 * beta_std).
+ * Evaluates the exact analytical partial derivative d(col)/d(covName) at a point.
  */
-export function buildDesignMatrixForTerms(dataset, activeTerms, options = {}) {
-  const includeIntercept = options.includeIntercept !== false;
-  const colTol = options.colTol || 1e-9;
-  const n = dataset.n;
+export function evaluateColumnDerivWrtCov(colSpec, covName, pointValues, factorSpecs) {
+  if (colSpec.isIntercept) return 0;
+  let found = false;
+  let prod = 1;
+  for (let i = 0; i < colSpec.parts.length; i++) {
+    const p = colSpec.parts[i];
+    if (p.type === 'covariate' && p.name === covName) {
+      found = true;
+    } else if (p.type === 'covariate') {
+      prod *= pointValues[p.name];
+    } else if (p.type === 'factor') {
+      const fSpec = factorSpecs[p.name];
+      const lvIdx = pointValues[p.name];
+      if (Array.isArray(lvIdx)) {
+        prod *= lvIdx[p.colIdx];
+      } else {
+        prod *= fSpec.contrastMatrix[lvIdx][p.colIdx];
+      }
+    }
+  }
+  return found ? prod : 0;
+}
 
-  const activeKeySet = new Set(activeTerms.map((t) => t.key));
-  const rawColMeta = [];
+/**
+ * Sequential weighted Modified Gram-Schmidt (2-pass) to detect linearly dependent (aliased) columns.
+ */
+export function detectAliasedColumns(colSpecs, weights, tol = 1e-10) {
+  const n = weights.length;
+  const K = colSpecs.length;
+  const sqrtW = new Float64Array(n);
+  for (let i = 0; i < n; i++) sqrtW[i] = Math.sqrt(weights[i]);
+
+  const orthoBasis = [];
+  const activeIndices = [];
+  const aliasedIndices = [];
+
+  for (let k = 0; k < K; k++) {
+    const raw = colSpecs[k].values;
+    const v = new Float64Array(n);
+    let origNormSq = 0;
+    for (let i = 0; i < n; i++) {
+      const val = raw[i] * sqrtW[i];
+      v[i] = val;
+      origNormSq += val * val;
+    }
+    const origNorm = Math.sqrt(origNormSq);
+    if (origNorm < tol) {
+      aliasedIndices.push(k);
+      continue;
+    }
+
+    // Two-pass MGS against accepted orthonormal basis
+    for (let pass = 0; pass < 2; pass++) {
+      for (let b = 0; b < orthoBasis.length; b++) {
+        const qb = orthoBasis[b];
+        let proj = 0;
+        for (let i = 0; i < n; i++) proj += v[i] * qb[i];
+        for (let i = 0; i < n; i++) v[i] -= proj * qb[i];
+      }
+    }
+
+    let remNormSq = 0;
+    for (let i = 0; i < n; i++) remNormSq += v[i] * v[i];
+    const remNorm = Math.sqrt(remNormSq);
+
+    if (remNorm <= tol * origNorm) {
+      aliasedIndices.push(k);
+    } else {
+      for (let i = 0; i < n; i++) v[i] /= remNorm;
+      orthoBasis.push(v);
+      activeIndices.push(k);
+    }
+  }
+
+  return { activeIndices, aliasedIndices, orthoBasis };
+}
+
+/**
+ * Assembles the design matrix (row-major flat arrays per column and row) for a set of terms.
+ */
+export function assembleDesignMatrix(dataset, terms, includeIntercept = true) {
+  const { nObs, weights } = dataset;
+  const allColSpecs = [];
 
   if (includeIntercept) {
-    rawColMeta.push({
-      termKey: "(Intercept)",
-      paramLabel: "Intercept",
+    allColSpecs.push({
+      termId: '__INTERCEPT__',
+      termLabel: 'Intercept',
+      label: 'Intercept',
       isIntercept: true,
-      factorParts: [],
-      covarParts: []
+      parts: [],
+      values: new Float64Array(nObs).fill(1)
     });
   }
 
-  for (const term of activeTerms) {
-    const cols = cartesianExpandTerm(term, dataset, activeKeySet);
-    for (const c of cols) {
-      rawColMeta.push({ ...c, isIntercept: false });
+  for (let t = 0; t < terms.length; t++) {
+    const tCols = buildTermColumns(dataset, terms[t]);
+    for (let c = 0; c < tCols.length; c++) {
+      allColSpecs.push(tCols[c]);
     }
   }
 
-  const rawK = rawColMeta.length;
-  const Xraw = makeZeros(n, rawK);
-  for (let i = 0; i < n; i++) {
-    for (let k = 0; k < rawK; k++) {
-      Xraw[i][k] = evalColDescriptor(rawColMeta[k], i, dataset);
-    }
-  }
+  const { activeIndices, aliasedIndices } = detectAliasedColumns(allColSpecs, weights);
+  const activeColSpecs = activeIndices.map((idx) => allColSpecs[idx]);
+  const K = activeColSpecs.length;
 
-  const rawInterceptIdx = includeIntercept ? 0 : -1;
-  const { keptIndices, droppedIndices } = detectCollinearColumns(
-    Xraw,
-    dataset.weights,
-    rawInterceptIdx,
-    colTol
-  );
-
-  const redundantColMeta = droppedIndices.map((idx) => ({
-    ...rawColMeta[idx],
-    redundant: true
-  }));
-
-  const colMeta = keptIndices.map((idx, newIdx) => ({
-    ...rawColMeta[idx],
-    colIndex: newIdx,
-    redundant: false
-  }));
-
-  const K = colMeta.length;
-  const interceptIndex = includeIntercept && keptIndices.includes(0) ? 0 : -1;
-
-  const X = makeZeros(n, K);
-  for (let i = 0; i < n; i++) {
+  // Row-major matrix X[i][k] for fast inner loops
+  const X = new Array(nObs);
+  for (let i = 0; i < nObs; i++) {
+    const row = new Float64Array(K);
     for (let k = 0; k < K; k++) {
-      X[i][k] = Xraw[i][keptIndices[k]];
+      row[k] = activeColSpecs[k].values[i];
     }
-  }
-
-  // Group kept columns by termKey
-  const termColRanges = {};
-  for (let k = 0; k < K; k++) {
-    const tk = colMeta[k].termKey;
-    if (!termColRanges[tk]) termColRanges[tk] = [];
-    termColRanges[tk].push(k);
-  }
-
-  // Standardization transform for solver stability:
-  // If intercept exists: z = (x - mu) / s, else z = x / rms
-  const mu = new Array(K).fill(0);
-  const scale = new Array(K).fill(1);
-  const W = dataset.sumWeights;
-
-  for (let k = 0; k < K; k++) {
-    if (k === interceptIndex) {
-      mu[k] = 0;
-      scale[k] = 1;
-      continue;
-    }
-    if (interceptIndex >= 0) {
-      let m = 0;
-      for (let i = 0; i < n; i++) m += dataset.weights[i] * X[i][k];
-      m /= W;
-      let ss = 0;
-      for (let i = 0; i < n; i++) {
-        const d = X[i][k] - m;
-        ss += dataset.weights[i] * d * d;
-      }
-      const sd = Math.sqrt(ss / W);
-      mu[k] = m;
-      scale[k] = sd > 1e-14 ? sd : 1;
-    } else {
-      let ss = 0;
-      for (let i = 0; i < n; i++) ss += dataset.weights[i] * X[i][k] * X[i][k];
-      const rms = Math.sqrt(ss / W);
-      mu[k] = 0;
-      scale[k] = rms > 1e-14 ? rms : 1;
-    }
-  }
-
-  const Z = makeZeros(n, K);
-  for (let i = 0; i < n; i++) {
-    for (let k = 0; k < K; k++) {
-      Z[i][k] = k === interceptIndex ? 1 : (X[i][k] - mu[k]) / scale[k];
-    }
-  }
-
-  // Transformation matrix T0 (K x K) such that beta_orig = T0 * beta_std
-  const T0 = makeZeros(K, K);
-  for (let k = 0; k < K; k++) {
-    if (k === interceptIndex) {
-      T0[k][k] = 1;
-    } else {
-      T0[k][k] = 1 / scale[k];
-      if (interceptIndex >= 0) {
-        T0[interceptIndex][k] = -mu[k] / scale[k];
-      }
-    }
-  }
-
-  // Evaluates a single raw feature vector { factors: {fName: levelIdx}, covariates: {cName: numVal} }
-  function evalSingleRow(rawRow) {
-    const out = new Array(K);
-    for (let k = 0; k < K; k++) {
-      const desc = colMeta[k];
-      if (desc.isIntercept) {
-        out[k] = 1;
-      } else {
-        let val = 1;
-        for (let p = 0; p < desc.factorParts.length; p++) {
-          const fp = desc.factorParts[p];
-          const lv = rawRow.factors[fp.fName];
-          val *= fp.matrix[lv][fp.colIdx];
-        }
-        for (let p = 0; p < desc.covarParts.length; p++) {
-          val *= rawRow.covariates[desc.covarParts[p]];
-        }
-        out[k] = val;
-      }
-    }
-    return out;
-  }
-
-  // Evaluates a single raw feature row where some factors may be held at their weighted mean column vector
-  function evalMeanRowWithOverride(overrideFactorName = null, overrideLevelIdx = null) {
-    const out = new Array(K);
-    for (let k = 0; k < K; k++) {
-      const desc = colMeta[k];
-      if (desc.isIntercept) {
-        out[k] = 1;
-      } else {
-        // Compute factor product (overriding target factor if present)
-        let factorVal = 1;
-        for (let p = 0; p < desc.factorParts.length; p++) {
-          const fp = desc.factorParts[p];
-          if (overrideFactorName !== null && fp.fName === overrideFactorName) {
-            factorVal *= fp.matrix[overrideLevelIdx][fp.colIdx];
-          } else {
-            // Weighted mean of this factor contrast column
-            let fm = 0;
-            for (let i = 0; i < n; i++) {
-              fm += dataset.weights[i] * fp.matrix[dataset.factorIdx[fp.fName][i]][fp.colIdx];
-            }
-            factorVal *= fm / W;
-          }
-        }
-        let covVal = 1;
-        for (let p = 0; p < desc.covarParts.length; p++) {
-          covVal *= dataset.covarStats[desc.covarParts[p]].mean;
-        }
-        out[k] = factorVal * covVal;
-      }
-    }
-    return out;
+    X[i] = row;
   }
 
   return {
-    X,
-    Z,
-    K,
-    rawK,
-    interceptIndex,
+    terms: terms.slice(),
     includeIntercept,
-    colMeta,
-    redundantColMeta,
-    termColRanges,
-    activeTerms,
-    mu,
-    scale,
-    T0,
-    evalSingleRow,
-    evalMeanRowWithOverride
+    allColSpecs,
+    activeIndices,
+    aliasedIndices,
+    activeColSpecs,
+    K,
+    X
   };
 }
 
-/* =========================================================================
-   5. SOFTMAX, ANALYTICAL GRADIENT, BLOCK FISHER & NEWTON-LM SOLVER
-   ========================================================================= */
+// =============================================================================
+// 5. CORE MULTINOMIAL LOGIT MLE SOLVER (NEWTON-RAPHSON + LM DAMPING)
+// =============================================================================
 
-function computeLikelihoodGradInfo(dataset, Z, K, betaStd, computeInfo = true) {
-  const n = dataset.n;
-  const J = dataset.J;
-  const M = dataset.M;
-  const P = M * K;
-  const refIdx = dataset.refIndex;
-  const nonRef = dataset.nonRefIndices;
-  const yIdx = dataset.yIdx;
-  const weights = dataset.weights;
-
-  const probs = makeZeros(n, J);
-  const grad = new Array(P).fill(0);
-  const info = computeInfo ? makeZeros(P, P) : null;
-  let ll = 0;
-
-  const eta = new Array(M);
-  const expTerms = new Array(M);
-  const resid = new Array(M);
+/**
+ * Computes predicted probabilities P[i][0..M] and log-likelihood for parameter vector beta (length M*K).
+ * beta is equation-major: beta[m * K + k] for non-reference category m in 0..M-1.
+ */
+export function evaluateMultinomialLogLik(X, yIdx, weights, beta, M, K) {
+  const n = X.length;
+  const J = M + 1;
+  const probs = new Array(n);
+  let logLik = 0;
 
   for (let i = 0; i < n; i++) {
-    const zi = Z[i];
-    const wi = weights[i];
-    const yi = yIdx[i];
+    const xi = X[i];
+    const eta = new Float64Array(J);
+    let maxEta = 0; // reference category M has eta = 0
 
-    // Linear predictors + max shift for overflow-safe log-sum-exp
-    let maxEta = 0; // Reference category eta = 0
     for (let m = 0; m < M; m++) {
+      const off = m * K;
       let s = 0;
-      const offset = m * K;
-      for (let k = 0; k < K; k++) {
-        s += zi[k] * betaStd[offset + k];
-      }
+      for (let k = 0; k < K; k++) s += xi[k] * beta[off + k];
       eta[m] = s;
       if (s > maxEta) maxEta = s;
     }
+    eta[M] = 0;
 
-    const expRef = Math.exp(-maxEta);
-    let sumExp = expRef;
-    for (let m = 0; m < M; m++) {
-      const e = Math.exp(eta[m] - maxEta);
-      expTerms[m] = e;
+    const pRow = new Float64Array(J);
+    let sumExp = 0;
+    for (let j = 0; j < J; j++) {
+      const e = Math.exp(eta[j] - maxEta);
+      pRow[j] = e;
       sumExp += e;
     }
+    const invSum = 1 / sumExp;
+    for (let j = 0; j < J; j++) pRow[j] *= invSum;
+    probs[i] = pRow;
 
-    probs[i][refIdx] = expRef / sumExp;
-    let etaY = 0;
+    const yi = yIdx[i];
+    // Exact log-sum-exp log probability avoids Math.log(0)
+    logLik += weights[i] * (eta[yi] - maxEta - Math.log(sumExp));
+  }
+
+  return { logLik, probs };
+}
+
+/**
+ * Computes gradient g (length M*K) and symmetric Expected Fisher Info / Neg Hessian H (M*K x M*K).
+ */
+export function computeGradAndFisher(X, yIdx, weights, probs, M, K) {
+  const n = X.length;
+  const P = M * K;
+  const grad = new Array(P).fill(0);
+  const H = zeros(P, P);
+
+  for (let i = 0; i < n; i++) {
+    const xi = X[i];
+    const wi = weights[i];
+    const pi = probs[i];
+    const yi = yIdx[i];
+
+    // Gradient
     for (let m = 0; m < M; m++) {
-      const catIdx = nonRef[m];
-      const pm = expTerms[m] / sumExp;
-      probs[i][catIdx] = pm;
-      const ym = yi === catIdx ? 1 : 0;
-      if (ym === 1) etaY = eta[m];
-      resid[m] = ym - pm;
-
-      const wr = wi * resid[m];
-      const offset = m * K;
+      const diff = wi * ((yi === m ? 1 : 0) - pi[m]);
+      const offM = m * K;
       for (let k = 0; k < K; k++) {
-        grad[offset + k] += wr * zi[k];
+        grad[offM + k] += diff * xi[k];
       }
     }
 
-    ll += wi * (etaY - maxEta - Math.log(sumExp));
+    // Upper-triangle blocks of Expected Fisher Info (identical to -Hessian for canonical logit)
+    for (let m = 0; m < M; m++) {
+      const pm = pi[m];
+      const offM = m * K;
 
-    if (computeInfo) {
-      // Exploit symmetry: compute upper blocks (l >= m), mirror later
-      for (let m = 0; m < M; m++) {
-        const pm = probs[i][nonRef[m]];
-        const mOff = m * K;
-        for (let l = m; l < M; l++) {
-          const pl = probs[i][nonRef[l]];
-          const weightML = wi * (m === l ? pm * (1 - pm) : -pm * pl);
-          const lOff = l * K;
-          for (let k = 0; k < K; k++) {
-            const wzk = weightML * zi[k];
-            const row = info[mOff + k];
-            const qStart = m === l ? k : 0;
-            for (let q = qStart; q < K; q++) {
-              row[lOff + q] += wzk * zi[q];
-            }
+      // Diagonal block (m, m): wi * pm * (1 - pm) * xi * xi^T
+      const wDiag = wi * pm * (1 - pm);
+      for (let r = 0; r < K; r++) {
+        const xr = wDiag * xi[r];
+        const rowH = H[offM + r];
+        for (let c = r; c < K; c++) {
+          rowH[offM + c] += xr * xi[c];
+        }
+      }
+
+      // Off-diagonal blocks (m, q) with q > m: -wi * pm * pq * xi * xi^T
+      for (let q = m + 1; q < M; q++) {
+        const wOff = -wi * pm * pi[q];
+        const offQ = q * K;
+        for (let r = 0; r < K; r++) {
+          const xr = wOff * xi[r];
+          const rowH = H[offM + r];
+          for (let c = 0; c < K; c++) {
+            rowH[offQ + c] += xr * xi[c];
           }
         }
       }
     }
   }
 
-  if (computeInfo) {
-    // Mirror upper triangle within diagonal blocks and across off-diagonal blocks
-    for (let r = 0; r < P; r++) {
-      for (let c = r + 1; c < P; c++) {
-        info[c][r] = info[r][c];
-      }
+  // Symmetrize H
+  for (let r = 0; r < P; r++) {
+    for (let c = 0; c < r; c++) {
+      H[r][c] = H[c][r];
     }
   }
 
-  return { ll, probs, grad, info };
-}
-
-function evalLogLikelihoodOnly(dataset, Z, K, betaStd) {
-  const n = dataset.n;
-  const M = dataset.M;
-  const nonRef = dataset.nonRefIndices;
-  const yIdx = dataset.yIdx;
-  const weights = dataset.weights;
-  let ll = 0;
-  const eta = new Array(M);
-
-  for (let i = 0; i < n; i++) {
-    const zi = Z[i];
-    const wi = weights[i];
-    const yi = yIdx[i];
-    let maxEta = 0;
-    let etaY = 0;
-    for (let m = 0; m < M; m++) {
-      let s = 0;
-      const offset = m * K;
-      for (let k = 0; k < K; k++) s += zi[k] * betaStd[offset + k];
-      eta[m] = s;
-      if (s > maxEta) maxEta = s;
-      if (yi === nonRef[m]) etaY = s;
-    }
-    let sumExp = Math.exp(-maxEta);
-    for (let m = 0; m < M; m++) {
-      sumExp += Math.exp(eta[m] - maxEta);
-    }
-    ll += wi * (etaY - maxEta - Math.log(sumExp));
-  }
-  return ll;
-}
-
-function transformBetaStdToOrig(betaStd, T0, M, K) {
-  const out = new Array(M * K).fill(0);
-  for (let m = 0; m < M; m++) {
-    const off = m * K;
-    for (let r = 0; r < K; r++) {
-      let s = 0;
-      const tr = T0[r];
-      for (let c = 0; c < K; c++) s += tr[c] * betaStd[off + c];
-      out[off + r] = s;
-    }
-  }
-  return out;
-}
-
-function transformBlockCovStdToOrig(Vstd, T0, M, K) {
-  const P = M * K;
-  const out = makeZeros(P, P);
-  const T0t = transpose(T0);
-  for (let m = 0; m < M; m++) {
-    for (let l = m; l < M; l++) {
-      const sub = makeZeros(K, K);
-      const mOff = m * K;
-      const lOff = l * K;
-      for (let r = 0; r < K; r++) {
-        for (let c = 0; c < K; c++) {
-          sub[r][c] = Vstd[mOff + r][lOff + c];
-        }
-      }
-      const trans = matMul(matMul(T0, sub), T0t);
-      for (let r = 0; r < K; r++) {
-        for (let c = 0; c < K; c++) {
-          out[mOff + r][lOff + c] = trans[r][c];
-          if (m !== l) out[lOff + c][mOff + r] = trans[r][c];
-        }
-      }
-    }
-  }
-  return symmetrizeMat(out);
+  return { grad, fisher: H };
 }
 
 /**
- * Closed-form Null (Intercept-Only or Zero-Parameter) Fit.
- */
-export function fitNullModel(dataset, includeIntercept = true) {
-  const n = dataset.n;
-  const J = dataset.J;
-  const W = dataset.sumWeights;
-  const probs = makeZeros(n, J);
-  const catProbs = new Array(J);
-  let ll = 0;
-
-  if (includeIntercept) {
-    for (let j = 0; j < J; j++) {
-      const p = dataset.categories[j].weightedCount / W;
-      catProbs[j] = p;
-      if (p > 0) ll += dataset.categories[j].weightedCount * Math.log(p);
-    }
-  } else {
-    for (let j = 0; j < J; j++) catProbs[j] = 1 / J;
-    ll = -W * Math.log(J);
-  }
-
-  for (let i = 0; i < n; i++) {
-    for (let j = 0; j < J; j++) probs[i][j] = catProbs[j];
-  }
-
-  const df = includeIntercept ? dataset.M : 0;
-  const betaOrig = [];
-  if (includeIntercept) {
-    const pRef = Math.max(1e-15, catProbs[dataset.refIndex]);
-    for (let m = 0; m < dataset.M; m++) {
-      const pm = Math.max(1e-15, catProbs[dataset.nonRefIndices[m]]);
-      betaOrig.push(Math.log(pm / pRef));
-    }
-  }
-
-  return {
-    betaOrig,
-    ll,
-    neg2LL: -2 * ll,
-    probs,
-    df,
-    nParams: df,
-    includeIntercept,
-    converged: true
-  };
-}
-
-/**
- * Fit Multinomial Logistic Regression using analytical Newton-Raphson + LM damping.
+ * Fits a Multinomial Logistic Regression model via column-scaled Newton-Raphson with
+ * Levenberg-Marquardt damping, backtracking step-halving, and quasi-complete separation detection.
  */
 export function fitMultinomialModel(dataset, design, options = {}) {
-  const maxIter = Math.max(10, Number(options.maxIter) || 100);
-  const tol = Number(options.tol) || 1e-10;
-  const K = design.K;
-  const M = dataset.M;
+  const {
+    maxIter = 100,
+    tolLL = 1e-10,
+    tolParam = 1e-8,
+    tolGrad = 1e-7,
+    warmStartBeta = null,
+    recordHistory = false
+  } = options;
+
+  const { yIdx, weights, sumWeights, M, J, nonRefCategories, refCategory } = dataset;
+  const { X, K, activeColSpecs } = design;
+  const n = X.length;
   const P = M * K;
 
+  // Handle degenerate 0-column model (no intercept, no predictors -> uniform probabilities 1/J)
   if (K === 0) {
-    const nullFit = fitNullModel(dataset, false);
+    const pUnif = 1 / J;
+    const probs = new Array(n);
+    for (let i = 0; i < n; i++) probs[i] = new Float64Array(J).fill(pUnif);
     return {
-      ...nullFit,
-      betaStd: [],
-      grad: [],
-      infoStd: [],
-      covStdBase: [],
+      converged: true,
       iterations: 0,
-      iterHistory: [{ iter: 0, neg2LL: nullFit.neg2LL, ll: nullFit.ll, maxStep: 0, maxGrad: 0, lambda: 0 }],
-      separationWarning: false,
-      singularityWarning: false,
-      convergenceMessage: "Empty model (no parameters)."
+      separationDetected: false,
+      singularHessian: false,
+      logLik: -sumWeights * Math.log(J),
+      neg2LL: 2 * sumWeights * Math.log(J),
+      beta: [],
+      fisher: [],
+      invFisher: [],
+      probs,
+      P: 0,
+      K: 0,
+      M,
+      history: []
     };
   }
 
-  // Exact intercept initialization in standardized space
-  const betaStd = new Array(P).fill(0);
-  if (design.interceptIndex >= 0) {
-    const pRef = Math.max(1e-12, dataset.categories[dataset.refIndex].weightedCount / dataset.sumWeights);
-    for (let m = 0; m < M; m++) {
-      const pm = Math.max(1e-12, dataset.categories[dataset.nonRefIndices[m]].weightedCount / dataset.sumWeights);
-      betaStd[m * K + design.interceptIndex] = Math.log(pm / pRef);
+  // Internal column scaling Z = X * diag(1 / scales) for numerical conditioning
+  const scales = new Float64Array(K);
+  for (let k = 0; k < K; k++) {
+    if (activeColSpecs[k].isIntercept) {
+      scales[k] = 1;
+    } else {
+      let rmsSq = 0;
+      for (let i = 0; i < n; i++) rmsSq += weights[i] * X[i][k] * X[i][k];
+      const rms = Math.sqrt(rmsSq / sumWeights);
+      scales[k] = rms > 1e-12 ? rms : 1;
     }
   }
 
-  let lambda = 0;
-  let converged = false;
-  let iter = 0;
-  let singularityWarning = false;
-  const iterHistory = [];
-  let state = computeLikelihoodGradInfo(dataset, design.Z, K, betaStd, true);
-  let lastLambdaUsed = 0;
+  const Z = new Array(n);
+  for (let i = 0; i < n; i++) {
+    const row = new Float64Array(K);
+    for (let k = 0; k < K; k++) row[k] = X[i][k] / scales[k];
+    Z[i] = row;
+  }
 
-  iterHistory.push({
-    iter: 0,
-    neg2LL: -2 * state.ll,
-    ll: state.ll,
-    maxStep: null,
-    maxGrad: state.grad.reduce((mx, v) => Math.max(mx, Math.abs(v)), 0),
-    lambda: 0
-  });
-
-  while (iter < maxIter) {
-    iter++;
-    const maxGrad = state.grad.reduce((mx, v) => Math.max(mx, Math.abs(v)), 0);
-
-    // Solve damped system (I + lambda * diag) * delta = g
-    let delta = null;
-    let tryLambda = lambda;
-    for (let attempt = 0; attempt < 12; attempt++) {
-      const A = cloneMat(state.info);
-      if (tryLambda > 0) {
-        for (let j = 0; j < P; j++) {
-          A[j][j] += tryLambda * Math.max(1, A[j][j]);
-        }
+  // Initialize scaled parameters gamma
+  let gamma = new Array(P).fill(0);
+  if (warmStartBeta && warmStartBeta.length === P) {
+    for (let m = 0; m < M; m++) {
+      for (let k = 0; k < K; k++) {
+        gamma[m * K + k] = warmStartBeta[m * K + k] * scales[k];
       }
-      const sol = safeSolve(A, state.grad);
-      if (sol) {
-        // Check ascent direction: g^T delta > 0
-        let dirDeriv = 0;
-        for (let j = 0; j < P; j++) dirDeriv += state.grad[j] * sol[j];
-        if (dirDeriv > -1e-12) {
+    }
+  } else if (activeColSpecs[0] && activeColSpecs[0].isIntercept) {
+    // Start at exact intercept-only null MLE
+    const refW = Math.max(refCategory.weightedCount, 1e-12);
+    for (let m = 0; m < M; m++) {
+      const mW = Math.max(nonRefCategories[m].weightedCount, 1e-12);
+      gamma[m * K] = Math.log(mW / refW);
+    }
+  }
+
+  let evalCur = evaluateMultinomialLogLik(Z, yIdx, weights, gamma, M, K);
+  let converged = false;
+  let separationDetected = false;
+  let singularHessian = false;
+  let iter = 0;
+  const history = [];
+
+  if (recordHistory) {
+    history.push({
+      iteration: 0,
+      logLik: evalCur.logLik,
+      neg2LL: -2 * evalCur.logLik,
+      maxStep: null,
+      maxGrad: null,
+      stepScale: 1
+    });
+  }
+
+  const lambdas = [0, 1e-8, 1e-6, 1e-4, 1e-2, 1e-1, 1, 10];
+
+  for (iter = 1; iter <= maxIter; iter++) {
+    const { grad, fisher } = computeGradAndFisher(Z, yIdx, weights, evalCur.probs, M, K);
+
+    let maxGrad = 0;
+    for (let p = 0; p < P; p++) {
+      const ag = Math.abs(grad[p]);
+      if (ag > maxGrad) maxGrad = ag;
+    }
+
+    if (maxGrad / (sumWeights + 1) < tolGrad && iter > 1) {
+      converged = true;
+      break;
+    }
+
+    // Solve (H + lambda * I) * delta = grad with LM damping fallback
+    let delta = null;
+    for (let li = 0; li < lambdas.length; li++) {
+      const lam = lambdas[li];
+      let A = fisher;
+      if (lam > 0) {
+        A = fisher.map((row, r) => {
+          const copy = row.slice();
+          copy[r] += lam * Math.max(1, Math.abs(row[r]));
+          return copy;
+        });
+      }
+      const sol = solveLinear(A, grad);
+      if (sol && sol.every((v) => Number.isFinite(v))) {
+        const directional = dot(grad, sol);
+        if (directional >= -1e-12) {
           delta = sol;
-          lastLambdaUsed = tryLambda;
           break;
         }
       }
-      tryLambda = tryLambda === 0 ? 1e-6 : tryLambda * 10;
     }
 
     if (!delta) {
-      singularityWarning = true;
+      singularHessian = true;
       break;
     }
 
-    // Limit extreme single step for stability
-    let maxStepRaw = 0;
-    for (let j = 0; j < P; j++) {
-      if (Math.abs(delta[j]) > maxStepRaw) maxStepRaw = Math.abs(delta[j]);
+    // Clamp extreme Newton jump to prevent overflow during separation
+    let maxRawStep = 0;
+    for (let p = 0; p < P; p++) {
+      const a = Math.abs(delta[p]);
+      if (a > maxRawStep) maxRawStep = a;
     }
-    const maxAllowedStep = 15;
-    if (maxStepRaw > maxAllowedStep) {
-      const s = maxAllowedStep / maxStepRaw;
-      for (let j = 0; j < P; j++) delta[j] *= s;
+    const maxAllowedStep = 10;
+    if (maxRawStep > maxAllowedStep) {
+      const shrink = maxAllowedStep / maxRawStep;
+      for (let p = 0; p < P; p++) delta[p] *= shrink;
     }
 
     // Backtracking line search (step-halving)
-    let alpha = 1.0;
+    let stepScale = 1;
     let accepted = false;
-    let candidateBeta = null;
-    let candidateLL = -Infinity;
-    const llFloor = state.ll - 1e-12 * Math.max(1, Math.abs(state.ll));
+    let nextGamma = null;
+    let nextEval = null;
 
-    for (let ls = 0; ls < 25; ls++) {
-      const trial = new Array(P);
-      for (let j = 0; j < P; j++) trial[j] = betaStd[j] + alpha * delta[j];
-      const trialLL = evalLogLikelihoodOnly(dataset, design.Z, K, trial);
-      if (Number.isFinite(trialLL) && trialLL >= llFloor) {
-        candidateBeta = trial;
-        candidateLL = trialLL;
+    for (let half = 0; half < 25; half++) {
+      const cand = new Array(P);
+      for (let p = 0; p < P; p++) cand[p] = gamma[p] + stepScale * delta[p];
+      const ev = evaluateMultinomialLogLik(Z, yIdx, weights, cand, M, K);
+      if (Number.isFinite(ev.logLik) && ev.logLik >= evalCur.logLik - 1e-11) {
+        nextGamma = cand;
+        nextEval = ev;
         accepted = true;
         break;
       }
-      alpha *= 0.5;
+      stepScale *= 0.5;
     }
 
     if (!accepted) {
-      // Escalate damping once if pure Newton stalled
-      if (lambda < 1e-2) {
-        lambda = lambda === 0 ? 1e-5 : lambda * 10;
-        iter--; // Retry iteration with damping
-        continue;
-      }
-      // Check if gradient already sufficiently tiny (machine-precision plateau)
-      if (maxGrad / Math.max(1, dataset.sumWeights) < 1e-7) {
-        converged = true;
-      }
+      // Already at numerical maximum
+      converged = maxGrad / (sumWeights + 1) < 1e-4;
       break;
     }
 
-    const llChange = Math.abs(candidateLL - state.ll);
-    const relLLChange = llChange / Math.max(1, Math.abs(state.ll));
+    const llDiff = Math.abs(nextEval.logLik - evalCur.logLik);
+    const relLLDiff = llDiff / (Math.abs(nextEval.logLik) + 1);
     let maxStep = 0;
-    for (let j = 0; j < P; j++) {
-      const st = Math.abs(candidateBeta[j] - betaStd[j]);
+    let maxAbsGamma = 0;
+    for (let p = 0; p < P; p++) {
+      const st = Math.abs(nextGamma[p] - gamma[p]);
       if (st > maxStep) maxStep = st;
-      betaStd[j] = candidateBeta[j];
+      const ag = Math.abs(nextGamma[p]);
+      if (ag > maxAbsGamma) maxAbsGamma = ag;
     }
 
-    state = computeLikelihoodGradInfo(dataset, design.Z, K, betaStd, true);
-    const nextMaxGrad = state.grad.reduce((mx, v) => Math.max(mx, Math.abs(v)), 0);
+    gamma = nextGamma;
+    evalCur = nextEval;
 
-    iterHistory.push({
-      iter,
-      neg2LL: -2 * state.ll,
-      ll: state.ll,
-      maxStep,
-      maxGrad: nextMaxGrad,
-      lambda: lastLambdaUsed
-    });
+    if (recordHistory) {
+      history.push({
+        iteration: iter,
+        logLik: evalCur.logLik,
+        neg2LL: -2 * evalCur.logLik,
+        maxStep,
+        maxGrad,
+        stepScale
+      });
+    }
 
-    // Relax damping smoothly on clean step
-    lambda = alpha === 1.0 ? (tryLambda > 1e-9 ? tryLambda * 0.1 : 0) : tryLambda;
+    // Separation guard: scaled parameter diverging past 30 while LL flattens
+    if (maxAbsGamma > 30 && relLLDiff < 1e-8) {
+      separationDetected = true;
+      converged = false;
+      break;
+    }
 
-    // Convergence criterion (strict Newton-Raphson)
-    if (
-      (maxStep < tol && nextMaxGrad / Math.max(1, dataset.sumWeights) < 1e-7) ||
-      (relLLChange < 1e-12 && maxStep < 1e-7) ||
-      (nextMaxGrad / Math.max(1, dataset.sumWeights) < 1e-10 && maxStep < 1e-6)
-    ) {
+    if ((relLLDiff < tolLL && maxStep < tolParam) || maxStep < 1e-11) {
       converged = true;
       break;
     }
   }
 
-  // Final covariance bread in standardized space
-  let covStdBase = safeInvert(state.info, false);
-  if (!covStdBase) {
-    singularityWarning = true;
-    covStdBase = safeInvert(state.info, true);
+  // Final Fisher Information on scaled Z, then invert on well-conditioned matrix
+  const finalScaled = computeGradAndFisher(Z, yIdx, weights, evalCur.probs, M, K);
+  let invFisherZ = invertMatrix(finalScaled.fisher);
+
+  if (!invFisherZ || invFisherZ.some((row) => row.some((v) => !Number.isFinite(v)))) {
+    singularHessian = true;
+    // Regularized pseudo-inverse fallback so diagnostics don't crash
+    const regH = finalScaled.fisher.map((row, r) => {
+      const copy = row.slice();
+      copy[r] += 1e-9 * Math.max(1, Math.abs(row[r]));
+      return copy;
+    });
+    invFisherZ = invertMatrix(regH) || zeros(P, P);
   }
 
-  const betaOrig = transformBetaStdToOrig(betaStd, design.T0, M, K);
-
-  // Detect complete / quasi-complete separation (Hauck-Donner / extreme standardized coefs & SEs)
-  let maxAbsBetaStd = 0;
-  let maxStdErrStd = 0;
-  for (let j = 0; j < P; j++) {
-    if (Math.abs(betaStd[j]) > maxAbsBetaStd) maxAbsBetaStd = Math.abs(betaStd[j]);
-    if (covStdBase && covStdBase[j][j] >= 0) {
-      const se = Math.sqrt(covStdBase[j][j]);
-      if (se > maxStdErrStd) maxStdErrStd = se;
+  // Back-transform beta, Fisher Info, and Inverse Fisher Info to original X scale
+  const beta = new Array(P);
+  const invScaleVec = new Float64Array(P);
+  const scaleVec = new Float64Array(P);
+  for (let m = 0; m < M; m++) {
+    for (let k = 0; k < K; k++) {
+      const idx = m * K + k;
+      scaleVec[idx] = scales[k];
+      invScaleVec[idx] = 1 / scales[k];
+      beta[idx] = gamma[idx] * invScaleVec[idx];
     }
   }
 
-  let separationWarning = false;
-  if (
-    (maxAbsBetaStd > 18 && maxStdErrStd > 25) ||
-    maxStdErrStd > 100 ||
-    lastLambdaUsed > 1e-4
-  ) {
-    separationWarning = true;
-  }
-
-  // Check for near-perfect class probabilities across all rows
-  if (!separationWarning) {
-    let extremeCount = 0;
-    for (let i = 0; i < dataset.n; i++) {
-      const py = state.probs[i][dataset.yIdx[i]];
-      if (py > 0.999999) extremeCount++;
-    }
-    if (extremeCount >= dataset.n - 1 && maxAbsBetaStd > 12) {
-      separationWarning = true;
+  const fisher = zeros(P, P);
+  const invFisher = zeros(P, P);
+  for (let r = 0; r < P; r++) {
+    for (let c = 0; c < P; c++) {
+      fisher[r][c] = finalScaled.fisher[r][c] * scaleVec[r] * scaleVec[c];
+      invFisher[r][c] = invFisherZ[r][c] * invScaleVec[r] * invScaleVec[c];
     }
   }
 
-  let convergenceMessage = converged
-    ? `Converged in ${iter} iteration(s).`
-    : `Maximum iterations (${maxIter}) reached without full convergence.`;
-  if (separationWarning) {
-    convergenceMessage +=
-      " Warning: Complete or quasi-complete separation suspected; parameter estimates and standard errors may be unstable.";
-  } else if (singularityWarning) {
-    convergenceMessage +=
-      " Warning: Information matrix is near-singular; generalized ridge stabilization was applied.";
+  // Post-fit quasi-complete separation check via explosive scaled SEs
+  if (!separationDetected) {
+    for (let p = 0; p < P; p++) {
+      const seZ = invFisherZ[p][p] > 0 ? Math.sqrt(invFisherZ[p][p]) : Infinity;
+      if (Math.abs(gamma[p]) > 18 && seZ > 50) {
+        separationDetected = true;
+        break;
+      }
+    }
   }
 
   return {
-    betaStd,
-    betaOrig,
-    ll: state.ll,
-    neg2LL: -2 * state.ll,
-    probs: state.probs,
-    grad: state.grad,
-    infoStd: state.info,
-    covStdBase,
-    df: P,
-    nParams: P,
-    iterations: iter,
-    iterHistory,
     converged,
-    separationWarning,
-    singularityWarning,
-    convergenceMessage
+    iterations: iter > maxIter ? maxIter : iter,
+    separationDetected,
+    singularHessian,
+    logLik: evalCur.logLik,
+    neg2LL: -2 * evalCur.logLik,
+    beta,
+    fisher,
+    invFisher,
+    probs: evalCur.probs,
+    P,
+    K,
+    M,
+    history
   };
 }
 
-/* =========================================================================
-   6. OBSERVATION SCORES & VCE ENGINE (FWEIGHT / PWEIGHT / DISPERSION / CLUSTER)
-   ========================================================================= */
-
 /**
- * Compute observation-level score vectors u_i = (y_{i,-r} - p_{i,-r}) x x_i.
- * Returns array of length n, each an array of length P = M * K.
- * If weighted=true, multiplies each row by w_i (exact score contribution for SUEST IIA).
+ * Computes exact Null Model log-likelihood (Intercept-Only when includeIntercept=true;
+ * Equal-Probability 1/J when includeIntercept=false, matching SPSS NOMREG).
  */
-export function computeObservationScores(dataset, design, fit, { useStandardized = false, multiplyWeight = true } = {}) {
-  const n = dataset.n;
-  const K = design.K;
-  const M = dataset.M;
-  const P = M * K;
-  const Xmat = useStandardized ? design.Z : design.X;
-  const nonRef = dataset.nonRefIndices;
-  const yIdx = dataset.yIdx;
-  const weights = dataset.weights;
-  const probs = fit.probs;
-
-  const scores = makeZeros(n, P);
-  for (let i = 0; i < n; i++) {
-    const xi = Xmat[i];
-    const wi = multiplyWeight ? weights[i] : 1;
-    const yi = yIdx[i];
-    const pi = probs[i];
-    const si = scores[i];
-    for (let m = 0; m < M; m++) {
-      const catIdx = nonRef[m];
-      const wr = wi * ((yi === catIdx ? 1 : 0) - pi[catIdx]);
-      const off = m * K;
-      for (let k = 0; k < K; k++) {
-        si[off + k] = wr * xi[k];
-      }
+export function computeNullModel(dataset, includeIntercept = true) {
+  const { J, M, sumWeights, allCategoriesOrdered } = dataset;
+  if (!includeIntercept) {
+    const ll0 = -sumWeights * Math.log(J);
+    return {
+      logLik: ll0,
+      neg2LL: -2 * ll0,
+      df: 0
+    };
+  }
+  let ll0 = 0;
+  for (let j = 0; j < J; j++) {
+    const wc = allCategoriesOrdered[j].weightedCount;
+    if (wc > 0) {
+      ll0 += wc * Math.log(wc / sumWeights);
     }
   }
-  return scores;
+  return {
+    logLik: ll0,
+    neg2LL: -2 * ll0,
+    df: M
+  };
 }
 
-function computeCovariatePatternTotals(dataset, probs) {
-  // Compact Pearson & Deviance GoF helper exclusively for Dispersion Scale calculation
-  const n = dataset.n;
-  const J = dataset.J;
-  const map = new Map();
-  const yIdx = dataset.yIdx;
-  const weights = dataset.weights;
-
-  for (let i = 0; i < n; i++) {
-    const parts = [];
-    for (let f = 0; f < dataset.factors.length; f++) {
-      parts.push(dataset.factorIdx[dataset.factors[f]][i]);
-    }
-    for (let c = 0; c < dataset.covariates.length; c++) {
-      parts.push(dataset.covarVals[dataset.covariates[c]][i]);
-    }
-    const key = parts.join("|");
-    let rec = map.get(key);
-    if (!rec) {
-      rec = { obs: new Array(J).fill(0), total: 0, probs: probs[i] };
-      map.set(key, rec);
-    }
-    rec.obs[yIdx[i]] += weights[i];
-    rec.total += weights[i];
-  }
-
-  let pearson = 0;
-  let deviance = 0;
-  for (const rec of map.values()) {
-    for (let j = 0; j < J; j++) {
-      const o = rec.obs[j];
-      const e = rec.total * rec.probs[j];
-      if (e > 0) {
-        const diff = o - e;
-        pearson += (diff * diff) / e;
-      }
-      if (o > 0 && e > 0) {
-        deviance += 2 * o * Math.log(o / e);
-      }
-    }
-  }
-  return { nPatterns: map.size, pearson, deviance };
-}
+// =============================================================================
+// 6. VARIANCE-COVARIANCE ESTIMATOR (CONVENTIONAL / DISPERSION / HC0 / HC1 / CLUSTER)
+// =============================================================================
 
 /**
- * Compute Variance-Covariance Matrix (original parameter scale) honoring:
- * - fweight vs pweight exact MLE sandwich formulas
- * - Cluster-robust SE with STATA MLE factor G / (G - 1)
- * - Dispersion scaling (none / deviance / pearson / fixed) on conventional unweighted/fweight models only
+ * Computes per-observation unweighted unit score vector u_i (length P = M*K)
+ * and builds exact VCE under fweight vs pweight, dispersion scaling, HC0, HC1, and Cluster.
  */
 export function computeMultinomialVce(dataset, design, fit, options = {}) {
-  const K = design.K;
-  const M = dataset.M;
-  const P = M * K;
-  const notes = [];
+  const {
+    vceType = 'conventional',        // 'conventional' | 'hc0' | 'hc1' | 'cluster'
+    dispersionScale = 'none',        // 'none' | 'deviance' | 'pearson' | 'fixed'
+    fixedScaleValue = 1.0,
+    gofDevianceRatio = null,         // D / df_gof (supplied if dispersionScale === 'deviance')
+    gofPearsonRatio = null           // X2 / df_gof (supplied if dispersionScale === 'pearson')
+  } = options;
 
-  if (P === 0 || !fit.covStdBase) {
+  const { nObs, sumWeights, yIdx, weights, clusters, clusterCount, weightType, M } = dataset;
+  const { X, K } = design;
+  const P = fit.P;
+  const B = fit.invFisher;
+
+  const notices = [];
+  let effectiveVce = vceType;
+
+  // STATA parity: Sampling weights (pweight) require sandwich VCE (HC1 or Cluster)
+  if (weightType === 'pweight' && effectiveVce === 'conventional') {
+    effectiveVce = (clusters && clusterCount >= 2) ? 'cluster' : 'hc1';
+    notices.push('Sampling weights (pweight) automatically enforce Sandwich Robust/Cluster VCE (STATA mlogit parity).');
+  }
+
+  if (effectiveVce === 'cluster') {
+    if (!clusters || clusterCount < 2) {
+      throw new Error('Cluster-Robust SE requires a Cluster Variable with at least 2 unique clusters.');
+    }
+    if (clusterCount < 20) {
+      notices.push(`Only ${clusterCount} clusters detected; Cluster-Robust standard errors may be downward-biased when G < 20.`);
+    }
+  }
+
+  // Dispersion scale applies ONLY to conventional VCE (no double-correction with robust/cluster/pweight)
+  let phi = 1.0;
+  let dispersionApplied = false;
+  if (dispersionScale !== 'none') {
+    if (effectiveVce !== 'conventional' || weightType === 'pweight') {
+      notices.push('Dispersion scale parameter is ignored because Sandwich Robust/Cluster VCE or sampling weights are active.');
+    } else if (dispersionScale === 'fixed') {
+      phi = Math.max(1e-8, Number(fixedScaleValue) || 1.0);
+      dispersionApplied = true;
+    } else if (dispersionScale === 'deviance') {
+      if (Number.isFinite(gofDevianceRatio) && gofDevianceRatio > 0) {
+        phi = gofDevianceRatio;
+        dispersionApplied = true;
+      } else {
+        notices.push('Deviance dispersion scale could not be applied (Goodness-of-Fit df = 0); reverted to scale = 1.');
+      }
+    } else if (dispersionScale === 'pearson') {
+      if (Number.isFinite(gofPearsonRatio) && gofPearsonRatio > 0) {
+        phi = gofPearsonRatio;
+        dispersionApplied = true;
+      } else {
+        notices.push('Pearson dispersion scale could not be applied (Goodness-of-Fit df = 0); reverted to scale = 1.');
+      }
+    }
+  }
+
+  if (P === 0) {
     return {
-      covOrig: makeZeros(P, P),
-      covStd: makeZeros(P, P),
-      effectiveVce: "conventional",
-      dispersionScale: 1,
-      dispersionIgnored: false,
-      finiteSampleFactor: 1,
-      vceLabel: "Conventional (Fisher Information)",
-      notes
+      vce: [],
+      effectiveVce,
+      phi,
+      dispersionApplied,
+      isSandwich: effectiveVce !== 'conventional',
+      dofFactor: 1,
+      clusterCount: effectiveVce === 'cluster' ? clusterCount : 0,
+      notices
     };
   }
 
-  const reqVce = options.vceType || "conventional";
-  const dispMode = options.dispersionScale || "none";
-  const dispFixed = Number(options.dispersionFixedValue) || 1;
-  const hasCluster = Boolean(dataset.clusterIds && dataset.numClusters >= 2);
-  const isPWeight = dataset.weightVar && dataset.weightType === "pweight";
-
-  // Determine effective VCE
-  let effectiveVce = reqVce;
-  if (hasCluster) {
-    effectiveVce = "cluster";
-  } else if (reqVce === "cluster" && !hasCluster) {
-    notes.push("Cluster-robust SE selected without a valid cluster variable; reverted to Conventional SE.");
-    effectiveVce = isPWeight ? "hc1" : "conventional";
-  } else if (isPWeight && effectiveVce === "conventional") {
-    effectiveVce = "hc1";
-    notes.push(
-      "Sampling weights (pweight) automatically enable Robust Sandwich SE (HC1, factor n/(n-1)), matching STATA mlogit [pw=w]."
-    );
-  }
-
-  let dispersionScale = 1;
-  let dispersionIgnored = false;
-
-  if (effectiveVce === "conventional") {
-    if (dispMode !== "none") {
-      if (dispMode === "fixed") {
-        dispersionScale = dispFixed > 0 ? dispFixed : 1;
-        if (dispFixed <= 0) notes.push("Fixed dispersion value must be > 0; defaulted to 1.");
-      } else {
-        const gof = computeCovariatePatternTotals(dataset, fit.probs);
-        const dfGof = gof.nPatterns * (dataset.J - 1) - fit.nParams;
-        if (dfGof <= 0) {
-          dispersionScale = 1;
-          notes.push(`Dispersion scale (${dispMode}) ignored because goodness-of-fit df <= 0.`);
-        } else {
-          const stat = dispMode === "deviance" ? gof.deviance : gof.pearson;
-          dispersionScale = stat > 0 ? stat / dfGof : 1;
-          notes.push(
-            `Covariance matrix scaled by ${dispMode} dispersion factor (${dispersionScale.toFixed(4)}, df = ${dfGof}).`
-          );
-        }
-      }
-    }
-
-    const covStd = makeZeros(P, P);
+  if (effectiveVce === 'conventional') {
+    const vce = zeros(P, P);
     for (let r = 0; r < P; r++) {
       for (let c = 0; c < P; c++) {
-        covStd[r][c] = fit.covStdBase[r][c] * dispersionScale;
+        vce[r][c] = B[r][c] * phi;
       }
     }
-    const covOrig = transformBlockCovStdToOrig(covStd, design.T0, M, K);
     return {
-      covOrig,
-      covStd,
-      effectiveVce: "conventional",
-      dispersionScale,
-      dispersionIgnored: false,
-      finiteSampleFactor: dispersionScale,
-      vceLabel:
-        dispersionScale !== 1
-          ? `Dispersion-Scaled (${dispMode}, φ = ${dispersionScale.toFixed(3)})`
-          : "Conventional (Expected Fisher Information)",
-      notes
+      vce,
+      effectiveVce,
+      phi,
+      dispersionApplied,
+      isSandwich: false,
+      dofFactor: 1,
+      clusterCount: 0,
+      notices
     };
   }
 
-  // Sandwich VCE (hc0, hc1, cluster)
-  if (dispMode !== "none") {
-    dispersionIgnored = true;
-    notes.push(
-      `Dispersion scale (${dispMode}) was ignored because sandwich VCE (${effectiveVce.toUpperCase()}) already accounts for overdispersion.`
-    );
-  }
+  // Sandwich Meat matrix M_meat (P x P)
+  const meat = zeros(P, P);
+  let dofFactor = 1.0;
 
-  const bread = fit.covStdBase;
-  const meat = makeZeros(P, P);
-  const n = dataset.n;
-  const nonRef = dataset.nonRefIndices;
-  const yIdx = dataset.yIdx;
-  const weights = dataset.weights;
-  const probs = fit.probs;
-  const Z = design.Z;
-  let finiteSampleFactor = 1;
-  let vceLabel = "";
-
-  if (effectiveVce === "cluster") {
-    const G = dataset.numClusters;
-    const clusterIds = dataset.clusterIds;
-    const clusterSums = makeZeros(G, P);
-
-    for (let i = 0; i < n; i++) {
-      const g = clusterIds[i];
-      const cs = clusterSums[g];
+  if (effectiveVce === 'cluster') {
+    // Aggregate weighted scores S_g = sum_{i in g} w_i * u_i (exact for both fweight and pweight)
+    const clusterScores = new Map();
+    for (let i = 0; i < nObs; i++) {
+      const ck = clusters[i];
+      let sg = clusterScores.get(ck);
+      if (!sg) {
+        sg = new Float64Array(P);
+        clusterScores.set(ck, sg);
+      }
+      const xi = X[i];
       const wi = weights[i];
-      const zi = Z[i];
+      const pi = fit.probs[i];
       const yi = yIdx[i];
-      const pi = probs[i];
       for (let m = 0; m < M; m++) {
-        const catIdx = nonRef[m];
-        const wr = wi * ((yi === catIdx ? 1 : 0) - pi[catIdx]);
+        const resid = wi * ((yi === m ? 1 : 0) - pi[m]);
         const off = m * K;
         for (let k = 0; k < K; k++) {
-          cs[off + k] += wr * zi[k];
+          sg[off + k] += resid * xi[k];
         }
       }
     }
 
-    for (let g = 0; g < G; g++) {
-      const cs = clusterSums[g];
+    for (const sg of clusterScores.values()) {
       for (let r = 0; r < P; r++) {
-        const sr = cs[r];
+        const sr = sg[r];
         if (sr === 0) continue;
-        const mr = meat[r];
+        const rowM = meat[r];
         for (let c = r; c < P; c++) {
-          mr[c] += sr * cs[c];
+          rowM[c] += sr * sg[c];
         }
       }
     }
-    finiteSampleFactor = G > 1 ? G / (G - 1) : 1;
-    vceLabel = `Cluster-Robust (${dataset.clusterVar}, G = ${G}, factor = G/(G-1))`;
+    // STATA MLE Cluster finite-sample adjustment: G / (G - 1)
+    const G = clusterScores.size;
+    dofFactor = G > 1 ? G / (G - 1) : 1;
   } else {
-    // HC0 or HC1: exact differentiation between fweight (sum w_i u_i u_i') and pweight (sum w_i^2 u_i u_i')
-    const ui = new Array(P);
-    for (let i = 0; i < n; i++) {
+    // HC0 or HC1 (Huber-White Robust)
+    const isPWeight = weightType === 'pweight';
+    const u = new Float64Array(P);
+
+    for (let i = 0; i < nObs; i++) {
+      const xi = X[i];
       const wi = weights[i];
-      const zi = Z[i];
+      const pi = fit.probs[i];
       const yi = yIdx[i];
-      const pi = probs[i];
-      const weightMult = isPWeight ? wi * wi : wi;
+
+      // fweight: sum(w_i * u_i * u_i^T); pweight: sum(w_i^2 * u_i * u_i^T)
+      const mult = isPWeight ? (wi * wi) : wi;
+
       for (let m = 0; m < M; m++) {
-        const catIdx = nonRef[m];
-        const resid = (yi === catIdx ? 1 : 0) - pi[catIdx];
+        const resid = (yi === m ? 1 : 0) - pi[m];
         const off = m * K;
         for (let k = 0; k < K; k++) {
-          ui[off + k] = resid * zi[k];
+          u[off + k] = resid * xi[k];
         }
       }
+
       for (let r = 0; r < P; r++) {
-        const wr = weightMult * ui[r];
-        if (wr === 0) continue;
-        const mr = meat[r];
+        const ur = mult * u[r];
+        if (ur === 0) continue;
+        const rowM = meat[r];
         for (let c = r; c < P; c++) {
-          mr[c] += wr * ui[c];
+          rowM[c] += ur * u[c];
         }
       }
     }
 
-    if (effectiveVce === "hc1") {
-      if (isPWeight) {
-        finiteSampleFactor = n > 1 ? n / (n - 1) : 1;
-        vceLabel = "Robust Sandwich HC1 (pweight, factor = n/(n-1))";
-      } else {
-        const W = dataset.sumWeights;
-        finiteSampleFactor = W > 1 ? W / (W - 1) : 1;
-        vceLabel = dataset.weightVar
-          ? "Robust Sandwich HC1 (fweight, factor = W/(W-1))"
-          : "Robust Sandwich HC1 (factor = n/(n-1))";
-      }
+    if (effectiveVce === 'hc1') {
+      // STATA mlogit vce(robust) MLE adjustment: N / (N - 1)
+      // For fweight: sumWeights / (sumWeights - 1); for unweighted or pweight: nObs / (nObs - 1)
+      const denomN = isPWeight ? nObs : sumWeights;
+      dofFactor = denomN > 1 ? denomN / (denomN - 1) : 1;
     } else {
-      finiteSampleFactor = 1;
-      vceLabel = isPWeight
-        ? "Robust Sandwich HC0 (Huber-White, pweight)"
-        : "Robust Sandwich HC0 (Huber-White)";
+      dofFactor = 1.0; // HC0 asymptotic
     }
   }
 
-  // Symmetrize meat & apply finite-sample correction
+  // Symmetrize meat
   for (let r = 0; r < P; r++) {
-    meat[r][r] *= finiteSampleFactor;
-    for (let c = r + 1; c < P; c++) {
-      const val = meat[r][c] * finiteSampleFactor;
-      meat[r][c] = val;
-      meat[c][r] = val;
+    for (let c = 0; c < r; c++) {
+      meat[r][c] = meat[c][r];
     }
   }
 
-  const covStd = symmetrizeMat(matMul(matMul(bread, meat), bread));
-  const covOrig = transformBlockCovStdToOrig(covStd, design.T0, M, K);
+  // V = dofFactor * B * meat * B
+  const BM = matMul(B, meat);
+  const BMB = matMul(BM, B);
+  const vce = zeros(P, P);
+  for (let r = 0; r < P; r++) {
+    for (let c = 0; c < P; c++) {
+      vce[r][c] = 0.5 * dofFactor * (BMB[r][c] + BMB[c][r]);
+    }
+  }
 
   return {
-    covOrig,
-    covStd,
+    vce,
     effectiveVce,
-    dispersionScale: 1,
-    dispersionIgnored,
-    finiteSampleFactor,
-    vceLabel,
-    notes
+    phi: 1.0,
+    dispersionApplied: false,
+    isSandwich: true,
+    dofFactor,
+    clusterCount: effectiveVce === 'cluster' ? clusterCount : 0,
+    notices
   };
 }
 
-/* =========================================================================
-   7. GLOBAL TESTS, PSEUDO R-SQUARE, AIC/BIC, LOG-LOSS
-   ========================================================================= */
+// =============================================================================
+// 7. STEPWISE 1-BLOCK ENGINE (IBM SPSS NOMREG PARITY)
+// =============================================================================
 
-function computeRaoScoreTest(dataset, designNull, designCand, probsNull, infoNullInv = null) {
-  // Exact Schur-complement Rao Score test for adding non-redundant cols of designCand to designNull
-  const n = dataset.n;
-  const M = dataset.M;
-  const K0 = designNull.K;
-  const K1 = designCand.K;
-  const P0 = M * K0;
-  const P1 = M * K1;
-  const nonRef = dataset.nonRefIndices;
-  const yIdx = dataset.yIdx;
-  const weights = dataset.weights;
-
-  if (K1 === 0) return { stat: 0, df: 0, p: null };
-
-  // Orthogonalize candidate columns against null columns to isolate independent additions
-  const combined = makeZeros(n, K0 + K1);
-  for (let i = 0; i < n; i++) {
-    for (let k = 0; k < K0; k++) combined[i][k] = designNull.Z[i][k];
-    for (let k = 0; k < K1; k++) combined[i][K0 + k] = designCand.Z[i][k];
+function isStrictSubset(subArr, superArr) {
+  if (subArr.length >= superArr.length) return false;
+  const superSet = new Set(superArr);
+  for (let i = 0; i < subArr.length; i++) {
+    if (!superSet.has(subArr[i])) return false;
   }
-  const { keptIndices } = detectCollinearColumns(combined, weights, designNull.interceptIndex, 1e-9);
-  const indepCandIdx = keptIndices.filter((idx) => idx >= K0).map((idx) => idx - K0);
-  if (indepCandIdx.length === 0) return { stat: 0, df: 0, p: null };
+  return true;
+}
 
-  const Qc = indepCandIdx.length;
-  const Pc = M * Qc;
-  const Uc = new Array(Pc).fill(0);
-  const Icc = makeZeros(Pc, Pc);
-  const Icm = makeZeros(Pc, P0);
-  const Imm = infoNullInv ? null : makeZeros(P0, P0);
+function sameStringSet(a, b) {
+  if (a.length !== b.length) return false;
+  const sb = new Set(b);
+  for (let i = 0; i < a.length; i++) {
+    if (!sb.has(a[i])) return false;
+  }
+  return true;
+}
 
-  for (let i = 0; i < n; i++) {
+/**
+ * Evaluates whether termA is hierarchically contained in (a prerequisite of) termB
+ * according to the 3 IBM SPSS NOMREG hierarchical constraint rules.
+ */
+export function isHierarchicallyContained(termA, termB, hierarchyMode = 'include_covariates') {
+  if (!termA || !termB || termA.id === termB.id) return false;
+  if (hierarchyMode === 'none') return false;
+
+  if (hierarchyMode === 'include_covariates') {
+    // SPSS SINGLE: all variables (factors + covariates) follow strict subset hierarchy
+    return isStrictSubset(termA.canonicalVars, termB.canonicalVars);
+  }
+
+  if (hierarchyMode === 'exclude_covariates') {
+    // SPSS SFACTOR: hierarchy applies only to pure factor terms; covariates unconstrained
+    if (termA.covVars.length > 0 || termB.covVars.length > 0) return false;
+    return isStrictSubset(termA.factorVars, termB.factorVars);
+  }
+
+  if (hierarchyMode === 'containment') {
+    // SPSS CONTAINMENT: identical covariate sets AND factor set of A is strict subset of B
+    return sameStringSet(termA.covVars, termB.covVars) &&
+           isStrictSubset(termA.factorVars, termB.factorVars);
+  }
+
+  return false;
+}
+
+/**
+ * Exact Rao Score Test for adding a candidate term to the current fitted model without refitting.
+ * Score Chi2 = g_c^T * (I_cc - I_cm * I_mm^-1 * I_mc)^-1 * g_c
+ */
+function computeScoreEntryTest(dataset, currentDesign, currentFit, candidateTerm) {
+  const { nObs, yIdx, weights, M } = dataset;
+  const { X: Xm, K: Km, activeColSpecs: curSpecs } = currentDesign;
+
+  const candRawCols = buildTermColumns(dataset, candidateTerm);
+  if (candRawCols.length === 0) return { stat: 0, df: 0, pValue: 1 };
+
+  // Project candidate columns orthogonal to current Xm to drop any collinear columns
+  const combinedSpecs = curSpecs.concat(candRawCols);
+  const { activeIndices } = detectAliasedColumns(combinedSpecs, weights);
+  const newCandLocalIndices = activeIndices.filter((idx) => idx >= Km);
+  const Kc = newCandLocalIndices.length;
+  if (Kc === 0) return { stat: 0, df: 0, pValue: 1 };
+
+  const Xc = new Array(nObs);
+  for (let i = 0; i < nObs; i++) {
+    const row = new Float64Array(Kc);
+    for (let c = 0; c < Kc; c++) {
+      row[c] = combinedSpecs[newCandLocalIndices[c]].values[i];
+    }
+    Xc[i] = row;
+  }
+
+  const Pm = M * Km;
+  const Pc = M * Kc;
+  const gc = new Array(Pc).fill(0);
+  const Icc = zeros(Pc, Pc);
+  const Imc = zeros(Pm, Pc);
+
+  for (let i = 0; i < nObs; i++) {
+    const xm = Xm[i];
+    const xc = Xc[i];
     const wi = weights[i];
+    const pi = currentFit.probs[i];
     const yi = yIdx[i];
-    const pi = probsNull[i];
-    const zm = designNull.Z[i];
-    const zc = indepCandIdx.map((idx) => designCand.Z[i][idx]);
 
+    // Candidate gradient g_c
     for (let m = 0; m < M; m++) {
-      const catIdx = nonRef[m];
-      const wr = wi * ((yi === catIdx ? 1 : 0) - pi[catIdx]);
-      const offC = m * Qc;
-      for (let k = 0; k < Qc; k++) Uc[offC + k] += wr * zc[k];
+      const diff = wi * ((yi === m ? 1 : 0) - pi[m]);
+      const offC = m * Kc;
+      for (let c = 0; c < Kc; c++) gc[offC + c] += diff * xc[c];
     }
 
+    // Blocks I_cc and I_mc
     for (let m = 0; m < M; m++) {
-      const pm = pi[nonRef[m]];
-      const mOffC = m * Qc;
-      const mOff0 = m * K0;
-      for (let l = m; l < M; l++) {
-        const pl = pi[nonRef[l]];
-        const wML = wi * (m === l ? pm * (1 - pm) : -pm * pl);
-        const lOffC = l * Qc;
-        const lOff0 = l * K0;
+      const pm = pi[m];
+      const offCm = m * Kc;
+      const offMm = m * Km;
 
-        for (let k = 0; k < Qc; k++) {
-          const wzk = wML * zc[k];
-          const rowC = Icc[mOffC + k];
-          const qStart = m === l ? k : 0;
-          for (let q = qStart; q < Qc; q++) rowC[lOffC + q] += wzk * zc[q];
+      for (let q = 0; q < M; q++) {
+        const wmq = wi * (m === q ? pm * (1 - pm) : -pm * pi[q]);
+        const offCq = q * Kc;
 
-          if (P0 > 0) {
-            const rowM = Icm[mOffC + k];
-            for (let q = 0; q < K0; q++) rowM[lOff0 + q] += wzk * zm[q];
-            if (l !== m) {
-              for (let k2 = 0; k2 < Qc; k2++) {
-                const wzk2 = wML * zc[k2];
-                for (let q = 0; q < K0; q++) Icm[lOffC + k2][mOff0 + q] += wzk2 * zm[q];
-              }
+        // I_cc (m, q)
+        if (q >= m) {
+          for (let r = 0; r < Kc; r++) {
+            const xr = wmq * xc[r];
+            const rowIcc = Icc[offCm + r];
+            for (let c = (q === m ? r : 0); c < Kc; c++) {
+              rowIcc[offCq + c] += xr * xc[c];
             }
           }
         }
 
-        if (Imm && P0 > 0) {
-          for (let k = 0; k < K0; k++) {
-            const wzk = wML * zm[k];
-            const qStart = m === l ? k : 0;
-            for (let q = qStart; q < K0; q++) Imm[mOff0 + k][lOff0 + q] += wzk * zm[q];
+        // I_mc (m, q)
+        for (let r = 0; r < Km; r++) {
+          const xr = wmq * xm[r];
+          const rowImc = Imc[offMm + r];
+          for (let c = 0; c < Kc; c++) {
+            rowImc[offCq + c] += xr * xc[c];
           }
         }
       }
     }
   }
 
+  // Symmetrize Icc
   for (let r = 0; r < Pc; r++) {
-    for (let c = r + 1; c < Pc; c++) Icc[c][r] = Icc[r][c];
+    for (let c = 0; c < r; c++) Icc[r][c] = Icc[c][r];
   }
 
-  let schur = Icc;
-  if (P0 > 0) {
-    let invImm = infoNullInv;
-    if (!invImm) {
-      for (let r = 0; r < P0; r++) {
-        for (let c = r + 1; c < P0; c++) Imm[c][r] = Imm[r][c];
+  // Schur complement S_cc = I_cc - I_cm * invFisher_m * I_mc
+  let Scc = Icc;
+  if (Pm > 0) {
+    const Icm = transpose(Imc);
+    const invIm_Imc = matMul(currentFit.invFisher, Imc);
+    const corr = matMul(Icm, invIm_Imc);
+    Scc = zeros(Pc, Pc);
+    for (let r = 0; r < Pc; r++) {
+      for (let c = 0; c < Pc; c++) {
+        Scc[r][c] = Icc[r][c] - corr[r][c];
       }
-      invImm = safeInvert(Imm, true);
-    }
-    if (invImm) {
-      const IcmInv = matMul(Icm, invImm);
-      const corr = matMul(IcmInv, transpose(Icm));
-      schur = makeZeros(Pc, Pc);
-      for (let r = 0; r < Pc; r++) {
-        for (let c = 0; c < Pc; c++) schur[r][c] = Icc[r][c] - corr[r][c];
-      }
-      schur = symmetrizeMat(schur);
     }
   }
 
-  const res = waldQuadraticForm(Uc, schur);
+  const sol = solveLinear(Scc, gc);
+  if (!sol || sol.some((v) => !Number.isFinite(v))) {
+    return { stat: 0, df: Pc, pValue: 1 };
+  }
+  const stat = Math.max(0, dot(gc, sol));
+  const pValue = chiSquarePValue(stat, Pc);
+  return { stat, df: Pc, pValue };
+}
+
+/**
+ * Computes multiparameter Wald test for removing a term from the current model.
+ */
+function computeWaldTermTest(design, fit, vce, termId) {
+  const { activeColSpecs, K } = design;
+  const { M, beta } = fit;
+  const colIndices = [];
+  for (let k = 0; k < K; k++) {
+    if (activeColSpecs[k].termId === termId) colIndices.push(k);
+  }
+  if (colIndices.length === 0) return { stat: 0, df: 0, pValue: 1 };
+
+  const paramIndices = [];
+  for (let m = 0; m < M; m++) {
+    for (let i = 0; i < colIndices.length; i++) {
+      paramIndices.push(m * K + colIndices[i]);
+    }
+  }
+  const df = paramIndices.length;
+  const bSub = paramIndices.map((idx) => beta[idx]);
+  const vSub = zeros(df, df);
+  for (let r = 0; r < df; r++) {
+    for (let c = 0; c < df; c++) {
+      vSub[r][c] = vce[paramIndices[r]][paramIndices[c]];
+    }
+  }
+
+  const sol = solveLinear(vSub, bSub);
+  if (!sol || sol.some((v) => !Number.isFinite(v))) {
+    return { stat: 0, df, pValue: 1 };
+  }
+  const stat = Math.max(0, dot(bSub, sol));
+  const pValue = chiSquarePValue(stat, df);
+  return { stat, df, pValue };
+}
+
+/**
+ * Runs 1-Block SPSS NOMREG Stepwise selection (Forced Entry + Stepwise Terms).
+ */
+export function runStepwiseSelection(dataset, forcedTerms, stepwiseTerms, options = {}) {
+  const {
+    includeIntercept = true,
+    method = 'forward_entry', // 'forward_entry' | 'backward_elimination' | 'forward_stepwise' | 'backward_stepwise'
+    entryTest = 'lr',         // 'lr' | 'score'
+    removalTest = 'lr',       // 'lr' | 'wald'
+    pin = 0.05,
+    pout = 0.10,
+    hierarchyMode = 'include_covariates',
+    minSteppedEffects = 0,
+    maxSteppedEffects = null,
+    vceOptions = {}
+  } = options;
+
+  // Deduplicate stepwise terms against forced terms
+  const forcedIds = new Set(forcedTerms.map((t) => t.id));
+  const candidatePool = stepwiseTerms.filter((t) => !forcedIds.has(t.id));
+  const allPool = forcedTerms.concat(candidatePool);
+
+  if (candidatePool.length === 0) {
+    const design = assembleDesignMatrix(dataset, forcedTerms, includeIntercept);
+    const fit = fitMultinomialModel(dataset, design, { recordHistory: true });
+    return {
+      finalTerms: forcedTerms.slice(),
+      finalDesign: design,
+      finalFit: fit,
+      steps: [],
+      stepwiseActive: false
+    };
+  }
+
+  const isBackwardStart = method === 'backward_elimination' || method === 'backward_stepwise';
+  const allowEntry = method === 'forward_entry' || method === 'forward_stepwise' || method === 'backward_stepwise';
+  const allowRemoval = method === 'backward_elimination' || method === 'forward_stepwise' || method === 'backward_stepwise';
+
+  let currentStepTerms = isBackwardStart ? candidatePool.slice() : [];
+  let currentTerms = forcedTerms.concat(currentStepTerms);
+  let currentDesign = assembleDesignMatrix(dataset, currentTerms, includeIntercept);
+  let currentFit = fitMultinomialModel(dataset, currentDesign);
+
+  const steps = [];
+  const step0Label = isBackwardStart
+    ? 'Full Model (Forced + All Stepwise Terms)'
+    : (forcedTerms.length > 0 ? 'Initial Model (Forced Entry Terms)' : (includeIntercept ? 'Intercept Only' : 'Empty Model'));
+
+  steps.push({
+    step: 0,
+    action: 'Initial',
+    effect: step0Label,
+    neg2LL: currentFit.neg2LL,
+    chiSq: null,
+    df: null,
+    pValue: null,
+    testUsed: '—',
+    nTerms: currentTerms.length
+  });
+
+  const visited = new Set();
+  const stateSig = (terms) => terms.map((t) => t.id).sort().join('|');
+  visited.add(stateSig(currentTerms));
+
+  const maxSteps = Math.max(20, candidatePool.length * 4 + 10);
+  const maxStepLimit = (maxSteppedEffects !== null && maxSteppedEffects !== undefined && maxSteppedEffects > 0)
+    ? maxSteppedEffects
+    : candidatePool.length;
+  const minStepLimit = Math.max(0, Number(minSteppedEffects) || 0);
+
+  let stepNum = 0;
+
+  function canEnter(cand, inModelTerms) {
+    if (currentStepTerms.length >= maxStepLimit) return false;
+    const inIds = new Set(inModelTerms.map((t) => t.id));
+    for (let i = 0; i < allPool.length; i++) {
+      const other = allPool[i];
+      if (isHierarchicallyContained(other, cand, hierarchyMode) && !inIds.has(other.id)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  function canRemove(term, inModelTerms) {
+    if (currentStepTerms.length <= minStepLimit) return false;
+    for (let i = 0; i < inModelTerms.length; i++) {
+      const other = inModelTerms[i];
+      if (isHierarchicallyContained(term, other, hierarchyMode)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  function attemptEntry() {
+    const inIds = new Set(currentTerms.map((t) => t.id));
+    const eligible = candidatePool.filter((c) => !inIds.has(c.id) && canEnter(c, currentTerms));
+    if (eligible.length === 0) return false;
+
+    let best = null;
+    for (let i = 0; i < eligible.length; i++) {
+      const cand = eligible[i];
+      const nextTerms = currentTerms.concat([cand]);
+      if (visited.has(stateSig(nextTerms))) continue;
+
+      let stat = 0;
+      let df = 0;
+      let pValue = 1;
+      let candDesign = null;
+      let candFit = null;
+
+      if (entryTest === 'score') {
+        const sc = computeScoreEntryTest(dataset, currentDesign, currentFit, cand);
+        stat = sc.stat;
+        df = sc.df;
+        pValue = sc.pValue;
+      } else {
+        candDesign = assembleDesignMatrix(dataset, nextTerms, includeIntercept);
+        df = candDesign.K * dataset.M - currentFit.P;
+        if (df <= 0) continue;
+        candFit = fitMultinomialModel(dataset, candDesign);
+        stat = Math.max(0, 2 * (candFit.logLik - currentFit.logLik));
+        pValue = chiSquarePValue(stat, df);
+      }
+
+      if (df > 0 && Number.isFinite(pValue)) {
+        if (!best || pValue < best.pValue - 1e-12 || (Math.abs(pValue - best.pValue) <= 1e-12 && stat > best.stat)) {
+          best = { cand, nextTerms, stat, df, pValue, candDesign, candFit };
+        }
+      }
+    }
+
+    if (!best || best.pValue >= pin) return false;
+
+    // Commit entry (if score test was used, fit the accepted model now)
+    const finalDesign = best.candDesign || assembleDesignMatrix(dataset, best.nextTerms, includeIntercept);
+    const finalFit = best.candFit || fitMultinomialModel(dataset, finalDesign);
+
+    currentStepTerms.push(best.cand);
+    currentTerms = best.nextTerms;
+    currentDesign = finalDesign;
+    currentFit = finalFit;
+    visited.add(stateSig(currentTerms));
+    stepNum++;
+
+    steps.push({
+      step: stepNum,
+      action: 'Entered',
+      effect: best.cand.label,
+      neg2LL: currentFit.neg2LL,
+      chiSq: best.stat,
+      df: best.df,
+      pValue: best.pValue,
+      testUsed: entryTest === 'score' ? 'Score' : 'LR',
+      nTerms: currentTerms.length
+    });
+    return true;
+  }
+
+  function attemptRemoval() {
+    const eligible = currentStepTerms.filter((t) => canRemove(t, currentTerms));
+    if (eligible.length === 0) return false;
+
+    let currentVceObj = null;
+    if (removalTest === 'wald') {
+      currentVceObj = computeMultinomialVce(dataset, currentDesign, currentFit, vceOptions);
+    }
+
+    let worst = null;
+    for (let i = 0; i < eligible.length; i++) {
+      const term = eligible[i];
+      const nextStepTerms = currentStepTerms.filter((t) => t.id !== term.id);
+      const nextTerms = forcedTerms.concat(nextStepTerms);
+      if (visited.has(stateSig(nextTerms))) continue;
+
+      let stat = 0;
+      let df = 0;
+      let pValue = 0;
+      let redDesign = null;
+      let redFit = null;
+
+      if (removalTest === 'wald') {
+        const wt = computeWaldTermTest(currentDesign, currentFit, currentVceObj.vce, term.id);
+        stat = wt.stat;
+        df = wt.df;
+        pValue = wt.pValue;
+      } else {
+        redDesign = assembleDesignMatrix(dataset, nextTerms, includeIntercept);
+        df = currentFit.P - redDesign.K * dataset.M;
+        redFit = fitMultinomialModel(dataset, redDesign);
+        stat = Math.max(0, 2 * (currentFit.logLik - redFit.logLik));
+        pValue = df > 0 ? chiSquarePValue(stat, df) : 1;
+      }
+
+      if (Number.isFinite(pValue)) {
+        if (!worst || pValue > worst.pValue + 1e-12 || (Math.abs(pValue - worst.pValue) <= 1e-12 && stat < worst.stat)) {
+          worst = { term, nextStepTerms, nextTerms, stat, df, pValue, redDesign, redFit };
+        }
+      }
+    }
+
+    if (!worst || worst.pValue <= pout) return false;
+
+    // Commit removal
+    const finalDesign = worst.redDesign || assembleDesignMatrix(dataset, worst.nextTerms, includeIntercept);
+    const finalFit = worst.redFit || fitMultinomialModel(dataset, finalDesign);
+
+    currentStepTerms = worst.nextStepTerms;
+    currentTerms = worst.nextTerms;
+    currentDesign = finalDesign;
+    currentFit = finalFit;
+    visited.add(stateSig(currentTerms));
+    stepNum++;
+
+    steps.push({
+      step: stepNum,
+      action: 'Removed',
+      effect: worst.term.label,
+      neg2LL: currentFit.neg2LL,
+      chiSq: worst.stat,
+      df: worst.df,
+      pValue: worst.pValue,
+      testUsed: removalTest === 'wald' ? 'Wald' : 'LR',
+      nTerms: currentTerms.length
+    });
+    return true;
+  }
+
+  for (let iter = 0; iter < maxSteps; iter++) {
+    let changed = false;
+
+    if (method === 'forward_entry') {
+      changed = attemptEntry();
+    } else if (method === 'backward_elimination') {
+      changed = attemptRemoval();
+    } else if (method === 'forward_stepwise') {
+      // Standard SPSS Forward Stepwise: try entering first; after entry, repeatedly remove non-significant terms
+      if (attemptEntry()) {
+        changed = true;
+        while (stepNum < maxSteps && attemptRemoval()) { /* prune */ }
+      } else if (allowRemoval && attemptRemoval()) {
+        changed = true;
+      }
+    } else if (method === 'backward_stepwise') {
+      // Standard SPSS Backward Stepwise: try removing first; after removal, try re-entering eligible terms
+      if (attemptRemoval()) {
+        changed = true;
+        while (stepNum < maxSteps && attemptEntry()) { /* re-enter */ }
+      } else if (allowEntry && attemptEntry()) {
+        changed = true;
+      }
+    }
+
+    if (!changed) break;
+  }
+
+  // Final refit with iteration history recorded on the selected model
+  const finalFitWithHist = fitMultinomialModel(dataset, currentDesign, {
+    recordHistory: true
+  });
+
   return {
-    stat: res.stat,
-    df: res.df,
-    p: safeChi2P(res.stat, res.df)
+    finalTerms: currentTerms,
+    finalDesign: currentDesign,
+    finalFit: finalFitWithHist,
+    steps,
+    stepwiseActive: true
   };
 }
 
-export function computeMultinomialFitMetrics(fitFull, fitNull, dataset, designFull, vceFull) {
-  const W = dataset.sumWeights;
-  const nEff = dataset.nEffective;
-  const P = fitFull.nParams;
-  const P0 = fitNull.nParams;
-  const dfMod = Math.max(0, P - P0);
+// =============================================================================
+// 8. GLOBAL TESTS (LR, SCORE, WALD), PSEUDO R2, & PARAMETER ESTIMATES
+// =============================================================================
 
-  const llFull = fitFull.ll;
-  const llNull = fitNull.ll;
-  const chiLR = Math.max(0, 2 * (llFull - llNull));
-  const pLR = safeChi2P(chiLR, dfMod);
+/**
+ * Computes Global Score Test (SAS PROC LOGISTIC: Testing Global Null Hypothesis BETA=0)
+ * and Global Wald Test (using active VCE — valid for Robust/Cluster/pweight).
+ */
+export function computeGlobalTests(dataset, design, fit, nullModel, vceObj) {
+  const { yIdx, weights, sumWeights, M, J, nonRefCategories, refCategory } = dataset;
+  const { X, K, includeIntercept, activeColSpecs } = design;
+  const P = fit.P;
+  const dfModel = Math.max(0, P - nullModel.df);
 
-  // Global Score Test (evaluated at null model)
-  let scoreTest = { stat: null, df: dfMod, p: null };
-  if (dfMod > 0) {
-    const nullDesign = {
-      Z: designFull.includeIntercept ? makeZeros(dataset.n, 1).map(() => [1]) : makeZeros(dataset.n, 0),
-      K: designFull.includeIntercept ? 1 : 0,
-      interceptIndex: designFull.includeIntercept ? 0 : -1
-    };
-    const slopeCols = [];
-    for (let k = 0; k < designFull.K; k++) {
-      if (k !== designFull.interceptIndex) slopeCols.push(k);
+  // 1. Global Likelihood Ratio Test
+  const lrChiSq = Math.max(0, 2 * (fit.logLik - nullModel.logLik));
+  const lrPValue = dfModel > 0 ? chiSquarePValue(lrChiSq, dfModel) : null;
+
+  // 2. Global Score Test at beta = beta_null (intercepts = log(W_m / W_ref), slopes = 0)
+  let scoreChiSq = null;
+  let scorePValue = null;
+  if (dfModel > 0 && K > 0) {
+    const betaNull = new Array(P).fill(0);
+    if (includeIntercept && activeColSpecs[0] && activeColSpecs[0].isIntercept) {
+      const refW = Math.max(refCategory.weightedCount, 1e-12);
+      for (let m = 0; m < M; m++) {
+        const mW = Math.max(nonRefCategories[m].weightedCount, 1e-12);
+        betaNull[m * K] = Math.log(mW / refW);
+      }
     }
-    const candDesign = {
-      Z: designFull.Z.map((row) => slopeCols.map((k) => row[k])),
-      K: slopeCols.length
-    };
-    scoreTest = computeRaoScoreTest(dataset, nullDesign, candDesign, fitNull.probs, null);
+    const evalNull = evaluateMultinomialLogLik(X, yIdx, weights, betaNull, M, K);
+    const { grad: g0, fisher: I0 } = computeGradAndFisher(X, yIdx, weights, evalNull.probs, M, K);
+    const sol = solveLinear(I0, g0);
+    if (sol && sol.every((v) => Number.isFinite(v))) {
+      scoreChiSq = Math.max(0, dot(g0, sol));
+      scorePValue = chiSquarePValue(scoreChiSq, dfModel);
+    }
   }
 
-  // Global Wald Test on all slope parameters using active VCE
-  const slopeParamIdx = [];
-  for (let m = 0; m < dataset.M; m++) {
-    const off = m * designFull.K;
-    for (let k = 0; k < designFull.K; k++) {
-      if (k !== designFull.interceptIndex) slopeParamIdx.push(off + k);
+  // 3. Global Wald Test on all non-intercept (slope) parameters using active VCE
+  let waldChiSq = null;
+  let waldPValue = null;
+  const slopeIndices = [];
+  for (let m = 0; m < M; m++) {
+    for (let k = 0; k < K; k++) {
+      if (!activeColSpecs[k].isIntercept) slopeIndices.push(m * K + k);
     }
   }
-  const slopeBeta = slopeParamIdx.map((idx) => fitFull.betaOrig[idx]);
-  const slopeCov = slopeParamIdx.map((r) => slopeParamIdx.map((c) => vceFull.covOrig[r][c]));
-  const waldRes = waldQuadraticForm(slopeBeta, slopeCov);
-  const waldTest = {
-    stat: waldRes.stat,
-    df: waldRes.df,
-    p: safeChi2P(waldRes.stat, waldRes.df)
-  };
+  const dfWald = slopeIndices.length;
+  if (dfWald > 0) {
+    const bS = slopeIndices.map((idx) => fit.beta[idx]);
+    const vS = zeros(dfWald, dfWald);
+    for (let r = 0; r < dfWald; r++) {
+      for (let c = 0; c < dfWald; c++) {
+        vS[r][c] = vceObj.vce[slopeIndices[r]][slopeIndices[c]];
+      }
+    }
+    const solW = solveLinear(vS, bS);
+    if (solW && solW.every((v) => Number.isFinite(v))) {
+      waldChiSq = Math.max(0, dot(bS, solW));
+      waldPValue = chiSquarePValue(waldChiSq, dfWald);
+    }
+  }
 
-  // Pseudo R-Square (scale-invariant via W)
-  const coxSnell = Math.min(1, Math.max(0, 1 - Math.exp((2 * (llNull - llFull)) / W)));
-  const r2Max = 1 - Math.exp((2 * llNull) / W);
-  const nagelkerke = r2Max > 0 ? Math.min(1, Math.max(0, coxSnell / r2Max)) : 0;
-  const mcFadden = llNull !== 0 ? 1 - llFull / llNull : 0;
-  const mcFaddenAdj = llNull !== 0 ? 1 - (llFull - P) / llNull : 0;
+  // 4. Pseudo R-Square & Information Criteria
+  const ll0 = nullModel.logLik;
+  const llFull = fit.logLik;
+  const coxSnell = 1 - Math.exp((2 * (ll0 - llFull)) / sumWeights);
+  const maxR2 = 1 - Math.exp((2 * ll0) / sumWeights);
+  const nagelkerke = maxR2 > 0 ? coxSnell / maxR2 : 0;
+  const mcFadden = ll0 !== 0 ? 1 - (llFull / ll0) : 0;
+  const mcFaddenAdj = ll0 !== 0 ? 1 - ((llFull - P) / ll0) : 0;
 
-  const aic = -2 * llFull + 2 * P;
-  const aicc = nEff > P + 1 ? aic + (2 * P * (P + 1)) / (nEff - P - 1) : null;
-  const bic = -2 * llFull + P * Math.log(Math.max(1, nEff));
-  const logLoss = -llFull / W;
+  const nIC = dataset.nEffective;
+  const aic = fit.neg2LL + 2 * P;
+  const aicc = (nIC > P + 1) ? aic + (2 * P * (P + 1)) / (nIC - P - 1) : null;
+  const bic = fit.neg2LL + P * Math.log(Math.max(1, nIC));
 
   return {
-    llNull,
-    llFull,
-    neg2LLNull: -2 * llNull,
-    neg2LLFull: -2 * llFull,
-    lrTest: { stat: chiLR, df: dfMod, p: pLR },
-    scoreTest,
-    waldTest,
+    nullNeg2LL: nullModel.neg2LL,
+    finalNeg2LL: fit.neg2LL,
+    nullLogLik: ll0,
+    finalLogLik: llFull,
+    dfModel,
+    lrChiSq,
+    lrPValue,
+    scoreChiSq,
+    scorePValue,
+    waldChiSq,
+    waldDf: dfWald,
+    waldPValue,
     pseudoR2: {
       coxSnell,
       nagelkerke,
       mcFadden,
       mcFaddenAdj
     },
-    aic,
-    aicc,
-    bic,
-    logLoss
+    ic: {
+      aic,
+      aicc,
+      bic,
+      nParams: P,
+      nIC
+    }
   };
 }
 
-/* =========================================================================
-   8. STEPWISE 1-BLOCK SELECTION (SPSS NOMREG PARITY)
-   ========================================================================= */
+/**
+ * Formats full Parameter Estimates table rows (including aliased/redundant parameters set to 0 as in SPSS).
+ */
+export function buildParameterEstimates(dataset, design, fit, vceObj, ciLevel = 95) {
+  const { nonRefCategories, M } = dataset;
+  const { allColSpecs, activeIndices, K } = design;
+  const alpha = 1 - ciLevel / 100;
+  const zCrit = normalQuantile(1 - alpha / 2);
 
-function stateKey(terms) {
-  return terms.map((t) => t.key).sort().join("||");
-}
-
-function getEligibleForEntry(currentTerms, allStepwiseTerms, hierarchyMode) {
-  const currentSet = new Set(currentTerms.map((t) => t.key));
-  const outsideStep = allStepwiseTerms.filter((t) => !currentSet.has(t.key));
-  return outsideStep.filter((cand) => {
-    // Every prerequisite in the stepwise pool must already be inside the model
-    for (const other of outsideStep) {
-      if (termContains(other, cand, hierarchyMode)) return false;
-    }
-    return true;
-  });
-}
-
-function getEligibleForRemoval(currentTerms, forcedKeySet, hierarchyMode) {
-  const steppedIn = currentTerms.filter((t) => !forcedKeySet.has(t.key));
-  return steppedIn.filter((cand) => {
-    // Cannot remove if any higher-order term currently in model depends on it
-    for (const other of currentTerms) {
-      if (termContains(cand, other, hierarchyMode)) return false;
-    }
-    return true;
-  });
-}
-
-function evaluateEntryCandidate(dataset, currentDesign, currentFit, currentTerms, candTerm, entryTest, fitOptions) {
-  if (entryTest === "score") {
-    const activeKeys = new Set(currentTerms.concat([candTerm]).map((t) => t.key));
-    const candMeta = cartesianExpandTerm(candTerm, dataset, activeKeys);
-    const Zc = makeZeros(dataset.n, candMeta.length);
-    for (let i = 0; i < dataset.n; i++) {
-      for (let k = 0; k < candMeta.length; k++) {
-        Zc[i][k] = evalColDescriptor(candMeta[k], i, dataset);
-      }
-    }
-    const sc = computeRaoScoreTest(
-      dataset,
-      currentDesign,
-      { Z: Zc, K: candMeta.length },
-      currentFit.probs,
-      currentFit.covStdBase
-    );
-    return { stat: sc.stat, df: sc.df, p: sc.p, testType: "Score", nextNeg2LL: null, nextDesign: null, nextFit: null };
+  // Map full column index -> active column index (-1 if aliased)
+  const fullToActive = new Map();
+  for (let a = 0; a < activeIndices.length; a++) {
+    fullToActive.set(activeIndices[a], a);
   }
 
-  // Likelihood Ratio (LR) exact refit
-  const nextTerms = currentTerms.concat([candTerm]);
-  const nextDesign = buildDesignMatrixForTerms(dataset, nextTerms, fitOptions);
-  const nextFit = fitMultinomialModel(dataset, nextDesign, fitOptions);
-  const dfDiff = Math.max(0, nextFit.nParams - currentFit.nParams);
-  if (dfDiff === 0) {
-    return { stat: 0, df: 0, p: 1, testType: "LR", nextNeg2LL: nextFit.neg2LL, nextDesign, nextFit };
-  }
-  const chi = Math.max(0, 2 * (nextFit.ll - currentFit.ll));
-  return {
-    stat: chi,
-    df: dfDiff,
-    p: safeChi2P(chi, dfDiff),
-    testType: "LR",
-    nextNeg2LL: nextFit.neg2LL,
-    nextDesign,
-    nextFit
-  };
-}
+  const rows = [];
+  const paramNames = [];
 
-function evaluateRemovalCandidate(dataset, currentDesign, currentFit, currentTerms, candTerm, removalTest, vceOptions, fitOptions) {
-  if (removalTest === "wald") {
-    const cols = currentDesign.termColRanges[candTerm.key] || [];
-    if (cols.length === 0) {
-      return { stat: 0, df: 0, p: 1, testType: "Wald", nextDesign: null, nextFit: null };
-    }
-    const vce = computeMultinomialVce(dataset, currentDesign, currentFit, vceOptions);
-    const paramIdx = [];
-    for (let m = 0; m < dataset.M; m++) {
-      const off = m * currentDesign.K;
-      for (const k of cols) paramIdx.push(off + k);
-    }
-    const subB = paramIdx.map((idx) => currentFit.betaOrig[idx]);
-    const subC = paramIdx.map((r) => paramIdx.map((c) => vce.covOrig[r][c]));
-    const w = waldQuadraticForm(subB, subC);
-    return {
-      stat: w.stat,
-      df: w.df,
-      p: safeChi2P(w.stat, w.df),
-      testType: "Wald",
-      nextDesign: null,
-      nextFit: null
-    };
-  }
+  for (let m = 0; m < M; m++) {
+    const cat = nonRefCategories[m];
+    for (let f = 0; f < allColSpecs.length; f++) {
+      const col = allColSpecs[f];
+      const actK = fullToActive.has(f) ? fullToActive.get(f) : -1;
 
-  // Likelihood Ratio (LR) exact refit without candTerm
-  const nextTerms = currentTerms.filter((t) => t.key !== candTerm.key);
-  const nextDesign = buildDesignMatrixForTerms(dataset, nextTerms, fitOptions);
-  const nextFit = fitMultinomialModel(dataset, nextDesign, fitOptions);
-  const dfDiff = Math.max(0, currentFit.nParams - nextFit.nParams);
-  if (dfDiff === 0) {
-    return { stat: 0, df: 0, p: 1, testType: "LR", nextDesign, nextFit };
-  }
-  const chi = Math.max(0, 2 * (currentFit.ll - nextFit.ll));
-  return {
-    stat: chi,
-    df: dfDiff,
-    p: safeChi2P(chi, dfDiff),
-    testType: "LR",
-    nextDesign,
-    nextFit
-  };
-}
-
-export function runStepwiseSelection(dataset, forcedTerms, stepwiseTerms, options = {}, runtime = null) {
-  const method = options.stepwiseMethod || "forward_entry";
-  const entryTest = options.stepwiseEntryTest === "score" ? "score" : "lr";
-  const removalTest = options.stepwiseRemovalTest === "wald" ? "wald" : "lr";
-  const pin = Math.min(0.999, Math.max(1e-6, Number(options.stepwisePin) || 0.05));
-  const pout = Math.min(0.9999, Math.max(1e-5, Number(options.stepwisePout) || 0.1));
-  const minEffects = Math.max(0, Number(options.stepwiseMinEffects) || 0);
-  const maxEffects =
-    options.stepwiseMaxEffects !== null &&
-    options.stepwiseMaxEffects !== undefined &&
-    options.stepwiseMaxEffects !== ""
-      ? Math.max(0, Number(options.stepwiseMaxEffects))
-      : null;
-  const hierarchyMode = options.hierarchyEnabled === false ? "none" : options.hierarchyMode || "include_covariates";
-
-  const fitOptions = {
-    includeIntercept: options.includeIntercept !== false,
-    maxIter: options.maxIter || 100,
-    tol: options.tol || 1e-10
-  };
-  const vceOptions = {
-    vceType: options.vceType || "conventional",
-    dispersionScale: options.dispersionScale || "none",
-    dispersionFixedValue: options.dispersionFixedValue || 1
-  };
-
-  const forcedKeySet = new Set(forcedTerms.map((t) => t.key));
-  const uniqueStepTerms = stepwiseTerms.filter((t) => !forcedKeySet.has(t.key));
-
-  // Fast path: no stepwise terms
-  if (uniqueStepTerms.length === 0) {
-    const design = buildDesignMatrixForTerms(dataset, forcedTerms, fitOptions);
-    const fit = fitMultinomialModel(dataset, design, fitOptions);
-    return {
-      selectedTerms: forcedTerms.slice(),
-      stepHistory: [],
-      finalDesign: design,
-      finalFit: fit,
-      stepwiseActive: false,
-      notes: []
-    };
-  }
-
-  const notes = [];
-  if ((method === "forward_stepwise" || method === "backward_stepwise") && pin >= pout) {
-    notes.push(
-      `Stepwise criteria warning: Entry probability (${pin}) >= Removal probability (${pout}); cycle guard is active to prevent oscillation.`
-    );
-  }
-
-  let currentTerms =
-    method === "backward_elimination" || method === "backward_stepwise"
-      ? forcedTerms.concat(uniqueStepTerms)
-      : forcedTerms.slice();
-
-  let currentDesign = buildDesignMatrixForTerms(dataset, currentTerms, fitOptions);
-  let currentFit = fitMultinomialModel(dataset, currentDesign, fitOptions);
-
-  const stepHistory = [
-    {
-      step: 0,
-      action: "Initial Model",
-      effect:
-        method === "backward_elimination" || method === "backward_stepwise"
-          ? "Forced + All Stepwise"
-          : forcedTerms.length > 0
-          ? "Forced Terms"
-          : designInterceptLabel(fitOptions.includeIntercept),
-      testType: "—",
-      neg2LL: currentFit.neg2LL,
-      chiSquare: null,
-      df: currentFit.nParams,
-      p: null
-    }
-  ];
-
-  const visited = new Set([stateKey(currentTerms)]);
-  const maxSteps = Math.max(40, uniqueStepTerms.length * 4);
-  let stepCount = 0;
-
-  const tryEnterBest = () => {
-    const steppedCount = currentTerms.filter((t) => !forcedKeySet.has(t.key)).length;
-    if (maxEffects !== null && steppedCount >= maxEffects) return false;
-
-    const eligible = getEligibleForEntry(currentTerms, uniqueStepTerms, hierarchyMode);
-    if (eligible.length === 0) return false;
-
-    let best = null;
-    for (const cand of eligible) {
-      const ev = evaluateEntryCandidate(dataset, currentDesign, currentFit, currentTerms, cand, entryTest, fitOptions);
-      if (ev.df <= 0 || ev.p === null) continue;
-      if (ev.p < pin) {
-        if (!best || ev.p < best.ev.p || (ev.p === best.ev.p && ev.stat > best.ev.stat)) {
-          best = { cand, ev };
-        }
-      }
-    }
-    if (!best) return false;
-
-    const nextTerms = currentTerms.concat([best.cand]);
-    const key = stateKey(nextTerms);
-    if (visited.has(key)) return false;
-
-    let nextDesign = best.ev.nextDesign;
-    let nextFit = best.ev.nextFit;
-    if (!nextDesign || !nextFit) {
-      nextDesign = buildDesignMatrixForTerms(dataset, nextTerms, fitOptions);
-      nextFit = fitMultinomialModel(dataset, nextDesign, fitOptions);
-    }
-
-    currentTerms = nextTerms;
-    currentDesign = nextDesign;
-    currentFit = nextFit;
-    visited.add(key);
-    stepCount++;
-    stepHistory.push({
-      step: stepCount,
-      action: "Entered",
-      effect: best.cand.key,
-      testType: best.ev.testType,
-      neg2LL: currentFit.neg2LL,
-      chiSquare: best.ev.stat,
-      df: best.ev.df,
-      p: best.ev.p
-    });
-    if (runtime?.reportProgress) {
-      runtime.reportProgress(`Stepwise Step ${stepCount}: Entered ${best.cand.key}`);
-    }
-    return true;
-  };
-
-  const tryRemoveWorst = () => {
-    const steppedCount = currentTerms.filter((t) => !forcedKeySet.has(t.key)).length;
-    if (steppedCount <= minEffects) return false;
-
-    const eligible = getEligibleForRemoval(currentTerms, forcedKeySet, hierarchyMode);
-    if (eligible.length === 0) return false;
-
-    let worst = null;
-    for (const cand of eligible) {
-      const ev = evaluateRemovalCandidate(
-        dataset,
-        currentDesign,
-        currentFit,
-        currentTerms,
-        cand,
-        removalTest,
-        vceOptions,
-        fitOptions
-      );
-      if (ev.p === null) continue;
-      if (ev.p > pout) {
-        if (!worst || ev.p > worst.ev.p || (ev.p === worst.ev.p && ev.stat < worst.ev.stat)) {
-          worst = { cand, ev };
-        }
-      }
-    }
-    if (!worst) return false;
-
-    const nextTerms = currentTerms.filter((t) => t.key !== worst.cand.key);
-    const key = stateKey(nextTerms);
-    if (visited.has(key)) return false;
-
-    let nextDesign = worst.ev.nextDesign;
-    let nextFit = worst.ev.nextFit;
-    if (!nextDesign || !nextFit) {
-      nextDesign = buildDesignMatrixForTerms(dataset, nextTerms, fitOptions);
-      nextFit = fitMultinomialModel(dataset, nextDesign, fitOptions);
-    }
-
-    currentTerms = nextTerms;
-    currentDesign = nextDesign;
-    currentFit = nextFit;
-    visited.add(key);
-    stepCount++;
-    stepHistory.push({
-      step: stepCount,
-      action: "Removed",
-      effect: worst.cand.key,
-      testType: worst.ev.testType,
-      neg2LL: currentFit.neg2LL,
-      chiSquare: worst.ev.stat,
-      df: worst.ev.df,
-      p: worst.ev.p
-    });
-    if (runtime?.reportProgress) {
-      runtime.reportProgress(`Stepwise Step ${stepCount}: Removed ${worst.cand.key}`);
-    }
-    return true;
-  };
-
-  if (method === "forward_entry") {
-    while (stepCount < maxSteps && tryEnterBest()) {
-      // Continue entering
-    }
-  } else if (method === "backward_elimination") {
-    while (stepCount < maxSteps && tryRemoveWorst()) {
-      // Continue removing
-    }
-  } else if (method === "forward_stepwise") {
-    while (stepCount < maxSteps) {
-      const entered = tryEnterBest();
-      if (!entered) break;
-      while (stepCount < maxSteps && tryRemoveWorst()) {
-        // Re-check backward removals after each entry
-      }
-    }
-  } else if (method === "backward_stepwise") {
-    while (stepCount < maxSteps) {
-      const removed = tryRemoveWorst();
-      if (!removed) break;
-      while (stepCount < maxSteps && tryEnterBest()) {
-        // Re-check forward entries after each removal
-      }
-    }
-  }
-
-  return {
-    selectedTerms: currentTerms,
-    stepHistory,
-    finalDesign: currentDesign,
-    finalFit: currentFit,
-    stepwiseActive: true,
-    method,
-    entryTest,
-    removalTest,
-    pin,
-    pout,
-    hierarchyMode,
-    notes
-  };
-}
-
-function designInterceptLabel(includeIntercept) {
-  return includeIntercept ? "Intercept Only" : "No Intercept";
-}
-
-/* =========================================================================
-   9. TYPE III LIKELIHOOD RATIO & OMNIBUS WALD TESTS (INCL. INTERCEPT)
-   ========================================================================= */
-
-export function computeTypeIIITests(dataset, activeTerms, designFull, fitFull, vceFull, options = {}) {
-  const fitOptions = {
-    includeIntercept: designFull.includeIntercept,
-    maxIter: options.maxIter || 100,
-    tol: options.tol || 1e-10
-  };
-  const lrTests = [];
-  const waldTests = [];
-
-  // Intercept test (SPSS NOMREG always reports Intercept row when included)
-  if (designFull.includeIntercept && designFull.interceptIndex >= 0) {
-    const redDesign = buildDesignMatrixForTerms(dataset, activeTerms, {
-      ...fitOptions,
-      includeIntercept: false
-    });
-    const redFit = fitMultinomialModel(dataset, redDesign, {
-      ...fitOptions,
-      includeIntercept: false
-    });
-    const dfDiff = Math.max(0, fitFull.nParams - redFit.nParams);
-    const chiLR = dfDiff === 0 ? 0 : Math.max(0, 2 * (fitFull.ll - redFit.ll));
-    lrTests.push({
-      effect: "Intercept",
-      neg2LLReduced: dfDiff === 0 ? fitFull.neg2LL : redFit.neg2LL,
-      chiSquare: chiLR,
-      df: dfDiff,
-      p: dfDiff === 0 ? null : safeChi2P(chiLR, dfDiff),
-      equivalentModel: dfDiff === 0
-    });
-
-    const intIdx = [];
-    for (let m = 0; m < dataset.M; m++) intIdx.push(m * designFull.K + designFull.interceptIndex);
-    const intB = intIdx.map((idx) => fitFull.betaOrig[idx]);
-    const intC = intIdx.map((r) => intIdx.map((c) => vceFull.covOrig[r][c]));
-    const wInt = waldQuadraticForm(intB, intC);
-    waldTests.push({
-      effect: "Intercept",
-      wald: wInt.stat,
-      df: wInt.df,
-      p: safeChi2P(wInt.stat, wInt.df)
-    });
-  }
-
-  for (const term of activeTerms) {
-    const redTerms = activeTerms.filter((t) => t.key !== term.key);
-    const redDesign = buildDesignMatrixForTerms(dataset, redTerms, fitOptions);
-    const redFit = fitMultinomialModel(dataset, redDesign, fitOptions);
-    const dfDiff = Math.max(0, fitFull.nParams - redFit.nParams);
-    const chiLR = dfDiff === 0 ? 0 : Math.max(0, 2 * (fitFull.ll - redFit.ll));
-
-    lrTests.push({
-      effect: term.key,
-      neg2LLReduced: dfDiff === 0 ? fitFull.neg2LL : redFit.neg2LL,
-      chiSquare: chiLR,
-      df: dfDiff,
-      p: dfDiff === 0 ? null : safeChi2P(chiLR, dfDiff),
-      equivalentModel: dfDiff === 0
-    });
-
-    const cols = designFull.termColRanges[term.key] || [];
-    const paramIdx = [];
-    for (let m = 0; m < dataset.M; m++) {
-      const off = m * designFull.K;
-      for (const k of cols) paramIdx.push(off + k);
-    }
-    const subB = paramIdx.map((idx) => fitFull.betaOrig[idx]);
-    const subC = paramIdx.map((r) => paramIdx.map((c) => vceFull.covOrig[r][c]));
-    const w = waldQuadraticForm(subB, subC);
-    waldTests.push({
-      effect: term.key,
-      wald: w.stat,
-      df: w.df,
-      p: safeChi2P(w.stat, w.df)
-    });
-  }
-
-  return { lrTests, waldTests };
-}
-
-/* =========================================================================
-   10. MULTICOLLINEARITY DIAGNOSTICS (FOX & MONETTE GVIF & TOLERANCE)
-   ========================================================================= */
-
-export function computeMultinomialVif(dataset, design) {
-  const slopeIdx = [];
-  for (let k = 0; k < design.K; k++) {
-    if (k !== design.interceptIndex) slopeIdx.push(k);
-  }
-  const q = slopeIdx.length;
-  if (q === 0) return [];
-  if (q === 1) {
-    const tk = design.colMeta[slopeIdx[0]].termKey;
-    return [
-      {
-        term: tk,
-        gvif: 1,
-        df: 1,
-        gvifAdj: 1,
-        tolerance: 1
-      }
-    ];
-  }
-
-  const n = dataset.n;
-  const W = dataset.sumWeights;
-  const weights = dataset.weights;
-
-  // Weighted correlation matrix of slope design columns
-  const means = new Array(q).fill(0);
-  for (let j = 0; j < q; j++) {
-    const col = slopeIdx[j];
-    let s = 0;
-    for (let i = 0; i < n; i++) s += weights[i] * design.X[i][col];
-    means[j] = s / W;
-  }
-  const sds = new Array(q).fill(0);
-  for (let j = 0; j < q; j++) {
-    const col = slopeIdx[j];
-    let ss = 0;
-    for (let i = 0; i < n; i++) {
-      const d = design.X[i][col] - means[j];
-      ss += weights[i] * d * d;
-    }
-    sds[j] = Math.sqrt(ss / W);
-  }
-
-  const R = makeZeros(q, q);
-  for (let a = 0; a < q; a++) {
-    R[a][a] = 1;
-    const ca = slopeIdx[a];
-    for (let b = a + 1; b < q; b++) {
-      const cb = slopeIdx[b];
-      if (sds[a] < 1e-14 || sds[b] < 1e-14) {
-        R[a][b] = 0;
-        R[b][a] = 0;
+      if (actK === -1) {
+        rows.push({
+          eqIndex: m,
+          categoryKey: cat.key,
+          categoryLabel: cat.label,
+          termId: col.termId,
+          parameter: col.label,
+          isIntercept: col.isIntercept,
+          isAliased: true,
+          b: 0,
+          se: null,
+          wald: null,
+          z: null,
+          df: 0,
+          pValue: null,
+          ciLowerB: null,
+          ciUpperB: null,
+          expB: null,
+          ciLowerExpB: null,
+          ciUpperExpB: null
+        });
         continue;
       }
-      let cov = 0;
-      for (let i = 0; i < n; i++) {
-        cov += weights[i] * (design.X[i][ca] - means[a]) * (design.X[i][cb] - means[b]);
-      }
-      const r = cov / (W * sds[a] * sds[b]);
-      R[a][b] = r;
-      R[b][a] = r;
+
+      const idx = m * K + actK;
+      const b = fit.beta[idx];
+      const varB = vceObj.vce[idx][idx];
+      const se = varB > 0 ? Math.sqrt(varB) : NaN;
+      const z = (Number.isFinite(se) && se > 0) ? b / se : NaN;
+      const wald = Number.isFinite(z) ? z * z : NaN;
+      const pValue = Number.isFinite(z) ? 2 * (1 - normalCDF(Math.abs(z))) : null;
+
+      const ciLowerB = Number.isFinite(se) ? b - zCrit * se : null;
+      const ciUpperB = Number.isFinite(se) ? b + zCrit * se : null;
+
+      const expB = col.isIntercept ? null : (Math.abs(b) < 700 ? Math.exp(b) : Infinity);
+      const ciLowerExpB = (col.isIntercept || ciLowerB === null) ? null : (Math.abs(ciLowerB) < 700 ? Math.exp(ciLowerB) : (ciLowerB > 0 ? Infinity : 0));
+      const ciUpperExpB = (col.isIntercept || ciUpperB === null) ? null : (Math.abs(ciUpperB) < 700 ? Math.exp(ciUpperB) : (ciUpperB > 0 ? Infinity : 0));
+
+      paramNames.push(`${cat.label} | ${col.label}`);
+      rows.push({
+        eqIndex: m,
+        paramIndex: idx,
+        categoryKey: cat.key,
+        categoryLabel: cat.label,
+        termId: col.termId,
+        parameter: col.label,
+        isIntercept: col.isIntercept,
+        isAliased: false,
+        b,
+        se: Number.isFinite(se) ? se : null,
+        wald: Number.isFinite(wald) ? wald : null,
+        z: Number.isFinite(z) ? z : null,
+        df: 1,
+        pValue,
+        ciLowerB,
+        ciUpperB,
+        expB,
+        ciLowerExpB,
+        ciUpperExpB
+      });
     }
   }
 
-  const Rinv = safeInvert(R, false);
-  const logDetR = logDeterminant(R);
-  const results = [];
+  return { rows, paramNames, zCrit, ciLevel };
+}
 
-  // Map term -> local indices inside slopeIdx
-  const termLocalMap = new Map();
-  for (let j = 0; j < q; j++) {
-    const tk = design.colMeta[slopeIdx[j]].termKey;
-    if (!termLocalMap.has(tk)) termLocalMap.set(tk, []);
-    termLocalMap.get(tk).push(j);
-  }
+// =============================================================================
+// 9. TYPE III LIKELIHOOD RATIO TESTS & OMNIBUS WALD TESTS PER EFFECT
+// =============================================================================
 
-  for (const [termKey, idxs] of termLocalMap.entries()) {
-    const dfT = idxs.length;
-    let gvif = NaN;
-    if (Rinv) {
-      // Exact identity: GVIF = det(R_tt) * det((R^{-1})_tt)
-      const Rtt = idxs.map((r) => idxs.map((c) => R[r][c]));
-      const Invtt = idxs.map((r) => idxs.map((c) => Rinv[r][c]));
-      const ld1 = logDeterminant(Rtt);
-      const ld2 = logDeterminant(Invtt);
-      if (Number.isFinite(ld1) && Number.isFinite(ld2)) {
-        gvif = Math.max(1, Math.exp(ld1 + ld2));
+/**
+ * Computes SPSS-parity Likelihood Ratio Tests (including Intercept row when applicable)
+ * and STATA-parity Omnibus Wald Tests (using active VCE) for every model effect.
+ */
+export function computeEffectTests(dataset, design, fit, vceObj, options = {}) {
+  const { computeLRT = true, computeOmnibusWald = false } = options;
+  const { terms, includeIntercept, activeColSpecs, K } = design;
+  const { M } = dataset;
+
+  const lrtRows = [];
+  const waldRows = [];
+
+  // Check if any pure factor main effect is present (SPSS NOMREG overparameterized intercept equivalence rule)
+  const hasFactorMainEffect = terms.some((t) => !t.isInteraction && t.factorVars.length === 1);
+
+  if (includeIntercept) {
+    if (computeLRT) {
+      if (hasFactorMainEffect) {
+        // IBM SPSS NOMREG exact rule: omitting intercept when factor main effects exist does not change column space
+        lrtRows.push({
+          effect: 'Intercept',
+          reducedNeg2LL: fit.neg2LL,
+          chiSq: 0,
+          df: 0,
+          pValue: null,
+          isEquivalent: true
+        });
+      } else {
+        const noIntDesign = assembleDesignMatrix(dataset, terms, false);
+        const dfDiff = fit.P - noIntDesign.K * M;
+        if (dfDiff <= 0) {
+          lrtRows.push({
+            effect: 'Intercept',
+            reducedNeg2LL: fit.neg2LL,
+            chiSq: 0,
+            df: 0,
+            pValue: null,
+            isEquivalent: true
+          });
+        } else {
+          const noIntFit = fitMultinomialModel(dataset, noIntDesign);
+          const chiSq = Math.max(0, 2 * (fit.logLik - noIntFit.logLik));
+          lrtRows.push({
+            effect: 'Intercept',
+            reducedNeg2LL: noIntFit.neg2LL,
+            chiSq,
+            df: dfDiff,
+            pValue: chiSquarePValue(chiSq, dfDiff),
+            isEquivalent: false
+          });
+        }
       }
-    } else if (Number.isFinite(logDetR)) {
-      const idxSet = new Set(idxs);
-      const rest = [];
-      for (let j = 0; j < q; j++) if (!idxSet.has(j)) rest.push(j);
-      const Rtt = idxs.map((r) => idxs.map((c) => R[r][c]));
-      const Rrr = rest.map((r) => rest.map((c) => R[r][c]));
-      const ld = logDeterminant(Rtt) + logDeterminant(Rrr) - logDetR;
-      if (Number.isFinite(ld)) gvif = Math.max(1, Math.exp(ld));
     }
 
-    const gvifAdj = Number.isFinite(gvif) ? Math.pow(gvif, 1 / (2 * dfT)) : null;
-    const tolVal = Number.isFinite(gvif) && gvif > 0 ? 1 / gvif : null;
-    results.push({
-      term: termKey,
-      gvif: Number.isFinite(gvif) ? gvif : null,
-      df: dfT,
-      gvifAdj,
-      tolerance: tolVal
+    if (computeOmnibusWald) {
+      const wt = computeWaldTermTest(design, fit, vceObj.vce, '__INTERCEPT__');
+      waldRows.push({
+        effect: 'Intercept',
+        chiSq: wt.stat,
+        df: wt.df,
+        pValue: wt.df > 0 ? wt.pValue : null
+      });
+    }
+  }
+
+  // Test each term in final model
+  for (let i = 0; i < terms.length; i++) {
+    const term = terms[i];
+
+    if (computeLRT) {
+      const reducedTerms = terms.filter((t) => t.id !== term.id);
+      const redDesign = assembleDesignMatrix(dataset, reducedTerms, includeIntercept);
+      const dfDiff = fit.P - redDesign.K * M;
+
+      if (dfDiff <= 0) {
+        lrtRows.push({
+          effect: term.label,
+          reducedNeg2LL: fit.neg2LL,
+          chiSq: 0,
+          df: 0,
+          pValue: null,
+          isEquivalent: true
+        });
+      } else {
+        const redFit = fitMultinomialModel(dataset, redDesign);
+        const chiSq = Math.max(0, 2 * (fit.logLik - redFit.logLik));
+        lrtRows.push({
+          effect: term.label,
+          reducedNeg2LL: redFit.neg2LL,
+          chiSq,
+          df: dfDiff,
+          pValue: chiSquarePValue(chiSq, dfDiff),
+          isEquivalent: false
+        });
+      }
+    }
+
+    if (computeOmnibusWald) {
+      const wt = computeWaldTermTest(design, fit, vceObj.vce, term.id);
+      waldRows.push({
+        effect: term.label,
+        chiSq: wt.stat,
+        df: wt.df,
+        pValue: wt.df > 0 ? wt.pValue : null
+      });
+    }
+  }
+
+  return { lrtRows, waldRows };
+}
+
+// =============================================================================
+// 10. MULTICOLLINEARITY DIAGNOSTICS (GVIF & TOLERANCE — FOX & MONETTE, 1992)
+// =============================================================================
+
+function matrixDeterminant(A) {
+  const n = A.length;
+  if (n === 0) return 1;
+  if (n === 1) return A[0][0];
+  if (n === 2) return A[0][0] * A[1][1] - A[0][1] * A[1][0];
+
+  // Gaussian elimination with partial pivoting
+  const M = A.map((r) => r.slice());
+  let det = 1;
+  for (let i = 0; i < n; i++) {
+    let piv = i;
+    let maxVal = Math.abs(M[i][i]);
+    for (let r = i + 1; r < n; r++) {
+      const v = Math.abs(M[r][i]);
+      if (v > maxVal) { maxVal = v; piv = r; }
+    }
+    if (maxVal < 1e-15) return 0;
+    if (piv !== i) {
+      const tmp = M[i]; M[i] = M[piv]; M[piv] = tmp;
+      det = -det;
+    }
+    det *= M[i][i];
+    for (let r = i + 1; r < n; r++) {
+      const factor = M[r][i] / M[i][i];
+      for (let c = i + 1; c < n; c++) M[r][c] -= factor * M[i][c];
+    }
+  }
+  return det;
+}
+
+/**
+ * Computes GVIF, df, GVIF^(1/(2*df)), and Adjusted Tolerance per term on weighted predictor design matrix.
+ */
+export function computeMultinomialGvif(dataset, design) {
+  const { nObs, weights, sumWeights } = dataset;
+  const { activeColSpecs, terms } = design;
+
+  const predCols = activeColSpecs.filter((c) => !c.isIntercept);
+  const p = predCols.length;
+  if (p < 2) {
+    return terms.map((t) => {
+      const df = predCols.filter((c) => c.termId === t.id).length;
+      return {
+        term: t.label,
+        df,
+        gvif: df > 0 ? 1.0 : null,
+        gvifScaled: df > 0 ? 1.0 : null,
+        tolerance: df > 0 ? 1.0 : null
+      };
     });
   }
 
-  return results;
+  // Weighted correlation matrix R (p x p)
+  const means = new Float64Array(p);
+  const sds = new Float64Array(p);
+  for (let j = 0; j < p; j++) {
+    const vals = predCols[j].values;
+    let mu = 0;
+    for (let i = 0; i < nObs; i++) mu += weights[i] * vals[i];
+    mu /= sumWeights;
+    means[j] = mu;
+
+    let v = 0;
+    for (let i = 0; i < nObs; i++) {
+      const d = vals[i] - mu;
+      v += weights[i] * d * d;
+    }
+    sds[j] = Math.sqrt(v / sumWeights);
+  }
+
+  const R = zeros(p, p);
+  for (let a = 0; a < p; a++) {
+    R[a][a] = 1;
+    for (let b = a + 1; b < p; b++) {
+      if (sds[a] < 1e-12 || sds[b] < 1e-12) {
+        R[a][b] = 0;
+        R[b][a] = 0;
+      } else {
+        const va = predCols[a].values;
+        const vb = predCols[b].values;
+        const ma = means[a];
+        const mb = means[b];
+        let cov = 0;
+        for (let i = 0; i < nObs; i++) cov += weights[i] * (va[i] - ma) * (vb[i] - mb);
+        const r = cov / (sumWeights * sds[a] * sds[b]);
+        R[a][b] = r;
+        R[b][a] = r;
+      }
+    }
+  }
+
+  const Rinv = invertMatrix(R);
+  if (!Rinv) {
+    return terms.map((t) => ({
+      term: t.label,
+      df: predCols.filter((c) => c.termId === t.id).length,
+      gvif: null,
+      gvifScaled: null,
+      tolerance: null
+    }));
+  }
+
+  // Fox & Monette (1992): GVIF_t = det(R_tt) * det((R^-1)_tt)
+  return terms.map((t) => {
+    const idxs = [];
+    for (let j = 0; j < p; j++) {
+      if (predCols[j].termId === t.id) idxs.push(j);
+    }
+    const df = idxs.length;
+    if (df === 0) {
+      return { term: t.label, df: 0, gvif: null, gvifScaled: null, tolerance: null };
+    }
+    const subR = zeros(df, df);
+    const subRinv = zeros(df, df);
+    for (let r = 0; r < df; r++) {
+      for (let c = 0; c < df; c++) {
+        subR[r][c] = R[idxs[r]][idxs[c]];
+        subRinv[r][c] = Rinv[idxs[r]][idxs[c]];
+      }
+    }
+    const gvif = Math.max(1.0, matrixDeterminant(subR) * matrixDeterminant(subRinv));
+    const gvifScaled = Math.pow(gvif, 1 / (2 * df));
+    const tolerance = 1 / (gvifScaled * gvifScaled);
+
+    return { term: t.label, df, gvif, gvifScaled, tolerance };
+  });
 }
 
-/* =========================================================================
-   11. MARGINAL EFFECTS (AME & MEM) + PREDICTED PROBS AT MEANS (DELTA METHOD)
-   ========================================================================= */
+// =============================================================================
+// 11. MARGINAL EFFECTS: AME & MEM WITH EXACT DELTA-METHOD SE (STATA MARGINS)
+// =============================================================================
 
-function softmaxProbsFromRow(xRow, betaOrig, M, K, J, refIdx, nonRef) {
-  const eta = new Array(M);
+function softmaxSingleRow(xRow, beta, M, K) {
+  const J = M + 1;
+  const eta = new Float64Array(J);
   let maxEta = 0;
   for (let m = 0; m < M; m++) {
     let s = 0;
     const off = m * K;
-    for (let k = 0; k < K; k++) s += xRow[k] * betaOrig[off + k];
+    for (let k = 0; k < K; k++) s += xRow[k] * beta[off + k];
     eta[m] = s;
     if (s > maxEta) maxEta = s;
   }
-  const expRef = Math.exp(-maxEta);
-  let sumExp = expRef;
-  const expM = new Array(M);
-  for (let m = 0; m < M; m++) {
-    const e = Math.exp(eta[m] - maxEta);
-    expM[m] = e;
-    sumExp += e;
+  eta[M] = 0;
+  const probs = new Float64Array(J);
+  let sumExp = 0;
+  for (let j = 0; j < J; j++) {
+    probs[j] = Math.exp(eta[j] - maxEta);
+    sumExp += probs[j];
   }
-  const probs = new Array(J);
-  probs[refIdx] = expRef / sumExp;
-  for (let m = 0; m < M; m++) probs[nonRef[m]] = expM[m] / sumExp;
+  for (let j = 0; j < J; j++) probs[j] /= sumExp;
   return probs;
 }
 
-function evalCovariateDerivativeCol(desc, covName, rowFactorVals, rowCovVals) {
-  // Partial derivative of design column desc with respect to covariate covName
-  const count = desc.covarParts.filter((c) => c === covName).length;
-  if (count === 0) return 0;
-  let val = count;
-  for (let p = 0; p < desc.factorParts.length; p++) {
-    const fp = desc.factorParts[p];
-    val *= rowFactorVals[p];
-  }
-  let usedOnce = false;
-  for (let p = 0; p < desc.covarParts.length; p++) {
-    const cName = desc.covarParts[p];
-    if (cName === covName && !usedOnce) {
-      usedOnce = true;
-      continue;
-    }
-    val *= rowCovVals[cName];
-  }
-  return val;
+function deltaMethodInference(est, grad, vce, zCrit) {
+  const Vg = matVecMul(vce, grad);
+  const variance = dot(grad, Vg);
+  const se = variance > 0 ? Math.sqrt(variance) : 0;
+  const z = se > 0 ? est / se : null;
+  const pValue = z !== null ? 2 * (1 - normalCDF(Math.abs(z))) : null;
+  return {
+    estimate: est,
+    se,
+    z,
+    pValue,
+    ciLower: est - zCrit * se,
+    ciUpper: est + zCrit * se
+  };
 }
 
-function buildCovariateDerivVec(design, covName, rowIdx, dataset, useMeans = false) {
-  const K = design.K;
-  const dVec = new Array(K).fill(0);
-  const covMap = useMeans ? null : dataset.covarVals;
+/**
+ * Computes Average Marginal Effects (AME) or Marginal Effects at Means (MEM) across ALL J
+ * outcome categories (including Reference Category; sum across categories === 0) with exact
+ * analytical Delta-Method standard errors (matching STATA margins, dydx(*) / atmeans).
+ */
+export function computeMarginalEffects(dataset, design, fit, vceObj, mode = 'ame', ciLevel = 95) {
+  const { nObs, weights, sumWeights, M, J, allCategoriesOrdered, factorSpecs, covSpecs, rows } = dataset;
+  const { activeColSpecs, K, terms } = design;
+  const P = fit.P;
+  const vce = vceObj.vce;
+  const zCrit = normalQuantile(1 - (1 - ciLevel / 100) / 2);
 
-  for (let k = 0; k < K; k++) {
-    const desc = design.colMeta[k];
-    if (desc.isIntercept || desc.covarParts.length === 0) continue;
-    const count = desc.covarParts.filter((c) => c === covName).length;
-    if (count === 0) continue;
+  // Determine which raw covariates and factors actually appear in the final active model
+  const activeVars = new Set();
+  for (let t = 0; t < terms.length; t++) {
+    for (let v = 0; v < terms[t].vars.length; v++) activeVars.add(terms[t].vars[v]);
+  }
+  const activeCovs = dataset.covariates.filter((c) => activeVars.has(c));
+  const activeFactors = dataset.factors.filter((f) => activeVars.has(f));
 
-    let factorVal = 1;
-    for (let p = 0; p < desc.factorParts.length; p++) {
-      const fp = desc.factorParts[p];
-      if (useMeans) {
-        let fm = 0;
-        for (let i = 0; i < dataset.n; i++) {
-          fm += dataset.weights[i] * fp.matrix[dataset.factorIdx[fp.fName][i]][fp.colIdx];
+  // Build evaluation points: all observations for AME, or single weighted mean point for MEM
+  let evalPoints;
+  let evalWeights;
+  let totalW;
+
+  if (mode === 'mem') {
+    const meanPt = {};
+    for (let c = 0; c < dataset.covariates.length; c++) {
+      const cn = dataset.covariates[c];
+      meanPt[cn] = covSpecs[cn].weightedMean;
+    }
+    for (let f = 0; f < dataset.factors.length; f++) {
+      const fn = dataset.factors[f];
+      const fSpec = factorSpecs[fn];
+      // Weighted mean of each contrast column for this factor
+      const nC = fSpec.colLabels.length;
+      const meanContrast = new Array(nC).fill(0);
+      for (let lv = 0; lv < fSpec.levels.length; lv++) {
+        const prop = fSpec.weightedCounts[lv] / sumWeights;
+        for (let c = 0; c < nC; c++) {
+          meanContrast[c] += prop * fSpec.contrastMatrix[lv][c];
         }
-        factorVal *= fm / dataset.sumWeights;
-      } else {
-        factorVal *= fp.matrix[dataset.factorIdx[fp.fName][rowIdx]][fp.colIdx];
       }
+      meanPt[fn] = meanContrast;
     }
-
-    let covProd = count;
-    let skipped = false;
-    for (let p = 0; p < desc.covarParts.length; p++) {
-      const cName = desc.covarParts[p];
-      if (cName === covName && !skipped) {
-        skipped = true;
-        continue;
+    evalPoints = [meanPt];
+    evalWeights = [1];
+    totalW = 1;
+  } else {
+    evalPoints = new Array(nObs);
+    evalWeights = weights;
+    totalW = sumWeights;
+    for (let i = 0; i < nObs; i++) {
+      const pt = {};
+      for (let c = 0; c < dataset.covariates.length; c++) {
+        const cn = dataset.covariates[c];
+        pt[cn] = rows[i].covariates[cn];
       }
-      covProd *= useMeans ? dataset.covarStats[cName].mean : covMap[cName][rowIdx];
-    }
-    dVec[k] = factorVal * covProd;
-  }
-  return dVec;
-}
-
-function computeSinglePointCovME(xRow, dVec, betaOrig, J, M, K, refIdx, nonRef) {
-  const p = softmaxProbsFromRow(xRow, betaOrig, M, K, J, refIdx, nonRef);
-  const theta = new Array(J).fill(0);
-  let thetaBar = 0;
-
-  for (let m = 0; m < M; m++) {
-    let s = 0;
-    const off = m * K;
-    for (let k = 0; k < K; k++) s += betaOrig[off + k] * dVec[k];
-    const catIdx = nonRef[m];
-    theta[catIdx] = s;
-    thetaBar += p[catIdx] * s;
-  }
-
-  const me = new Array(J);
-  const jac = makeZeros(J, M * K); // Exact analytical derivative d(ME_j)/d(beta_{mk})
-
-  for (let j = 0; j < J; j++) {
-    const pj = p[j];
-    const diffJ = theta[j] - thetaBar;
-    me[j] = pj * diffJ;
-
-    for (let m = 0; m < M; m++) {
-      const catM = nonRef[m];
-      const pm = p[catM];
-      const qjm = pj * ((j === catM ? 1 : 0) - pm);
-      const diffM = theta[catM] - thetaBar;
-      const off = m * K;
-      for (let k = 0; k < K; k++) {
-        jac[j][off + k] = qjm * (diffJ * xRow[k] + dVec[k]) - pj * pm * diffM * xRow[k];
+      for (let f = 0; f < dataset.factors.length; f++) {
+        const fn = dataset.factors[f];
+        pt[fn] = factorSpecs[fn].rowLevelIdx[i];
       }
+      evalPoints[i] = pt;
     }
   }
-  return { me, jac, p };
-}
 
-function summarizeME(meVec, jacMat, covOrig, categories, variableLabel, typeLabel, ciLevel = 95) {
-  const zCrit = getZCrit(ciLevel);
-  const rows = [];
-  for (let j = 0; j < categories.length; j++) {
-    const est = meVec[j];
-    const v = quadraticForm(jacMat[j], covOrig);
-    const se = Number.isFinite(v) && v >= 0 ? Math.sqrt(v) : null;
-    const z = se && se > 0 ? est / se : null;
-    const p = safeTwoTailNormalP(z);
-    rows.push({
-      variable: variableLabel,
-      effectType: typeLabel,
-      category: categories[j].label,
-      categoryKey: categories[j].key,
-      estimate: est,
-      se,
-      z,
-      p,
-      ciLower: se !== null ? est - zCrit * se : null,
-      ciUpper: se !== null ? est + zCrit * se : null
+  // Precompute xRow and probabilities at each evaluation point
+  const nEval = evalPoints.length;
+  const evalX = new Array(nEval);
+  const evalProbs = new Array(nEval);
+  for (let i = 0; i < nEval; i++) {
+    const xRow = new Float64Array(K);
+    for (let k = 0; k < K; k++) {
+      xRow[k] = evaluateColumnAtPoint(activeColSpecs[k], evalPoints[i], factorSpecs);
+    }
+    evalX[i] = xRow;
+    evalProbs[i] = softmaxSingleRow(xRow, fit.beta, M, K);
+  }
+
+  // Predicted Probabilities at Means (returned alongside MEM)
+  let predictedAtMeans = null;
+  if (mode === 'mem') {
+    const pBar = evalProbs[0];
+    const xBar = evalX[0];
+    predictedAtMeans = allCategoriesOrdered.map((cat) => {
+      const j = cat.eqIndex;
+      const g = new Array(P).fill(0);
+      for (let m = 0; m < M; m++) {
+        const coeff = pBar[j] * ((j === m ? 1 : 0) - pBar[m]);
+        const off = m * K;
+        for (let k = 0; k < K; k++) g[off + k] = coeff * xBar[k];
+      }
+      const inf = deltaMethodInference(pBar[j], g, vce, zCrit);
+      return {
+        categoryLabel: cat.label,
+        isReference: cat.isReference,
+        prob: pBar[j],
+        se: inf.se,
+        ciLower: Math.max(0, inf.ciLower),
+        ciUpper: Math.min(1, inf.ciUpper)
+      };
     });
   }
-  return rows;
-}
 
-export function computeMarginalEffects(dataset, activeTerms, design, fit, vce, options = {}) {
-  const ciLevel = Number(options.ciLevel) || 95;
-  const includeAme = options.includeAme !== false;
-  const includeMem = Boolean(options.includeMem);
+  const results = [];
 
-  const n = dataset.n;
-  const W = dataset.sumWeights;
-  const J = dataset.J;
-  const M = dataset.M;
-  const K = design.K;
-  const P = M * K;
-  const refIdx = dataset.refIndex;
-  const nonRef = dataset.nonRefIndices;
+  // 1. Continuous Covariates: analytical dy/dx + exact Delta-Method gradient
+  for (let ci = 0; ci < activeCovs.length; ci++) {
+    const covName = activeCovs[ci];
+    const meSum = new Float64Array(J);
+    const gradSum = Array.from({ length: J }, () => new Float64Array(P));
 
-  // Determine variables appearing in active model
-  const activeCovars = Array.from(
-    new Set(activeTerms.flatMap((t) => t.uniqueCovariates))
-  );
-  const activeFactors = Array.from(
-    new Set(activeTerms.flatMap((t) => t.factors))
-  );
+    for (let i = 0; i < nEval; i++) {
+      const wi = evalWeights[i];
+      const xRow = evalX[i];
+      const pi = evalProbs[i];
 
-  const ameRows = [];
-  const memRows = [];
-  const predAtMeans = [];
-
-  if (K === 0 || (!includeAme && !includeMem)) {
-    return { ame: ameRows, mem: memRows, predAtMeans };
-  }
-
-  // Build mean row once for MEM & Predicted Probabilities at Means
-  const xMean = design.evalMeanRowWithOverride(null, null);
-  if (includeMem) {
-    const pMean = softmaxProbsFromRow(xMean, fit.betaOrig, M, K, J, refIdx, nonRef);
-    const zCrit = getZCrit(ciLevel);
-    for (let j = 0; j < J; j++) {
-      const jacP = new Array(P).fill(0);
-      for (let m = 0; m < M; m++) {
-        const catM = nonRef[m];
-        const qjm = pMean[j] * ((j === catM ? 1 : 0) - pMean[catM]);
-        const off = m * K;
-        for (let k = 0; k < K; k++) jacP[off + k] = qjm * xMean[k];
+      // d_k = d(x_k) / d(covName)
+      const dVec = new Float64Array(K);
+      for (let k = 0; k < K; k++) {
+        dVec[k] = evaluateColumnDerivWrtCov(activeColSpecs[k], covName, evalPoints[i], factorSpecs);
       }
-      const vP = quadraticForm(jacP, vce.covOrig);
-      const seP = Number.isFinite(vP) && vP >= 0 ? Math.sqrt(vP) : null;
-      predAtMeans.push({
-        category: dataset.categories[j].label,
-        probability: pMean[j],
-        se: seP,
-        ciLower: seP !== null ? Math.max(0, pMean[j] - zCrit * seP) : null,
-        ciUpper: seP !== null ? Math.min(1, pMean[j] + zCrit * seP) : null
+
+      // c_q = d^T beta_q for q < M; c_M = 0
+      const cEq = new Float64Array(J);
+      let cBar = 0;
+      for (let m = 0; m < M; m++) {
+        let s = 0;
+        const off = m * K;
+        for (let k = 0; k < K; k++) s += dVec[k] * fit.beta[off + k];
+        cEq[m] = s;
+        cBar += pi[m] * s;
+      }
+      cEq[M] = 0;
+
+      for (let j = 0; j < J; j++) {
+        const pj = pi[j];
+        const diffJ = cEq[j] - cBar;
+        meSum[j] += wi * pj * diffJ;
+
+        const gRow = gradSum[j];
+        for (let m = 0; m < M; m++) {
+          const pm = pi[m];
+          const deltaJM = j === m ? 1 : 0;
+          const xMult = wi * pj * ((deltaJM - pm) * diffJ - pm * (cEq[m] - cBar));
+          const dMult = wi * pj * (deltaJM - pm);
+          const off = m * K;
+          for (let k = 0; k < K; k++) {
+            gRow[off + k] += xMult * xRow[k] + dMult * dVec[k];
+          }
+        }
+      }
+    }
+
+    for (let catIdx = 0; catIdx < allCategoriesOrdered.length; catIdx++) {
+      const cat = allCategoriesOrdered[catIdx];
+      const j = cat.eqIndex;
+      const est = meSum[j] / totalW;
+      const grad = new Array(P);
+      for (let p = 0; p < P; p++) grad[p] = gradSum[j][p] / totalW;
+      const inf = deltaMethodInference(est, grad, vce, zCrit);
+
+      results.push({
+        variable: covName,
+        contrastLabel: 'dy/dx (Continuous)',
+        categoryLabel: cat.label,
+        isReference: cat.isReference,
+        dyDx: inf.estimate,
+        se: inf.se,
+        z: inf.z,
+        pValue: inf.pValue,
+        ciLower: inf.ciLower,
+        ciUpper: inf.ciUpper
       });
     }
   }
 
-  // 1. Continuous Covariates (dy/dx)
-  for (const covName of activeCovars) {
-    if (includeAme) {
-      const meSum = new Array(J).fill(0);
-      const jacSum = makeZeros(J, P);
-      for (let i = 0; i < n; i++) {
-        const wi = dataset.weights[i];
-        const dVec = buildCovariateDerivVec(design, covName, i, dataset, false);
-        const { me, jac } = computeSinglePointCovME(
-          design.X[i],
-          dVec,
-          fit.betaOrig,
-          J,
-          M,
-          K,
-          refIdx,
-          nonRef
-        );
-        for (let j = 0; j < J; j++) {
-          meSum[j] += wi * me[j];
-          const js = jacSum[j];
-          const jc = jac[j];
-          for (let pIdx = 0; pIdx < P; pIdx++) js[pIdx] += wi * jc[pIdx];
+  // 2. Categorical Factors: discrete change P(Y=j | F=level) - P(Y=j | F=base)
+  for (let fi = 0; fi < activeFactors.length; fi++) {
+    const fName = activeFactors[fi];
+    const fSpec = factorSpecs[fName];
+    const baseIdx = fSpec.baseLevelIndex;
+    const baseLabel = fSpec.levelLabels[baseIdx];
+
+    for (let lv = 0; lv < fSpec.levels.length; lv++) {
+      if (lv === baseIdx) continue;
+      const lvLabel = fSpec.levelLabels[lv];
+
+      const meSum = new Float64Array(J);
+      const gradSum = Array.from({ length: J }, () => new Float64Array(P));
+
+      for (let i = 0; i < nEval; i++) {
+        const wi = evalWeights[i];
+        const ptBase = { ...evalPoints[i], [fName]: baseIdx };
+        const ptLvl = { ...evalPoints[i], [fName]: lv };
+
+        const xBase = new Float64Array(K);
+        const xLvl = new Float64Array(K);
+        for (let k = 0; k < K; k++) {
+          xBase[k] = evaluateColumnAtPoint(activeColSpecs[k], ptBase, factorSpecs);
+          xLvl[k] = evaluateColumnAtPoint(activeColSpecs[k], ptLvl, factorSpecs);
         }
-      }
-      for (let j = 0; j < J; j++) {
-        meSum[j] /= W;
-        for (let pIdx = 0; pIdx < P; pIdx++) jacSum[j][pIdx] /= W;
-      }
-      ameRows.push(...summarizeME(meSum, jacSum, vce.covOrig, dataset.categories, covName, "dy/dx", ciLevel));
-    }
+        const pBase = softmaxSingleRow(xBase, fit.beta, M, K);
+        const pLvl = softmaxSingleRow(xLvl, fit.beta, M, K);
 
-    if (includeMem) {
-      const dVecMean = buildCovariateDerivVec(design, covName, 0, dataset, true);
-      const { me, jac } = computeSinglePointCovME(
-        xMean,
-        dVecMean,
-        fit.betaOrig,
-        J,
-        M,
-        K,
-        refIdx,
-        nonRef
-      );
-      memRows.push(...summarizeME(me, jac, vce.covOrig, dataset.categories, covName, "dy/dx", ciLevel));
-    }
-  }
-
-  // 2. Categorical Factors (Discrete first-difference vs base level)
-  for (const fName of activeFactors) {
-    const fInfo = dataset.factorInfo[fName];
-    const baseIdx = fInfo.contrast.baseLevelIndex;
-    const baseLabel = fInfo.levels[baseIdx].label;
-
-    for (let lvIdx = 0; lvIdx < fInfo.numLevels; lvIdx++) {
-      if (lvIdx === baseIdx) continue;
-      const lvLabel = fInfo.levels[lvIdx].label;
-      const varLabel = `${fName} (${lvLabel} vs ${baseLabel})`;
-
-      if (includeAme) {
-        const meSum = new Array(J).fill(0);
-        const jacSum = makeZeros(J, P);
-        for (let i = 0; i < n; i++) {
-          const wi = dataset.weights[i];
-          const rawF = {};
-          for (const fn of dataset.factors) rawF[fn] = dataset.factorIdx[fn][i];
-          const rawC = {};
-          for (const cn of dataset.covariates) rawC[cn] = dataset.covarVals[cn][i];
-
-          rawF[fName] = lvIdx;
-          const xL = design.evalSingleRow({ factors: rawF, covariates: rawC });
-          rawF[fName] = baseIdx;
-          const xB = design.evalSingleRow({ factors: rawF, covariates: rawC });
-
-          const pL = softmaxProbsFromRow(xL, fit.betaOrig, M, K, J, refIdx, nonRef);
-          const pB = softmaxProbsFromRow(xB, fit.betaOrig, M, K, J, refIdx, nonRef);
-
-          for (let j = 0; j < J; j++) {
-            meSum[j] += wi * (pL[j] - pB[j]);
-            const js = jacSum[j];
-            for (let m = 0; m < M; m++) {
-              const catM = nonRef[m];
-              const qL = pL[j] * ((j === catM ? 1 : 0) - pL[catM]);
-              const qB = pB[j] * ((j === catM ? 1 : 0) - pB[catM]);
-              const off = m * K;
-              for (let k = 0; k < K; k++) {
-                js[off + k] += wi * (qL * xL[k] - qB * xB[k]);
-              }
+        for (let j = 0; j < J; j++) {
+          meSum[j] += wi * (pLvl[j] - pBase[j]);
+          const gRow = gradSum[j];
+          for (let m = 0; m < M; m++) {
+            const cLvl = wi * pLvl[j] * ((j === m ? 1 : 0) - pLvl[m]);
+            const cBase = wi * pBase[j] * ((j === m ? 1 : 0) - pBase[m]);
+            const off = m * K;
+            for (let k = 0; k < K; k++) {
+              gRow[off + k] += cLvl * xLvl[k] - cBase * xBase[k];
             }
           }
         }
-        for (let j = 0; j < J; j++) {
-          meSum[j] /= W;
-          for (let pIdx = 0; pIdx < P; pIdx++) jacSum[j][pIdx] /= W;
-        }
-        ameRows.push(...summarizeME(meSum, jacSum, vce.covOrig, dataset.categories, varLabel, "Discrete", ciLevel));
       }
 
-      if (includeMem) {
-        const xL = design.evalMeanRowWithOverride(fName, lvIdx);
-        const xB = design.evalMeanRowWithOverride(fName, baseIdx);
-        const pL = softmaxProbsFromRow(xL, fit.betaOrig, M, K, J, refIdx, nonRef);
-        const pB = softmaxProbsFromRow(xB, fit.betaOrig, M, K, J, refIdx, nonRef);
-        const me = new Array(J);
-        const jac = makeZeros(J, P);
-        for (let j = 0; j < J; j++) {
-          me[j] = pL[j] - pB[j];
-          for (let m = 0; m < M; m++) {
-            const catM = nonRef[m];
-            const qL = pL[j] * ((j === catM ? 1 : 0) - pL[catM]);
-            const qB = pB[j] * ((j === catM ? 1 : 0) - pB[catM]);
-            const off = m * K;
-            for (let k = 0; k < K; k++) jac[j][off + k] = qL * xL[k] - qB * xB[k];
-          }
-        }
-        memRows.push(...summarizeME(me, jac, vce.covOrig, dataset.categories, varLabel, "Discrete", ciLevel));
+      for (let catIdx = 0; catIdx < allCategoriesOrdered.length; catIdx++) {
+        const cat = allCategoriesOrdered[catIdx];
+        const j = cat.eqIndex;
+        const est = meSum[j] / totalW;
+        const grad = new Array(P);
+        for (let p = 0; p < P; p++) grad[p] = gradSum[j][p] / totalW;
+        const inf = deltaMethodInference(est, grad, vce, zCrit);
+
+        results.push({
+          variable: fName,
+          contrastLabel: `${lvLabel} vs ${baseLabel}`,
+          categoryLabel: cat.label,
+          isReference: cat.isReference,
+          dyDx: inf.estimate,
+          se: inf.se,
+          z: inf.z,
+          pValue: inf.pValue,
+          ciLower: inf.ciLower,
+          ciUpper: inf.ciUpper
+        });
       }
     }
-  }
-
-  return { ame: ameRows, mem: memRows, predAtMeans };
-}
-
-/* =========================================================================
-   12. PARAMETER TABLE BUILDER & PREDICTION HELPER
-   ========================================================================= */
-
-export function buildParameterEstimates(dataset, design, fit, vce, ciLevel = 95) {
-  const zCrit = getZCrit(ciLevel);
-  const K = design.K;
-  const M = dataset.M;
-  const rows = [];
-
-  for (let m = 0; m < M; m++) {
-    const cat = dataset.nonRefCategories[m];
-    const off = m * K;
-    for (let k = 0; k < K; k++) {
-      const pIdx = off + k;
-      const b = fit.betaOrig[pIdx];
-      const v = vce.covOrig[pIdx][pIdx];
-      const se = Number.isFinite(v) && v >= 0 ? Math.sqrt(v) : null;
-      const z = se && se > 0 ? b / se : null;
-      const wald = z !== null ? z * z : null;
-      const p = safeTwoTailNormalP(z);
-      const ciLowerB = se !== null ? b - zCrit * se : null;
-      const ciUpperB = se !== null ? b + zCrit * se : null;
-
-      // Guard exp overflow
-      const safeExp = (x) => (Number.isFinite(x) ? (x > 700 ? Infinity : x < -700 ? 0 : Math.exp(x)) : null);
-
-      rows.push({
-        equationIndex: m,
-        category: cat.label,
-        categoryKey: cat.key,
-        term: design.colMeta[k].termKey,
-        parameter: design.colMeta[k].paramLabel,
-        b,
-        se,
-        wald,
-        z,
-        df: 1,
-        p,
-        expB: safeExp(b),
-        ciLowerB,
-        ciUpperB,
-        ciLowerExpB: safeExp(ciLowerB),
-        ciUpperExpB: safeExp(ciUpperB),
-        redundant: false
-      });
-    }
-
-    // Include redundant parameters explicitly as SPSS NOMREG prints 0b
-    for (const red of design.redundantColMeta) {
-      rows.push({
-        equationIndex: m,
-        category: cat.label,
-        categoryKey: cat.key,
-        term: red.termKey,
-        parameter: red.paramLabel,
-        b: 0,
-        se: null,
-        wald: null,
-        z: null,
-        df: 0,
-        p: null,
-        expB: null,
-        ciLowerB: null,
-        ciUpperB: null,
-        ciLowerExpB: null,
-        ciUpperExpB: null,
-        redundant: true
-      });
-    }
-  }
-
-  return rows;
-}
-
-export function predictMultinomialProbs(dataset, design, betaOrig, rawRows) {
-  const M = dataset.M;
-  const K = design.K;
-  const J = dataset.J;
-  const refIdx = dataset.refIndex;
-  const nonRef = dataset.nonRefIndices;
-  return rawRows.map((raw) => {
-    const xRow = design.evalSingleRow(raw);
-    return softmaxProbsFromRow(xRow, betaOrig, M, K, J, refIdx, nonRef);
-  });
-}
-
-/* =========================================================================
-   13. HIGH-LEVEL ORCHESTRATOR FOR STAGE 2 & STAGE 3
-   ========================================================================= */
-
-export function runMultinomialCore(dataContext, config = {}, runtime = null) {
-  if (runtime?.reportProgress) runtime.reportProgress("Preparing multinomial dataset...");
-  const dataset = prepareMultinomialDataset(dataContext, config);
-  if (!dataset.valid) {
-    return { valid: false, errors: dataset.errors, warnings: dataset.warnings };
-  }
-
-  const modelMode = config.modelMode || "main_effects";
-  let forcedKeys = [];
-  let stepwiseKeys = [];
-
-  if (modelMode === "full_factorial") {
-    forcedKeys = [
-      ...buildFullFactorialTerms(dataset.factors),
-      ...dataset.covariates
-    ];
-  } else if (modelMode === "custom_stepwise") {
-    forcedKeys = config.forcedTerms || [];
-    stepwiseKeys = config.stepwiseTerms || [];
-  } else {
-    // Main effects default (SPSS NOMREG)
-    forcedKeys = [...dataset.factors, ...dataset.covariates];
-    if (Array.isArray(config.interactions) && config.interactions.length > 0) {
-      forcedKeys.push(...config.interactions);
-    }
-  }
-
-  const forcedTerms = buildTermSpecs(forcedKeys, dataset.factorSet, dataset.covariateSet);
-  const stepwiseTerms = buildTermSpecs(stepwiseKeys, dataset.factorSet, dataset.covariateSet);
-
-  if (forcedTerms.length === 0 && stepwiseTerms.length === 0) {
-    return {
-      valid: false,
-      errors: ["No valid model terms were specified for estimation."],
-      warnings: dataset.warnings
-    };
-  }
-
-  const includeIntercept = config.includeIntercept !== false;
-  const ciLevel = Number(config.ciLevel) || 95;
-
-  if (runtime?.reportProgress) {
-    runtime.reportProgress(
-      stepwiseTerms.length > 0 ? "Running stepwise model selection..." : "Fitting multinomial logistic model..."
-    );
-  }
-
-  const stepwiseResult = runStepwiseSelection(
-    dataset,
-    forcedTerms,
-    stepwiseTerms,
-    {
-      includeIntercept,
-      maxIter: config.maxIter || 100,
-      tol: config.tol || 1e-10,
-      stepwiseMethod: config.stepwiseMethod || "forward_entry",
-      stepwiseEntryTest: config.stepwiseEntryTest || "lr",
-      stepwiseRemovalTest: config.stepwiseRemovalTest || "lr",
-      stepwisePin: config.stepwisePin ?? 0.05,
-      stepwisePout: config.stepwisePout ?? 0.1,
-      stepwiseMinEffects: config.stepwiseMinEffects ?? 0,
-      stepwiseMaxEffects: config.stepwiseMaxEffects ?? null,
-      hierarchyEnabled: config.hierarchyEnabled !== false,
-      hierarchyMode: config.hierarchyMode || "include_covariates",
-      vceType: config.vceType || "conventional",
-      dispersionScale: config.dispersionScale || "none",
-      dispersionFixedValue: config.dispersionFixedValue ?? 1
-    },
-    runtime
-  );
-
-  const activeTerms = stepwiseResult.selectedTerms;
-  const designFull = stepwiseResult.finalDesign;
-  const fitFull = stepwiseResult.finalFit;
-  const fitNull = fitNullModel(dataset, includeIntercept);
-
-  if (runtime?.reportProgress) runtime.reportProgress("Computing covariance matrix & fit statistics...");
-  const vceFull = computeMultinomialVce(dataset, designFull, fitFull, {
-    vceType: config.vceType || "conventional",
-    dispersionScale: config.dispersionScale || "none",
-    dispersionFixedValue: config.dispersionFixedValue ?? 1
-  });
-
-  const fitMetrics = computeMultinomialFitMetrics(fitFull, fitNull, dataset, designFull, vceFull);
-  const parameters = buildParameterEstimates(dataset, designFull, fitFull, vceFull, ciLevel);
-
-  const warnings = [
-    ...dataset.warnings,
-    ...stepwiseResult.notes,
-    ...vceFull.notes
-  ];
-  if (!fitFull.converged || fitFull.separationWarning || fitFull.singularityWarning) {
-    warnings.push(fitFull.convergenceMessage);
-  }
-  if (designFull.redundantColMeta.length > 0) {
-    warnings.push(
-      `${designFull.redundantColMeta.length} collinear/redundant parameter(s) were automatically aliased to zero (df adjusted).`
-    );
-  }
-
-  let typeIII = { lrTests: [], waldTests: [] };
-  if (config.includeLrt !== false || config.includeOmnibusWald) {
-    if (runtime?.reportProgress) runtime.reportProgress("Computing Type III Likelihood Ratio & Wald tests...");
-    typeIII = computeTypeIIITests(dataset, activeTerms, designFull, fitFull, vceFull, {
-      maxIter: config.maxIter || 100,
-      tol: config.tol || 1e-10
-    });
-  }
-
-  let vif = [];
-  if (config.includeVif) {
-    vif = computeMultinomialVif(dataset, designFull);
-  }
-
-  let marginalEffects = { ame: [], mem: [], predAtMeans: [] };
-  if (config.includeAme || config.includeMem) {
-    if (runtime?.reportProgress) runtime.reportProgress("Computing marginal effects (Delta-Method SE)...");
-    marginalEffects = computeMarginalEffects(dataset, activeTerms, designFull, fitFull, vceFull, {
-      ciLevel,
-      includeAme: Boolean(config.includeAme),
-      includeMem: Boolean(config.includeMem)
-    });
   }
 
   return {
-    valid: true,
-    errors: [],
-    warnings,
-    dataset,
-    activeTerms,
-    designFull,
-    fitFull,
-    fitNull,
-    vceFull,
-    fitMetrics,
-    parameters,
-    typeIII,
-    vif,
-    marginalEffects,
-    stepwise: stepwiseResult
+    mode,
+    rows: results,
+    predictedAtMeans
   };
 }
