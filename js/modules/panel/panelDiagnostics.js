@@ -26,7 +26,6 @@ import {
 import { shapiroWilkTest } from "../hypothesis/glmDiagnostics.js";
 
 import {
-  demeanByEntity,
   transformWithin,
   transformFirstDifference,
   prependIntercept,
@@ -49,19 +48,6 @@ import {
  * 1. INTERNAL HELPERS
  * ========================================================================== */
 
-function sliceColumns(X, keptCols) {
-  const N = X.length;
-  const r = keptCols.length;
-  const out = new Array(N);
-  for (let i = 0; i < N; i++) {
-    const src = X[i];
-    const row = new Float64Array(r);
-    for (let j = 0; j < r; j++) row[j] = src[keptCols[j]];
-    out[i] = row;
-  }
-  return out;
-}
-
 function twoTailedNormalP(z) {
   if (!Number.isFinite(z)) return NaN;
   return Math.max(0, Math.min(1, 2 * (1 - normalCDF(Math.abs(z)))));
@@ -72,9 +58,6 @@ function upperTailNormalP(z) {
   return Math.max(0, Math.min(1, 1 - normalCDF(z)));
 }
 
-/**
- * Computes log-determinant of a symmetric positive definite matrix via Cholesky.
- */
 function logDetSPD(A) {
   const n = A.length;
   if (n === 0) return 0;
@@ -97,9 +80,6 @@ function logDetSPD(A) {
   return logDet;
 }
 
-/**
- * Helper to compute F and LR Redundant Fixed Effects test between nested models.
- */
 function buildRedundantFeRow(name, rssRestricted, dfRestricted, rssUnrestricted, dfUnrestricted, N) {
   const q = dfRestricted - dfUnrestricted;
   if (
@@ -147,9 +127,6 @@ function buildRedundantFeRow(name, rssRestricted, dfRestricted, rssUnrestricted,
  * 2. SPECIFICATION TESTS (CHOW / REDUNDANT FE, BP-LM/HONDA/GHM, HAUSMAN, PY)
  * ========================================================================== */
 
-/**
- * Computes Redundant Fixed Effects (Chow F & LR) Tests (STATA / EViews parity).
- */
 export function computeChowRedundantFeTest(panel, options = {}) {
   const effect = options.effect || "individual";
   const pooled =
@@ -198,7 +175,6 @@ export function computeChowRedundantFeTest(panel, options = {}) {
       )
     );
   } else {
-    // Two-Way decomposition (exact EViews Redundant Fixed Effects Tests parity)
     const feInd = fitFixedEffects(panel, { effect: "individual", vceType: "conventional" });
     const feTime = fitFixedEffects(panel, { effect: "time", vceType: "conventional" });
 
@@ -247,10 +223,6 @@ export function computeChowRedundantFeTest(panel, options = {}) {
   return { valid: rows.some((r) => r.valid), rows, warnings };
 }
 
-/**
- * Computes Breusch-Pagan LM (Baltagi-Li unbalanced-safe), Honda One-Sided,
- * King-Wu, and Gourieroux-Holly-Monfort (GHM) Random Effects LM Tests.
- */
 export function computeRandomEffectsLmTests(panel, options = {}) {
   const effect = options.effect || "individual";
   const pooled =
@@ -314,7 +286,6 @@ export function computeRandomEffectsLmTests(panel, options = {}) {
     const bpStat = honda * honda;
     const bpP = chiSquarePValue(bpStat, 1);
     const hondaP = upperTailNormalP(honda);
-    // STATA xttest0 chibar2(01): 0 if honda <= 0 else bpStat with 0.5*p_chi2(1)
     const chibarStat = honda > 0 ? bpStat : 0;
     const chibarP = honda > 0 ? 0.5 * bpP : 1.0;
 
@@ -338,7 +309,8 @@ export function computeRandomEffectsLmTests(panel, options = {}) {
         statistic: res1.bpStat,
         df: 1,
         pValue: res1.bpP,
-        note: "Two-sided Chi2(1) (R plmtest / EViews); STATA xttest0 chibar2(01) p = " +
+        note:
+          "Two-sided Chi2(1) (R plmtest / EViews); STATA xttest0 chibar2(01) p = " +
           (res1.chibarP < 0.001 ? "< .001" : res1.chibarP.toFixed(4))
       });
       rows.push({
@@ -446,14 +418,10 @@ export function computeRandomEffectsLmTests(panel, options = {}) {
   return { valid: rows.length > 0, rows, warnings };
 }
 
-/**
- * Computes Classic Hausman Test (default / sigmamore / sigmaless) AND
- * Robust Auxiliary Hausman Test (Mundlak-Wooldridge).
- */
 export function computeHausmanTests(panel, options = {}) {
   const effect = options.effect || "individual";
   const remMethod = options.remMethod || "swar";
-  const sigmaScale = options.hausmanSigma || "default"; // "default" | "sigmamore" | "sigmaless"
+  const sigmaScale = options.hausmanSigma || "default";
   const robustVce =
     options.vceType && options.vceType !== "conventional"
       ? options.vceType
@@ -461,7 +429,6 @@ export function computeHausmanTests(panel, options = {}) {
 
   const warnings = [];
 
-  // Fit conventional FE & RE for Classic Hausman (must use model-based conventional VCE)
   const feConv = fitFixedEffects(panel, {
     effect,
     vceType: "conventional",
@@ -486,7 +453,6 @@ export function computeHausmanTests(panel, options = {}) {
   };
 
   if (feConv && !feConv.error && reConv && !reConv.error) {
-    // Align common time-varying slopes by origColIdx
     const reSlopeByOrig = new Map();
     for (let p = 0; p < reConv.keptParamMeta.length; p++) {
       const m = reConv.keptParamMeta[p];
@@ -511,9 +477,6 @@ export function computeHausmanTests(panel, options = {}) {
     if (q === 0) {
       classic.note = "No common estimable time-varying slopes between FE and RE.";
     } else {
-      // Optional STATA sigmamore / sigmaless variance scaling
-      // sigmamore: rescale FE cov by (rmse_RE^2 / sigma_e_FE^2)
-      // sigmaless: rescale RE cov by (sigma_e_FE^2 / rmse_RE^2)
       const s2Fe = feConv.fit.sigmaE * feConv.fit.sigmaE;
       const s2Re = reConv.fit.rmse * reConv.fit.rmse;
       let scaleFe = 1;
@@ -555,7 +518,6 @@ export function computeHausmanTests(panel, options = {}) {
         }
       }
 
-      // Check positive definiteness via Jacobi eigenvalues
       const psdCheck = enforcePsdMatrix(VDiff, -1e-10);
       const isNonPD = psdCheck.minEigenvalue < -1e-10;
       if (isNonPD) {
@@ -588,7 +550,7 @@ export function computeHausmanTests(panel, options = {}) {
             sigmaScale,
             isNonPD: true,
             comparedVars: detailRows,
-            note: "Quadratic form d'(V_FE - V_RE)^-1 d was negative; classic Hausman assumptions violated. Use Robust Mundlak-Wooldridge test."
+            note: "Quadratic form d'(V_FE - V_RE)^-1 d was negative; classic Hausman assumptions violated. Use sigmamore/sigmaless or Robust Mundlak-Wooldridge test."
           };
         }
       } else {
@@ -608,7 +570,6 @@ export function computeHausmanTests(panel, options = {}) {
     classic.note = "Classic Hausman test could not be computed (FE or RE estimation failed).";
   }
 
-  // Robust Auxiliary Hausman Test (Mundlak-Wooldridge CRE with Robust/Clustered VCE)
   let robustMundlak = {
     valid: false,
     statType: "Chi2",
@@ -655,10 +616,6 @@ export function computeHausmanTests(panel, options = {}) {
   return { classic, robustMundlak, warnings };
 }
 
-/**
- * Computes Pesaran & Yamagata (2008) Slope Homogeneity Test (STATA `xthst`).
- * Tests H0: beta_i = beta for all entities i = 1..G.
- */
 export function computeSlopeHomogeneityTest(panel, feModel = null) {
   const { G, y, X, entities } = panel;
   const warnings = [];
@@ -696,7 +653,6 @@ export function computeSlopeHomogeneityTest(panel, feModel = null) {
     };
   }
 
-  // Step 1: Collect valid entities with T_i > k + 1 and full-rank entity-specific demeaned X_i
   const validEntities = [];
   const sumMat = Array.from({ length: k }, () => new Float64Array(k));
   const sumRhs = new Float64Array(k);
@@ -706,7 +662,6 @@ export function computeSlopeHomogeneityTest(panel, feModel = null) {
     const Ti = rows.length;
     if (Ti <= k + 1) continue;
 
-    // Entity-specific demeaned y_i and X_i
     let meanY = 0;
     const meanX = new Float64Array(k);
     for (let p = 0; p < Ti; p++) {
@@ -738,7 +693,6 @@ export function computeSlopeHomogeneityTest(panel, feModel = null) {
     const sigma2Tilde = Math.max(1e-18, rssFeG / Math.max(1, Ti - 1));
     const invSig = 1 / sigma2Tilde;
 
-    // X_i' M_tau X_i and X_i' M_tau y_i
     const XtX = Array.from({ length: k }, () => new Float64Array(k));
     const Xty = new Float64Array(k);
     for (let p = 0; p < Ti; p++) {
@@ -786,7 +740,6 @@ export function computeSlopeHomogeneityTest(panel, feModel = null) {
     );
   }
 
-  // Step 2: Weighted FE slope beta_WFE
   const betaWfe = solveLinear(
     sumMat.map((row) => Array.from(row)),
     Array.from(sumRhs)
@@ -804,7 +757,6 @@ export function computeSlopeHomogeneityTest(panel, feModel = null) {
     };
   }
 
-  // Step 3: Swamy dispersion S_tilde and exact small-T variance adjustment
   let STilde = 0;
   let sumVarAdj = 0;
 
@@ -847,9 +799,6 @@ export function computeSlopeHomogeneityTest(panel, feModel = null) {
  * 3. MULTICOLLINEARITY DIAGNOSTICS (VIF, TOLERANCE, GVIF, CORRELATION MATRIX)
  * ========================================================================== */
 
-/**
- * Helper to compute VIF/Tolerance per column & GVIF per multi-df term on matrix X (N x K).
- */
 function computeVifTableForMatrix(X, colSpecs, termSpecs, weights = null) {
   const N = X.length;
   const K = colSpecs.length;
@@ -870,7 +819,6 @@ function computeVifTableForMatrix(X, colSpecs, termSpecs, weights = null) {
     };
   }
 
-  // Standardize columns (zero mean, unit variance) and identify non-constant columns
   const stdCols = new Array(K).fill(null);
   const activeIndices = [];
   let sumW = 0;
@@ -902,7 +850,6 @@ function computeVifTableForMatrix(X, colSpecs, termSpecs, weights = null) {
   if (m === 1) {
     vifByCol[activeIndices[0]] = 1.0;
   } else if (m >= 2) {
-    // Regress each standardized active column on all other active columns via QR
     for (let a = 0; a < m; a++) {
       const targetCol = activeIndices[a];
       const yTarget = stdCols[targetCol];
@@ -914,13 +861,11 @@ function computeVifTableForMatrix(X, colSpecs, termSpecs, weights = null) {
         XOther[i] = row;
       }
       const qr = qrSolveRankRevealing(XOther, yTarget, weights, { relTol: 1e-9 });
-      // Since yTarget has unit weighted sum of squares, R^2 = 1 - rss
       const r2 = Math.max(0, Math.min(1, 1 - qr.rss));
       vifByCol[targetCol] = 1 - r2 <= 1e-12 ? Infinity : 1 / (1 - r2);
     }
   }
 
-  // Compute Fox-Monette GVIF per multi-df term if correlation matrix R is SPD
   const gvifByTerm = new Map();
   if (m >= 2) {
     const R = Array.from({ length: m }, () => new Float64Array(m));
@@ -1008,10 +953,6 @@ function computeVifTableForMatrix(X, colSpecs, termSpecs, weights = null) {
   };
 }
 
-/**
- * Computes Multicollinearity (VIF/Tolerance/GVIF) on Pooled and optionally Within designs,
- * plus Pearson correlation matrix of numeric covariates.
- */
 export function computePanelMulticollinearity(panel, options = {}) {
   const effect = options.effect || "individual";
   const includeWithinVif = Boolean(options.includeWithinVif);
@@ -1076,10 +1017,6 @@ export function computePanelMulticollinearity(panel, options = {}) {
  * 4. HETEROSKEDASTICITY DIAGNOSTICS (MODIFIED WALD xttest3, BP/KOENKER, WHITE)
  * ========================================================================== */
 
-/**
- * Computes Groupwise Modified Wald (Greene / STATA `xttest3`), Breusch-Pagan / Koenker,
- * and Special White Quadratic Heteroskedasticity tests.
- */
 export function computeHeteroskedasticityDiagnostics(panel, activeModel) {
   const rows = [];
   const warnings = [];
@@ -1092,7 +1029,6 @@ export function computeHeteroskedasticityDiagnostics(panel, activeModel) {
   const resid = activeModel.residuals;
 
   // 1) Modified Wald Test for Groupwise Heteroskedasticity (Greene 2000; STATA `xttest3`)
-  // Defined on full-panel residuals indexed by entity (primarily FE, also valid for Pooled/RE)
   if (N === panel.N) {
     const { G, entities } = panel;
     let totalSS = 0;
@@ -1182,7 +1118,7 @@ export function computeHeteroskedasticityDiagnostics(panel, activeModel) {
         ? activeModel.XKeptTilde
         : panel.X;
     const XAux = prependIntercept(XAuxBase);
-    const qrBp = qrSolveRankRevealing(XAux, e2, null, { relTol: 1e-7 });
+    const qrBp = qrSolveRankRevealing(XAux, e2, null, { relTol: 1e-7, lockFirstCol: true });
     const dfBp = Math.max(0, qrBp.rank - 1);
     if (dfBp >= 1) {
       const r2Bp = Math.max(0, Math.min(1, 1 - qrBp.rss / tssE2));
@@ -1201,7 +1137,6 @@ export function computeHeteroskedasticityDiagnostics(panel, activeModel) {
   // 3) White's Special Quadratic Test (Wooldridge): regress e^2 on [1, yHat, yHat^2]
   if (tssE2 > 1e-24 && activeModel.fitted && activeModel.fitted.length === N) {
     const yh = activeModel.fitted;
-    // Standardize fitted values for numerical stability
     let mYh = 0;
     for (let i = 0; i < N; i++) mYh += yh[i];
     mYh /= N;
@@ -1218,7 +1153,7 @@ export function computeHeteroskedasticityDiagnostics(panel, activeModel) {
         const z = (yh[i] - mYh) / sdYh;
         XW[i] = Float64Array.from([1, z, z * z]);
       }
-      const qrW = qrSolveRankRevealing(XW, e2, null, { relTol: 1e-8 });
+      const qrW = qrSolveRankRevealing(XW, e2, null, { relTol: 1e-8, lockFirstCol: true });
       const dfW = Math.max(0, qrW.rank - 1);
       if (dfW >= 1) {
         const r2W = Math.max(0, Math.min(1, 1 - qrW.rss / tssE2));
@@ -1242,9 +1177,6 @@ export function computeHeteroskedasticityDiagnostics(panel, activeModel) {
  * 5. SERIAL CORRELATION DIAGNOSTICS (WOOLDRIDGE xtserial, BG LM, DW, BALTAGI-WU)
  * ========================================================================== */
 
-/**
- * Computes Wooldridge (2002) / Drukker (2003) Test for Panel Serial Correlation (`xtserial`).
- */
 export function computeWooldridgeSerialTest(panel) {
   const { y, X, lag1Idx } = panel;
   const fd = transformFirstDifference(y, X, panel, { allowGaps: false });
@@ -1277,13 +1209,11 @@ export function computeWooldridgeSerialTest(panel) {
     };
   }
 
-  // Map original obsIdx -> index in fd arrays
   const origToFdPos = new Map();
   for (let d = 0; d < fd.nDiff; d++) {
     origToFdPos.set(fd.obsIndices[d], d);
   }
 
-  // Collect consecutive pairs (u_it, u_{i,t-1})
   const uCur = [];
   const uLag = [];
   const pairEnt = [];
@@ -1318,7 +1248,6 @@ export function computeWooldridgeSerialTest(panel) {
     };
   }
 
-  // No-intercept regression u_it = rho * u_{i,t-1} + err with entity-clustered SE (STATA xtserial parity)
   const yAux = Float64Array.from(uCur);
   const XAux = uLag.map((v) => Float64Array.from([v]));
   const qrAux = qrSolveRankRevealing(XAux, yAux, null, { relTol: 1e-10 });
@@ -1385,16 +1314,11 @@ export function computeWooldridgeSerialTest(panel) {
   };
 }
 
-/**
- * Computes Breusch-Godfrey Panel LM, Panel Durbin-Watson, and Baltagi-Wu LBI
- * alongside Wooldridge `xtserial`.
- */
 export function computeSerialCorrelationDiagnostics(panel, activeModel, options = {}) {
   const bgOrder = Math.max(1, Math.min(4, Math.floor(Number(options.bgOrder || 1))));
   const rows = [];
   const warnings = [];
 
-  // 1) Wooldridge xtserial
   const wRes = computeWooldridgeSerialTest(panel);
   rows.push(wRes);
 
@@ -1408,7 +1332,7 @@ export function computeSerialCorrelationDiagnostics(panel, activeModel, options 
   const { N, lag1Idx } = panel;
   const e = activeModel.residuals;
 
-  // 2) Breusch-Godfrey Panel LM Test (R `pbgtest` parity with 0-fill for initial lags)
+  // Breusch-Godfrey Panel LM Test (R `pbgtest` parity with 0-fill for initial lags)
   const lagCols = Array.from({ length: bgOrder }, () => new Float64Array(N));
   for (let i = 0; i < N; i++) {
     let cur = i;
@@ -1419,10 +1343,8 @@ export function computeSerialCorrelationDiagnostics(panel, activeModel, options 
     }
   }
 
-  const XBase =
-    activeModel.estimator === "fe" && activeModel.XKeptTilde
-      ? activeModel.XKeptTilde
-      : prependIntercept(panel.X);
+  const isFeAux = activeModel.estimator === "fe" && Boolean(activeModel.XKeptTilde);
+  const XBase = isFeAux ? activeModel.XKeptTilde : prependIntercept(panel.X);
   const kBase = XBase[0].length;
   const XBg = new Array(N);
   for (let i = 0; i < N; i++) {
@@ -1443,8 +1365,10 @@ export function computeSerialCorrelationDiagnostics(panel, activeModel, options 
   }
 
   if (tssE > 1e-24) {
-    const qrBg = qrSolveRankRevealing(XBg, e, null, { relTol: 1e-8 });
-    // Count how many lag columns survived rank-revealing QR
+    const qrBg = qrSolveRankRevealing(XBg, e, null, {
+      relTol: 1e-8,
+      lockFirstCol: !isFeAux
+    });
     const keptLags = qrBg.keptCols.filter((c) => c >= kBase).length;
     if (keptLags >= 1) {
       const r2Bg = Math.max(0, Math.min(1, 1 - qrBg.rss / tssE));
@@ -1473,7 +1397,7 @@ export function computeSerialCorrelationDiagnostics(panel, activeModel, options 
     }
   }
 
-  // 3) Bhargava-Franzini-Narendranathan Panel Durbin-Watson & Baltagi-Wu (1999) LBI
+  // Bhargava-Franzini-Narendranathan Panel Durbin-Watson & Baltagi-Wu (1999) LBI
   let sumE2 = 0;
   let sumDiffSq = 0;
   let sumCross = 0;
@@ -1492,7 +1416,6 @@ export function computeSerialCorrelationDiagnostics(panel, activeModel, options 
 
   if (sumE2 > 1e-24 && nConsec > 0) {
     const panelDw = sumDiffSq / sumE2;
-    // Exact Baltagi-Wu (1999) LBI = d1 + d2 + d3 + d4 = 2 * (1 - sum_{consec} e_it e_{i,t-1} / sum e^2)
     const baltagiWuLbi = 2 * (1 - sumCross / sumE2);
 
     rows.push({
@@ -1524,10 +1447,6 @@ export function computeSerialCorrelationDiagnostics(panel, activeModel, options 
  * 6. CROSS-SECTIONAL DEPENDENCE (CSD) SUITE (PESARAN CD, BP LM, SCALED LM, BFK)
  * ========================================================================== */
 
-/**
- * Computes Pesaran CD (2004/2015), Breusch-Pagan LM (1980; xttest2),
- * Pesaran Scaled LM (2004), and Baltagi-Feng-Kao (2012) Bias-Corrected Scaled LM.
- */
 export function computeCsdDiagnostics(panel, activeModel) {
   const rows = [];
   const warnings = [];
@@ -1557,7 +1476,6 @@ export function computeCsdDiagnostics(panel, activeModel) {
     };
   }
 
-  // Build G x T residual grid (NaN where unobserved)
   const eGrid = Array.from({ length: G }, () => new Float64Array(T).fill(NaN));
   for (let i = 0; i < N; i++) {
     eGrid[entityOfRow[i]][timeOfRow[i]] = resid[i];
@@ -1578,7 +1496,6 @@ export function computeCsdDiagnostics(panel, activeModel) {
     for (let j = i + 1; j < G; j++) {
       const rowJ = eGrid[j];
 
-      // Gather overlapping time observations
       let cnt = 0;
       let sumI = 0;
       let sumJ = 0;
@@ -1655,7 +1572,6 @@ export function computeCsdDiagnostics(panel, activeModel) {
   const meanAbsRho = sumAbsRho / nPairsValid;
   const avgTij = sumTij / nPairsValid;
 
-  // 1) Pesaran CD (2004/2015)
   const pesaranCd = Math.sqrt(1 / nPairsValid) * sumSqrtTRho;
   rows.push({
     test: "Pesaran CD Test (2004 / 2015)",
@@ -1667,7 +1583,6 @@ export function computeCsdDiagnostics(panel, activeModel) {
     note: `Mean |rho_ij| = ${meanAbsRho.toFixed(3)}, Mean rho_ij = ${meanRho.toFixed(3)} (valid for large G, small T)`
   });
 
-  // 2) Breusch-Pagan LM (1980; STATA `xttest2`)
   rows.push({
     test: "Breusch-Pagan LM Test (xttest2)",
     valid: true,
@@ -1675,12 +1590,12 @@ export function computeCsdDiagnostics(panel, activeModel) {
     statistic: sumTRho2,
     df: nPairsValid,
     pValue: chiSquarePValue(sumTRho2, nPairsValid),
-    note: avgTij <= G
-      ? "Asymptotic validity requires T > G (current avg T_ij <= G; prefer Pesaran CD)"
-      : "Asymptotically valid for fixed G, large T"
+    note:
+      avgTij <= G
+        ? "Asymptotic validity requires T > G (current avg T_ij <= G; prefer Pesaran CD)"
+        : "Asymptotically valid for fixed G, large T"
   });
 
-  // 3) Pesaran Scaled LM (2004)
   const scaledLm = Math.sqrt(1 / (2 * nPairsValid)) * sumTRho2Minus1;
   rows.push({
     test: "Pesaran Scaled LM Test (2004)",
@@ -1692,9 +1607,7 @@ export function computeCsdDiagnostics(panel, activeModel) {
     note: "Standardized LM for large G and large T"
   });
 
-  // 4) Baltagi-Feng-Kao (2012) Bias-Corrected Scaled LM
-  const bcScaledLm =
-    avgTij > 1 ? scaledLm - G / (2 * (avgTij - 1)) : NaN;
+  const bcScaledLm = avgTij > 1 ? scaledLm - G / (2 * (avgTij - 1)) : NaN;
   rows.push({
     test: "Baltagi-Feng-Kao Bias-Corrected Scaled LM (2012)",
     valid: Number.isFinite(bcScaledLm),
@@ -1719,9 +1632,6 @@ export function computeCsdDiagnostics(panel, activeModel) {
  * 7. NORMALITY, RAMSEY RESET & CASEWISE OUTLIERS
  * ========================================================================== */
 
-/**
- * Computes Residual Normality Diagnostics (Jarque-Bera & Shapiro-Wilk).
- */
 export function computeResidualNormality(activeModel) {
   if (!activeModel || activeModel.error || !activeModel.residuals) {
     return { valid: false, rows: [], skewness: NaN, excessKurtosis: NaN, warnings: [] };
@@ -1803,9 +1713,6 @@ export function computeResidualNormality(activeModel) {
   return { valid: rows.length > 0, rows, skewness, excessKurtosis, warnings };
 }
 
-/**
- * Computes Ramsey RESET Functional Form Test (powers of fitted values: y_hat^2, y_hat^3).
- */
 export function computePanelRamseyReset(panel, activeModel, powers = [2, 3]) {
   if (
     !activeModel ||
@@ -1854,7 +1761,6 @@ export function computePanelRamseyReset(panel, activeModel, powers = [2, 3]) {
     return arr;
   });
 
-  // Build augmented design matrix respecting FE absorption if FE is active
   if (activeModel.estimator === "fe" && activeModel.yTilde && activeModel.XKeptTilde) {
     const effect = activeModel.effect || "individual";
     const ZMat = new Array(N);
@@ -1898,9 +1804,11 @@ export function computePanelRamseyReset(panel, activeModel, powers = [2, 3]) {
     };
   }
 
-  // General Pooled / RE / FGLS / PCSE level RESET
   const XBase = prependIntercept(panel.X);
-  const qrBase = qrSolveRankRevealing(XBase, panel.y, panel.normWeights, { relTol: 1e-8 });
+  const qrBase = qrSolveRankRevealing(XBase, panel.y, panel.normWeights, {
+    relTol: 1e-8,
+    lockFirstCol: true
+  });
   const kBase = XBase[0].length;
   const XAug = new Array(N);
   for (let i = 0; i < N; i++) {
@@ -1910,7 +1818,10 @@ export function computePanelRamseyReset(panel, activeModel, powers = [2, 3]) {
     XAug[i] = row;
   }
 
-  const qrAug = qrSolveRankRevealing(XAug, panel.y, panel.normWeights, { relTol: 1e-8 });
+  const qrAug = qrSolveRankRevealing(XAug, panel.y, panel.normWeights, {
+    relTol: 1e-8,
+    lockFirstCol: true
+  });
   const df1 = qrAug.rank - qrBase.rank;
   const df2 = N - qrAug.rank;
   if (df1 <= 0 || df2 <= 0 || !(qrAug.rss > 0)) {
@@ -1938,16 +1849,31 @@ export function computePanelRamseyReset(panel, activeModel, powers = [2, 3]) {
 
 /**
  * Detects Casewise Residual Outliers (|Standardized Residual| > threshold).
+ * Uses raw level residuals for RE/CRE/FGLS/PCSE so that Observed - Fitted === Residual strictly.
  */
 export function computePanelCasewiseOutliers(panel, activeModel, threshold = 3.0) {
   if (!activeModel || activeModel.error || !activeModel.residuals) {
-    return { count: 0, totalEvaluated: 0, threshold, rows: [] };
+    return { count: 0, totalEvaluated: 0, threshold, rows: [], residualScale: "model" };
   }
 
-  const resid = activeModel.residuals;
+  const useRawLevel =
+    ["re", "cre", "fgls", "pcse"].includes(activeModel.estimator) &&
+    activeModel.rawResiduals &&
+    activeModel.fitted &&
+    activeModel.rawResiduals.length === activeModel.fitted.length;
+
+  const resid = useRawLevel ? activeModel.rawResiduals : activeModel.residuals;
   const fitted = activeModel.fitted;
   const n = resid.length;
-  if (n < 3) return { count: 0, totalEvaluated: n, threshold, rows: [] };
+  if (n < 3) {
+    return {
+      count: 0,
+      totalEvaluated: n,
+      threshold,
+      rows: [],
+      residualScale: useRawLevel ? "level" : "model"
+    };
+  }
 
   let mean = 0;
   for (let i = 0; i < n; i++) mean += resid[i];
@@ -1960,7 +1886,13 @@ export function computePanelCasewiseOutliers(panel, activeModel, threshold = 3.0
   }
   const sd = Math.sqrt(ss / Math.max(1, n - 1));
   if (!(sd > 1e-18)) {
-    return { count: 0, totalEvaluated: n, threshold, rows: [] };
+    return {
+      count: 0,
+      totalEvaluated: n,
+      threshold,
+      rows: [],
+      residualScale: useRawLevel ? "level" : "model"
+    };
   }
 
   const isFd = activeModel.estimator === "fd" && Array.isArray(activeModel.obsIndices);
@@ -1998,6 +1930,7 @@ export function computePanelCasewiseOutliers(panel, activeModel, threshold = 3.0
     totalEvaluated: n,
     threshold,
     rows: flagged.slice(0, 50),
-    truncated: flagged.length > 50
+    truncated: flagged.length > 50,
+    residualScale: useRawLevel ? "level" : "model"
   };
 }
