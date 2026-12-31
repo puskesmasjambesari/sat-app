@@ -9,7 +9,7 @@
  *  - hc2, hc3       : Leverage-adjusted White HC2 / HC3
  *  - cluster_entity : One-way Entity-Clustered (Arellano / Rogers, nested-FE aware)
  *  - cluster_time   : One-way Time-Clustered (nested-FE aware)
- *  - cluster_twoway : Two-Way Clustered (Cameron-Gelbach-Miller, 2011 + PSD clipping)
+ *  - cluster_twoway : Two-Way Clustered (Cameron-Gelbach-Miller / STATA reghdfe parity + PSD clipping)
  *  - driscoll_kraay : Driscoll-Kraay (1998) SCC (Bartlett kernel, gap-aware)
  *  - hac_panel      : Within-Entity Panel Newey-West HAC (Bartlett kernel)
  */
@@ -45,11 +45,6 @@ const VCE_LABEL_MAP = Object.fromEntries(
   PANEL_VCE_TYPES.map((item) => [item.value, item.label])
 );
 
-/**
- * Automatic Bartlett lag bandwidth (Newey & West, 1994; Hoechle, 2007 `xtscc`).
- * @param {number} T - Number of time periods (or average T per entity)
- * @returns {number}
- */
 export function computeAutoBartlettLag(T) {
   if (!Number.isFinite(T) || T <= 1) return 0;
   const raw = Math.floor(4 * Math.pow(T / 100, 2 / 9));
@@ -60,12 +55,6 @@ export function computeAutoBartlettLag(T) {
  * 2. SYMMETRIC LINEAR ALGEBRA & PSD EIGENVALUE CLIPPING
  * ========================================================================== */
 
-/**
- * Computes sandwich matrix product V = B * M * B' (with symmetric B).
- * @param {Array<Float64Array|number[]>} bread - r x r symmetric matrix
- * @param {Array<Float64Array|number[]>} meat  - r x r symmetric matrix
- * @returns {Array<Float64Array>} r x r symmetric matrix
- */
 export function sandwichProduct(bread, meat) {
   const r = bread.length;
   const BM = Array.from({ length: r }, () => new Float64Array(r));
@@ -94,9 +83,6 @@ export function sandwichProduct(bread, meat) {
   return V;
 }
 
-/**
- * Scales an r x r matrix by scalar c.
- */
 function scaleSquareMatrix(M, c) {
   const r = M.length;
   const out = Array.from({ length: r }, () => new Float64Array(r));
@@ -106,15 +92,6 @@ function scaleSquareMatrix(M, c) {
   return out;
 }
 
-/**
- * Cyclic Jacobi eigendecomposition for real symmetric matrices (self-contained)
- * used to project non-PSD Two-Way Cluster or HAC/DK matrices onto the PSD cone
- * (Cameron, Gelbach & Miller, 2011).
- *
- * @param {Array<Float64Array|number[]>} M - r x r symmetric matrix
- * @param {number} [negTol=-1e-12]
- * @returns {{ matrix: Array<Float64Array>, clipped: boolean, minEigenvalue: number }}
- */
 export function enforcePsdMatrix(M, negTol = -1e-12) {
   const r = M.length;
   if (r === 0) return { matrix: [], clipped: false, minEigenvalue: 0 };
@@ -130,14 +107,12 @@ export function enforcePsdMatrix(M, negTol = -1e-12) {
     return { matrix: [Float64Array.from([val])], clipped: false, minEigenvalue: val };
   }
 
-  // Symmetrize copy
   const A = Array.from({ length: r }, (_, i) => {
     const row = new Float64Array(r);
     for (let j = 0; j < r; j++) row[j] = 0.5 * (M[i][j] + M[j][i]);
     return row;
   });
 
-  // Identity eigenvector matrix V (columns are eigenvectors)
   const V = Array.from({ length: r }, (_, i) => {
     const row = new Float64Array(r);
     row[i] = 1;
@@ -205,7 +180,6 @@ export function enforcePsdMatrix(M, negTol = -1e-12) {
   }
 
   if (minEig >= 0) {
-    // Already PSD; return clean symmetrized copy
     const clean = Array.from({ length: r }, (_, i) => {
       const row = new Float64Array(r);
       for (let j = 0; j < r; j++) row[j] = 0.5 * (M[i][j] + M[j][i]);
@@ -214,7 +188,6 @@ export function enforcePsdMatrix(M, negTol = -1e-12) {
     return { matrix: clean, clipped: false, minEigenvalue: minEig };
   }
 
-  // Reconstruct M_psd = V * diag(max(eigs, 0)) * V'
   const clipped = minEig < negTol;
   const out = Array.from({ length: r }, () => new Float64Array(r));
   for (let k = 0; k < r; k++) {
@@ -238,9 +211,6 @@ export function enforcePsdMatrix(M, negTol = -1e-12) {
  * 3. MEAT MATRIX BUILDERS (HC, CLUSTER, DRISCOLL-KRAAY, PANEL HAC)
  * ========================================================================== */
 
-/**
- * Builds per-observation score matrix S (N x r): S[i][j] = w_i * X[i][j] * e[i].
- */
 function buildObservationScores(X, residuals, weights) {
   const N = X.length;
   const r = N > 0 ? X[0].length : 0;
@@ -256,9 +226,6 @@ function buildObservationScores(X, residuals, weights) {
   return scores;
 }
 
-/**
- * Computes leverage diagonal h_ii = w_i * x_i' * B * x_i when needed for HC2/HC3.
- */
 function computeLeverageDiag(X, bread, weights) {
   const N = X.length;
   const r = bread.length;
@@ -281,9 +248,6 @@ function computeLeverageDiag(X, bread, weights) {
   return h;
 }
 
-/**
- * HC0 / HC1 / HC2 / HC3 Meat Matrix.
- */
 function computeHcMeat(scores, X, bread, weights, hcType, precomputedHat = null) {
   const N = scores.length;
   const r = bread.length;
@@ -315,9 +279,6 @@ function computeHcMeat(scores, X, bread, weights, hcType, precomputedHat = null)
   return meat;
 }
 
-/**
- * One-way cluster meat: sum_{c} u_c u_c', where u_c = sum_{i in c} s_i.
- */
 function computeClusterMeat(scores, clusterIds) {
   const N = scores.length;
   const r = N > 0 ? scores[0].length : 0;
@@ -348,14 +309,10 @@ function computeClusterMeat(scores, clusterIds) {
   return { meat, nClusters: groupSums.size };
 }
 
-/**
- * Driscoll-Kraay (1998) SCC meat matrix with Bartlett kernel and optional calendar-gap handling.
- */
 function computeDriscollKraayMeat(scores, timeIds, panel, maxLagInput) {
   const N = scores.length;
   const r = N > 0 ? scores[0].length : 0;
 
-  // Aggregate scores per time index
   const timeSumMap = new Map();
   for (let i = 0; i < N; i++) {
     const tId = timeIds[i];
@@ -378,7 +335,6 @@ function computeDriscollKraayMeat(scores, timeIds, panel, maxLagInput) {
       : computeAutoBartlettLag(M);
   if (M <= 1) L = 0;
 
-  // Lag 0: Omega_0 = sum_t h_t h_t'
   const meat = Array.from({ length: r }, () => new Float64Array(r));
   for (let m = 0; m < M; m++) {
     const hm = H[m];
@@ -388,7 +344,6 @@ function computeDriscollKraayMeat(scores, timeIds, panel, maxLagInput) {
     }
   }
 
-  // Calendar-step index map for numeric time axes with gaps
   const useCalendarStep =
     Boolean(panel && panel.allTimeNumeric && panel.timeStep > 0 && panel.times);
   let stepKeyToPos = null;
@@ -405,7 +360,6 @@ function computeDriscollKraayMeat(scores, timeIds, panel, maxLagInput) {
     }
   }
 
-  // Lags l = 1..L with Bartlett kernel weights w(l, L) = 1 - l / (L + 1)
   for (let l = 1; l <= L; l++) {
     const wLag = 1 - l / (L + 1);
     for (let m = 0; m < M; m++) {
@@ -437,14 +391,10 @@ function computeDriscollKraayMeat(scores, timeIds, panel, maxLagInput) {
   return { meat, nPeriods: M, lagUsed: L };
 }
 
-/**
- * Panel Newey-West HAC meat matrix (within-entity serial correlation, Bartlett kernel).
- */
 function computePanelHacMeat(scores, entityIds, timeIds, panel, maxLagInput) {
   const N = scores.length;
   const r = N > 0 ? scores[0].length : 0;
 
-  // Group observations by entity, sorted by timeId
   const byEntity = new Map();
   for (let i = 0; i < N; i++) {
     const eid = entityIds[i];
@@ -479,7 +429,6 @@ function computePanelHacMeat(scores, entityIds, timeIds, panel, maxLagInput) {
 
   for (const list of byEntity.values()) {
     const Ti = list.length;
-    // Lag 0
     for (let p = 0; p < Ti; p++) {
       const s = scores[list[p].idx];
       for (let a = 0; a < r; a++) {
@@ -539,28 +488,6 @@ function computePanelHacMeat(scores, entityIds, timeIds, panel, maxLagInput) {
  * 4. UNIFIED PANEL VCE COMPUTATION
  * ========================================================================== */
 
-/**
- * Computes parameter covariance matrix for any linear/transformed panel estimator.
- *
- * @param {object} params - {
- *   X: Array<Float64Array>,             // N x r full-rank design matrix (kept cols only)
- *   residuals: Float64Array,            // length N residuals corresponding to X
- *   bread: Array<Float64Array>,         // r x r (X'WX)^-1
- *   rss: number,                        // weighted RSS = sum w_i e_i^2
- *   dfResid: number,                    // model residual degrees of freedom
- *   vceType: string,                    // conventional | hc0..hc3 | cluster_entity | cluster_time | cluster_twoway | driscoll_kraay | hac_panel
- *   weights: Float64Array | null,       // optional observation weights
- *   hatDiag: Float64Array | null,       // optional precomputed leverages
- *   entityIds: Int32Array | null,       // length N entity indices (defaults to panel.entityOfRow)
- *   timeIds: Int32Array | null,         // length N time indices (defaults to panel.timeOfRow)
- *   panel: object | null,               // panel object for calendar step metadata
- *   smallSample: boolean,               // true => finite-sample t & DOF adjustment; false => asymptotic z
- *   absorbedEffect: "none" | "individual" | "time" | "twoways",
- *   hasIntercept: boolean,              // true if X already includes an intercept column
- *   maxLag: number | null,              // optional lag for Driscoll-Kraay / Panel HAC
- *   sigma2Override: number | null       // optional explicit sigma^2 for conventional VCE (e.g., RE GLS)
- * }
- */
 export function computePanelVce(params) {
   const {
     X,
@@ -610,9 +537,8 @@ export function computePanelVce(params) {
   let lagUsed = null;
   let psdClipped = false;
 
-  // Helper to determine non-nested parameter count for STATA xtreg/reghdfe cluster parity
   function getNonNestedParams(clusterDim, nEntActive, nTimeActive) {
-    const baseK = hasIntercept ? r : r + 1; // slopes + grand intercept
+    const baseK = hasIntercept ? r : r + 1;
     if (absorbedEffect === "none") return r;
     if (absorbedEffect === "individual") {
       if (clusterDim === "entity" || clusterDim === "twoway") return baseK;
@@ -622,7 +548,6 @@ export function computePanelVce(params) {
       if (clusterDim === "time" || clusterDim === "twoway") return baseK;
       return baseK + Math.max(0, nTimeActive - 1);
     }
-    // absorbedEffect === "twoways"
     if (clusterDim === "entity") return baseK + Math.max(0, nTimeActive - 1);
     if (clusterDim === "time") return baseK + Math.max(0, nEntActive - 1);
     if (clusterDim === "twoway") return baseK;
@@ -706,21 +631,21 @@ export function computePanelVce(params) {
       cov = scaleSquareMatrix(sandwichProduct(bread, hc0Meat), N / safeDfResid);
       dfInference = safeDfResid;
     } else {
+      // Uniform CGM / STATA reghdfe finite-sample scaling:
+      // (min(G, T) / (min(G, T) - 1)) * ((N - 1) / (N - dfNonNested)) * (M_e + M_t - M_i)
+      const minC = Math.min(Gc, Tc);
       const dfNonNested = getNonNestedParams("twoway", Gc, Tc);
       const kAdj = smallSample ? (N - 1) / Math.max(1, N - dfNonNested) : 1;
-      const sE = (Gc / (Gc - 1)) * kAdj;
-      const sT = (Tc / (Tc - 1)) * kAdj;
-      const sI = (N / Math.max(1, N - 1)) * kAdj;
+      smallSampleScale = (minC / (minC - 1)) * kAdj;
 
       const combMeat = Array.from({ length: r }, () => new Float64Array(r));
       for (let a = 0; a < r; a++) {
         for (let b = 0; b < r; b++) {
-          combMeat[a][b] =
-            sE * entRes.meat[a][b] + sT * timeRes.meat[a][b] - sI * hc0Meat[a][b];
+          combMeat[a][b] = entRes.meat[a][b] + timeRes.meat[a][b] - hc0Meat[a][b];
         }
       }
 
-      const rawV = sandwichProduct(bread, combMeat);
+      const rawV = scaleSquareMatrix(sandwichProduct(bread, combMeat), smallSampleScale);
       const psd = enforcePsdMatrix(rawV);
       cov = psd.matrix;
       psdClipped = psd.clipped;
@@ -729,8 +654,7 @@ export function computePanelVce(params) {
           "Two-way clustered covariance matrix had negative eigenvalue(s); Cameron-Gelbach-Miller PSD eigenvalue clipping was applied."
         );
       }
-      smallSampleScale = kAdj;
-      dfInference = Math.max(1, Math.min(Gc, Tc) - 1);
+      dfInference = Math.max(1, minC - 1);
     }
   } else if (vceType === "driscoll_kraay") {
     if (!timeIds) {
@@ -814,9 +738,6 @@ export function computePanelVce(params) {
  * 5. PARAMETER INFERENCE & JOINT WALD / LINEAR CONTRAST TESTS
  * ========================================================================== */
 
-/**
- * Computes SE, t/z-statistics, two-tailed p-values, and confidence intervals.
- */
 export function computeCoefficientInference(beta, cov, options = {}) {
   const r = beta.length;
   const dfInference = Math.max(1, options.dfInference || 1);
@@ -866,10 +787,6 @@ export function computeCoefficientInference(beta, cov, options = {}) {
   };
 }
 
-/**
- * Computes joint Wald test H0: beta[indices] = 0.
- * Returns both chi2 and F statistics (with exact p-value according to `useF`).
- */
 export function computeJointWaldTest(beta, cov, indices, options = {}) {
   const validIdx = (indices || []).filter(
     (idx) => idx >= 0 && idx < beta.length && Number.isFinite(beta[idx])
@@ -902,7 +819,6 @@ export function computeJointWaldTest(beta, cov, indices, options = {}) {
 
   let sol = solveLinear(VSub, bSub);
   if (!sol || sol.some((v) => !Number.isFinite(v))) {
-    // Try tiny ridge regularization if covariance sub-block is near-singular
     let maxDiag = 0;
     for (let a = 0; a < q; a++) maxDiag = Math.max(maxDiag, Math.abs(VSub[a][a]));
     const eps = 1e-12 * Math.max(1, maxDiag);
@@ -954,13 +870,6 @@ export function computeJointWaldTest(beta, cov, indices, options = {}) {
   };
 }
 
-/**
- * Computes general linear hypothesis Wald test H0: R * beta = rVec.
- * @param {Float64Array|number[]} beta - length p
- * @param {Array<Float64Array|number[]>} cov - p x p
- * @param {Array<number[]>} R - q x p contrast matrix
- * @param {number[]|null} [rVec=null] - length q RHS vector (defaults to zeros)
- */
 export function computeLinearContrastWald(beta, cov, R, rVec = null, options = {}) {
   const q = R.length;
   const p = beta.length;
@@ -987,7 +896,6 @@ export function computeLinearContrastWald(beta, cov, R, rVec = null, options = {
     diff[a] = rb - (rVec ? rVec[a] : 0);
   }
 
-  // Compute R * cov * R'
   const RV = Array.from({ length: q }, () => new Float64Array(p));
   for (let a = 0; a < q; a++) {
     for (let j = 0; j < p; j++) {
