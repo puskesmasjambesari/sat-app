@@ -3,10 +3,10 @@
  * Survival Analysis Module (4-Mode Adaptive Custom Panel) for SAT.
  *
  * Modes:
- *   1. Kaplan-Meier          (SPSS KM / JASP / R survfit & survdiff)
- *   2. Life Tables           (SPSS SURVIVAL / Lee-Desu Wilcoxon-Gehan)
+ *   1. Kaplan-Meier             (SPSS KM / JASP / R survfit & survdiff / STATA sts)
+ *   2. Life Tables              (SPSS SURVIVAL / Lee-Desu Wilcoxon-Gehan / STATA ltable)
  *   3. Cox Proportional Hazards (SPSS COXREG / STATA stcox / R coxph)
- *   4. Parametric AFT & PH   (STATA streg / R survreg / SAS PROC LIFEREG)
+ *   4. Parametric AFT & PH      (STATA streg / R survreg & flexsurv / SAS PROC LIFEREG)
  *
  * Follows SAT v2.2 Module Interface Contract (100% English UI/Output,
  * Checkbox-First Available Variables with Color-Coded Scale Badges,
@@ -82,6 +82,10 @@ function renderBadgeHtml(v) {
 
 function numOrNull(val) {
   return typeof val === "number" && Number.isFinite(val) ? val : null;
+}
+
+function formatCiPct(ciLevel) {
+  return Number((ciLevel * 100).toFixed(2));
 }
 
 function buildDefaultCustom() {
@@ -814,7 +818,7 @@ function renderSurvivalCustomPanel(mountEl, ctx) {
     <div>${modeOptionsHtml}</div>
   `;
 
-  // Pulihkan posisi scroll Available Variables
+  // Preserve Available Variables scroll position
   const availListEl = mountEl.querySelector("#surv-avail-list");
   if (availListEl) {
     availListEl.scrollTop = uiState.availScrollTop;
@@ -823,7 +827,7 @@ function renderSurvivalCustomPanel(mountEl, ctx) {
     });
   }
 
-  // Simpan status buka/tutup accordion <details>
+  // Persist open/collapsed state of <details> accordions
   mountEl.querySelectorAll("details[data-sec-id]").forEach(det => {
     det.addEventListener("toggle", () => {
       uiState.openSections[det.dataset.secId] = det.open;
@@ -867,10 +871,6 @@ function renderSurvivalCustomPanel(mountEl, ctx) {
         }
       } else {
         c[slot] = selArr[0];
-        if (slot === "clusterVar" && !c.clusterVar) {
-          if (c.coxVce === "cluster") c.coxVce = "oim";
-          if (c.paramVce === "cluster") c.paramVce = "oim";
-        }
       }
       uiState.selectedAvail.clear();
       clearErrors();
@@ -1201,6 +1201,9 @@ function buildCaseSummaryBlock(dataset, id = "tbl_case_summary") {
   if (dataset.hasLeftTruncation) {
     notes.push("Left-truncated (delayed entry) observations evaluated using counting-process risk sets.");
   }
+  if (dataset.hasOffset && dataset.offsetVar) {
+    notes.push(`Offset variable: ${dataset.offsetVar} (fixed coefficient = 1).`);
+  }
 
   return {
     id,
@@ -1311,7 +1314,12 @@ function runModeKaplanMeier(dataContext, c, ciLevel, runtime) {
   });
 
   const blocks = [];
-  const ciPct = Math.round(ciLevel * 100);
+  const ciPct = formatCiPct(ciLevel);
+  const isPweight = dataset.weightType === "pweight";
+  const countFmt = isPweight ? "number" : "integer";
+  const groupColLabel = c.strataVar && c.kmFactorVar
+    ? `${c.strataVar} | ${c.kmFactorVar}`
+    : (c.kmFactorVar || c.strataVar || "Group");
 
   for (const w of dataset.warnings) {
     blocks.push({ id: `warn_${blocks.length}`, type: "notice", level: "warning", message: w });
@@ -1335,19 +1343,23 @@ function runModeKaplanMeier(dataContext, c, ciLevel, runtime) {
         censPct: kmRes.overall.censoredPct
       });
     }
+    const kmCaseNotes = [`Event definition: ${dataset.eventDescription}. Valid N = ${dataset.n}; Excluded = ${dataset.nExcluded}.`];
+    if (dataset.hasWeights) {
+      kmCaseNotes.push(`Weighted analysis (${dataset.weightType}); unweighted events = ${dataset.nEventsUnweighted}.`);
+    }
     blocks.push({
       id: "tbl_km_case_summary",
       type: "table",
       title: "Case Processing Summary",
       columns: [
-        { key: "group", label: c.kmFactorVar || "Group", align: "left", format: "text" },
-        { key: "totalN", label: "Total N", align: "right", format: dataset.weightType === "pweight" ? "number" : "integer", decimals: 2 },
-        { key: "events", label: "N of Events", align: "right", format: dataset.weightType === "pweight" ? "number" : "integer", decimals: 2 },
-        { key: "censored", label: "Censored N", align: "right", format: dataset.weightType === "pweight" ? "number" : "integer", decimals: 2 },
+        { key: "group", label: groupColLabel, align: "left", format: "text" },
+        { key: "totalN", label: "Total N", align: "right", format: countFmt, decimals: 2 },
+        { key: "events", label: "N of Events", align: "right", format: countFmt, decimals: 2 },
+        { key: "censored", label: "Censored N", align: "right", format: countFmt, decimals: 2 },
         { key: "censPct", label: "Censored (%)", align: "right", format: "number", decimals: 1 }
       ],
       rows,
-      footnotes: [`Event definition: ${dataset.eventDescription}. Valid N = ${dataset.n}; Excluded = ${dataset.nExcluded}.`]
+      footnotes: kmCaseNotes
     });
   }
 
@@ -1375,7 +1387,7 @@ function runModeKaplanMeier(dataContext, c, ciLevel, runtime) {
       type: "table",
       title: `Means and Medians for Survival Time (${ciPct}% CI)`,
       columns: [
-        { key: "group", label: c.kmFactorVar || "Group", align: "left", format: "text" },
+        { key: "group", label: groupColLabel, align: "left", format: "text" },
         { key: "mean", label: "Mean", align: "right", format: "number", decimals: 3 },
         { key: "meanSe", label: "Mean SE", align: "right", format: "number", decimals: 3 },
         { key: "meanLo", label: "Mean Lower", align: "right", format: "number", decimals: 3 },
@@ -1409,7 +1421,7 @@ function runModeKaplanMeier(dataContext, c, ciLevel, runtime) {
       type: "table",
       title: "Survival Time Percentiles",
       columns: [
-        { key: "group", label: c.kmFactorVar || "Group", align: "left", format: "text" },
+        { key: "group", label: groupColLabel, align: "left", format: "text" },
         { key: "p25", label: "25% (S=0.75)", align: "right", format: "number", decimals: 3 },
         { key: "p25Se", label: "SE", align: "right", format: "number", decimals: 3 },
         { key: "p50", label: "50% (Median)", align: "right", format: "number", decimals: 3 },
@@ -1424,6 +1436,10 @@ function runModeKaplanMeier(dataContext, c, ciLevel, runtime) {
 
   // 4. Overall Comparisons (Log-Rank, Breslow, Tarone-Ware, Peto-Peto, Fleming-Harrington)
   if (kmRes.comparisons.length > 0) {
+    const compNotes = ["Test of equality of survival distributions across factor levels."];
+    if (isPweight) {
+      compNotes.push("Weighted hypergeometric log-rank variance is exact for unweighted/frequency-weighted data and approximate under probability weights (pweight); consider Cox PH with robust VCE for survey-weighted inference.");
+    }
     blocks.push({
       id: "tbl_km_comparisons",
       type: "table",
@@ -1440,7 +1456,7 @@ function runModeKaplanMeier(dataContext, c, ciLevel, runtime) {
         df: r.df,
         p: numOrNull(r.p)
       })),
-      footnotes: ["Test of equality of survival distributions across factor levels."]
+      footnotes: compNotes
     });
   }
 
@@ -1534,9 +1550,9 @@ function runModeKaplanMeier(dataContext, c, ciLevel, runtime) {
           events: pt.nEvents,
           censored: pt.nCensored,
           surv: pt.surv,
-          se: pt.se,
-          ciLow: pt.ciLow,
-          ciHigh: pt.ciHigh,
+          se: numOrNull(pt.se),
+          ciLow: numOrNull(pt.ciLow),
+          ciHigh: numOrNull(pt.ciHigh),
           cumHaz: pt.cumHaz
         });
       }
@@ -1546,11 +1562,11 @@ function runModeKaplanMeier(dataContext, c, ciLevel, runtime) {
       type: "table",
       title: `Survival Table (Product-Limit & Nelson-Aalen, ${ciPct}% ${c.kmCiType} CI)`,
       columns: [
-        { key: "group", label: "Group", align: "left", format: "text" },
+        { key: "group", label: groupColLabel, align: "left", format: "text" },
         { key: "time", label: c.timeVar, align: "right", format: "number", decimals: 3 },
-        { key: "nRisk", label: "At Risk", align: "right", format: "integer" },
-        { key: "events", label: "Events", align: "right", format: "integer" },
-        { key: "censored", label: "Censored", align: "right", format: "integer" },
+        { key: "nRisk", label: "At Risk", align: "right", format: countFmt, decimals: 2 },
+        { key: "events", label: "Events", align: "right", format: countFmt, decimals: 2 },
+        { key: "censored", label: "Censored", align: "right", format: countFmt, decimals: 2 },
         { key: "surv", label: "Survival S(t)", align: "right", format: "number", decimals: 4 },
         { key: "se", label: "SE", align: "right", format: "number", decimals: 4 },
         { key: "ciLow", label: "CI Lower", align: "right", format: "number", decimals: 4 },
@@ -1558,7 +1574,7 @@ function runModeKaplanMeier(dataContext, c, ciLevel, runtime) {
         { key: "cumHaz", label: "Cum. Hazard", align: "right", format: "number", decimals: 4 }
       ],
       rows,
-      footnotes: ["Standard errors via Greenwood's formula; Cumulative Hazard via Nelson-Aalen estimator."]
+      footnotes: ["Standard errors via Greenwood's formula (undefined when S(t) = 0); Cumulative Hazard via Nelson-Aalen estimator."]
     });
   }
 
@@ -1630,7 +1646,7 @@ function runModeKaplanMeier(dataContext, c, ciLevel, runtime) {
 
   return {
     title: "Survival Analysis — Kaplan-Meier",
-    subtitle: `Time: ${c.timeVar} | Status: ${c.statusVar} (Event = ${dataset.eventDescription})${c.kmFactorVar ? ` | Factor: ${c.kmFactorVar}` : ""}`,
+    subtitle: `Time: ${c.timeVar} | Status: ${c.statusVar} (Event = ${dataset.eventDescription})${c.kmFactorVar ? ` | Factor: ${c.kmFactorVar}` : ""}${c.strataVar ? ` | Strata: ${c.strataVar}` : ""}`,
     meta: { nUsed: dataset.n, nExcluded: dataset.nExcluded },
     blocks
   };
@@ -1665,6 +1681,7 @@ function runModeLifeTables(dataContext, c, runtime) {
   });
 
   const blocks = [];
+  const cntDec = dataset.weightType === "pweight" ? 2 : 1;
   blocks.push(buildCaseSummaryBlock(dataset, "tbl_lt_case"));
 
   if (c.ltTable) {
@@ -1694,10 +1711,10 @@ function runModeLifeTables(dataContext, c, runtime) {
       columns: [
         { key: "group", label: c.kmFactorVar || "Group", align: "left", format: "text" },
         { key: "start", label: "Interval Start", align: "right", format: "number", decimals: 2 },
-        { key: "entering", label: "Entering", align: "right", format: "number", decimals: 1 },
-        { key: "withdrawing", label: "Withdrawing", align: "right", format: "number", decimals: 1 },
-        { key: "exposed", label: "Exposed to Risk", align: "right", format: "number", decimals: 1 },
-        { key: "events", label: "Terminal Events", align: "right", format: "number", decimals: 1 },
+        { key: "entering", label: "Entering", align: "right", format: "number", decimals: cntDec },
+        { key: "withdrawing", label: "Withdrawing", align: "right", format: "number", decimals: cntDec },
+        { key: "exposed", label: "Exposed to Risk", align: "right", format: "number", decimals: cntDec },
+        { key: "events", label: "Terminal Events", align: "right", format: "number", decimals: cntDec },
         { key: "propTerm", label: "Prop. Term.", align: "right", format: "number", decimals: 3 },
         { key: "propSurv", label: "Prop. Surv.", align: "right", format: "number", decimals: 3 },
         { key: "cumSurv", label: "Cum. Surv.", align: "right", format: "number", decimals: 3 },
@@ -1717,8 +1734,8 @@ function runModeLifeTables(dataContext, c, runtime) {
       title: "Median Survival Time",
       columns: [
         { key: "group", label: c.kmFactorVar || "Group", align: "left", format: "text" },
-        { key: "totalN", label: "Total N", align: "right", format: "number", decimals: 1 },
-        { key: "events", label: "Terminal Events", align: "right", format: "number", decimals: 1 },
+        { key: "totalN", label: "Total N", align: "right", format: "number", decimals: cntDec },
+        { key: "events", label: "Terminal Events", align: "right", format: "number", decimals: cntDec },
         { key: "median", label: "Median Survival Time", align: "right", format: "text" }
       ],
       rows: ltRes.groups.map(g => ({
@@ -1871,7 +1888,8 @@ function runModeCoxPh(dataContext, c, ciLevel, runtime) {
   });
   const fit = stepRes.finalFit;
   const blocks = [];
-  const ciPct = Math.round(ciLevel * 100);
+  const ciPct = formatCiPct(ciLevel);
+  const isPweight = dataset.weightType === "pweight";
 
   for (const w of [...dataset.warnings, ...fit.warnings]) {
     blocks.push({ id: `warn_cox_${blocks.length}`, type: "notice", level: "warning", message: w });
@@ -1933,6 +1951,12 @@ function runModeCoxPh(dataContext, c, ciLevel, runtime) {
 
   // 4. Omnibus Tests of Model Coefficients
   if (c.coxOmnibus) {
+    const omniNotes = [
+      `−2 Log ${isPweight ? "Pseudo-" : ""}Likelihood: Null = ${fit.neg2LLNull.toFixed(3)}, Full = ${fit.neg2LL.toFixed(3)}. Ties method: ${fit.ties}.${c.strataVar ? ` Stratified by ${c.strataVar}.` : ""}${c.offsetVar ? ` Offset: ${c.offsetVar}.` : ""}`
+    ];
+    if (isPweight) {
+      omniNotes.push("Under probability weights (pweight), likelihood-ratio statistics are pseudo-LR; use the robust/cluster Wald test for primary inference.");
+    }
     blocks.push({
       id: "tbl_cox_omnibus",
       type: "table",
@@ -1944,13 +1968,11 @@ function runModeCoxPh(dataContext, c, ciLevel, runtime) {
         { key: "p", label: "Sig.", align: "right", format: "pvalue", decimals: 3 }
       ],
       rows: [
-        { test: "Likelihood Ratio Test (Change from Null)", chiSq: numOrNull(fit.lrt.stat), df: fit.lrt.df, p: numOrNull(fit.lrt.p) },
+        { test: `${isPweight ? "Pseudo-" : ""}Likelihood Ratio Test (Change from Null)`, chiSq: numOrNull(fit.lrt.stat), df: fit.lrt.df, p: numOrNull(fit.lrt.p) },
         { test: "Overall Score (Log-Rank) Test", chiSq: numOrNull(fit.scoreTest.stat), df: fit.scoreTest.df, p: numOrNull(fit.scoreTest.p) },
         { test: `Wald Test (${fit.vceType.toUpperCase()} VCE)`, chiSq: numOrNull(fit.waldTest.stat), df: fit.waldTest.df, p: numOrNull(fit.waldTest.p) }
       ],
-      footnotes: [
-        `−2 Log Likelihood: Null = ${fit.neg2LLNull.toFixed(3)}, Full = ${fit.neg2LL.toFixed(3)}. Ties method: ${fit.ties}.${c.strataVar ? ` Stratified by ${c.strataVar}.` : ""}`
-      ]
+      footnotes: omniNotes
     });
   }
 
@@ -1962,6 +1984,9 @@ function runModeCoxPh(dataContext, c, ciLevel, runtime) {
       : fit.vceType === "robust"
         ? "Lin-Wei robust sandwich standard errors."
         : "Model-based Observed Information Matrix (OIM) standard errors.";
+    const pNotes = [vceNote];
+    if (c.offsetVar) pNotes.push(`Offset variable: ${c.offsetVar} (fixed coefficient = 1).`);
+    pNotes.push(`Converged in ${fit.iterations} iterations.`);
 
     blocks.push({
       id: "tbl_cox_params",
@@ -1989,7 +2014,7 @@ function runModeCoxPh(dataContext, c, ciLevel, runtime) {
         ciLow: numOrNull(r.ciLow),
         ciHigh: numOrNull(r.ciHigh)
       })),
-      footnotes: [vceNote, `Converged in ${fit.iterations} iterations.`]
+      footnotes: pNotes
     });
   }
 
@@ -1998,8 +2023,8 @@ function runModeCoxPh(dataContext, c, ciLevel, runtime) {
     runtime.reportProgress("Computing Harrell's C-Index and fit criteria...");
     const fm = computeCoxFitMetrics(dataset, fit);
     const rows = [
-      { metric: "Log Partial Likelihood (Null)", value: numOrNull(fm.logLikNull) },
-      { metric: "Log Partial Likelihood (Full)", value: numOrNull(fm.logLikFull) },
+      { metric: `Log Partial ${isPweight ? "Pseudo-" : ""}Likelihood (Null)`, value: numOrNull(fm.logLikNull) },
+      { metric: `Log Partial ${isPweight ? "Pseudo-" : ""}Likelihood (Full)`, value: numOrNull(fm.logLikFull) },
       { metric: "AIC", value: numOrNull(fm.aic) },
       { metric: "AICc (Event-Adjusted)", value: numOrNull(fm.aicc) },
       { metric: "BIC (Volinsky-Raftery, d = Events)", value: numOrNull(fm.bicEvents) },
@@ -2024,7 +2049,10 @@ function runModeCoxPh(dataContext, c, ciLevel, runtime) {
         { key: "value", label: "Value", align: "right", format: "number", decimals: 4 }
       ],
       rows,
-      footnotes: ["Volinsky-Raftery BIC penalizes by ln(number of events), matching R survival and STATA stcox."]
+      footnotes: [
+        "Volinsky-Raftery BIC penalizes by ln(number of events), matching R survival; BIC (Total N) matches STATA estat ic.",
+        dataset.hasLeftTruncation ? "Harrell's C-Index accounts for counting-process left-truncation (Start Time < event time)." : ""
+      ].filter(Boolean)
     });
   }
 
@@ -2041,8 +2069,8 @@ function runModeCoxPh(dataContext, c, ciLevel, runtime) {
         { key: "df", label: "df", align: "right", format: "integer" },
         { key: "waldChiSq", label: "Wald Chi-Square", align: "right", format: "number", decimals: 3 },
         { key: "waldP", label: "Wald Sig.", align: "right", format: "pvalue", decimals: 3 },
-        { key: "lrChiSq", label: "LR Chi-Square", align: "right", format: "number", decimals: 3 },
-        { key: "lrP", label: "LR Sig.", align: "right", format: "pvalue", decimals: 3 }
+        { key: "lrChiSq", label: isPweight ? "Pseudo-LR Chi-Square" : "LR Chi-Square", align: "right", format: "number", decimals: 3 },
+        { key: "lrP", label: isPweight ? "Pseudo-LR Sig." : "LR Sig.", align: "right", format: "pvalue", decimals: 3 }
       ],
       rows: t3.map(r => ({
         term: r.term,
@@ -2100,7 +2128,7 @@ function runModeCoxPh(dataContext, c, ciLevel, runtime) {
             ],
             rows: zRows,
             footnotes: [
-              `Exact Grambsch-Therneau (1994) score test with per-event-time information matrices (R survival::cox.zph v3 / STATA estat phtest parity). Time transform: ${zphRes.transform}.`
+              `Exact Grambsch-Therneau (1994) score test with per-event-time information matrices (R survival::cox.zph v3 parity; rho matches STATA estat phtest). Time transform: ${zphRes.transform}.`
             ]
           });
         } else {
@@ -2160,7 +2188,7 @@ function runModeCoxPh(dataContext, c, ciLevel, runtime) {
       columns: [
         { key: "stratum", label: "Stratum", align: "left", format: "text" },
         { key: "time", label: c.timeVar, align: "right", format: "number", decimals: 3 },
-        { key: "events", label: "Events", align: "right", format: "number", decimals: 0 },
+        { key: "events", label: "Events", align: "right", format: "number", decimals: isPweight ? 2 : 0 },
         { key: "cumH0", label: "H₀(t) [X=0]", align: "right", format: "number", decimals: 4 },
         { key: "surv0", label: "S₀(t) [X=0]", align: "right", format: "number", decimals: 4 },
         { key: "cumHMean", label: "H(t) [Mean X]", align: "right", format: "number", decimals: 4 },
@@ -2201,7 +2229,9 @@ function runModeCoxPh(dataContext, c, ciLevel, runtime) {
             deviance: r.deviance,
             maxStdDfbeta: r.maxStdDfbeta
           })),
-          footnotes: [`Flagged cases with |Deviance Residual| > 2.5 or Max |Standardized DFBETA| > ${casewise.dfbCutoff.toFixed(3)} (top 30 shown).`]
+          footnotes: [
+            `Flagged cases with |Deviance Residual| > 2.5 or Max |Standardized DFBETA| > ${casewise.dfbCutoff.toFixed(3)} (top 30 shown). Standardized DFBETA is scaled by model-based SE.`
+          ]
         });
       } else {
         blocks.push({
@@ -2291,7 +2321,7 @@ function runModeCoxPh(dataContext, c, ciLevel, runtime) {
 
   return {
     title: "Survival Analysis — Cox Proportional Hazards",
-    subtitle: `Time: ${c.timeVar} | Ties: ${c.coxTies} | VCE: ${fit.vceType.toUpperCase()}${c.strataVar ? ` | Strata: ${c.strataVar}` : ""}`,
+    subtitle: `Time: ${c.timeVar} | Ties: ${c.coxTies} | VCE: ${fit.vceType.toUpperCase()}${c.strataVar ? ` | Strata: ${c.strataVar}` : ""}${c.offsetVar ? ` | Offset: ${c.offsetVar}` : ""}`,
     meta: { nUsed: dataset.n, nExcluded: dataset.nExcluded },
     blocks
   };
@@ -2349,8 +2379,9 @@ function runModeParametric(dataContext, c, ciLevel, runtime) {
   });
 
   const blocks = [];
-  const ciPct = Math.round(ciLevel * 100);
+  const ciPct = formatCiPct(ciLevel);
   const isPH = fit.distMeta.metric === "PH";
+  const isPweight = dataset.weightType === "pweight";
   const ratioHeader = isPH ? "Hazard Ratio" : "Time Ratio";
 
   for (const w of [...dataset.warnings, ...fit.warnings]) {
@@ -2379,23 +2410,36 @@ function runModeParametric(dataContext, c, ciLevel, runtime) {
     const rows = [
       { metric: "Distribution", value: fit.distMeta.label },
       { metric: "Parameterization", value: isPH ? "Proportional Hazards (PH)" : "Accelerated Failure Time (AFT)" },
-      { metric: "Log-Likelihood (Null Model)", value: fit.logLikNull.toFixed(4) },
-      { metric: "Log-Likelihood (Full Model)", value: fit.logLik.toFixed(4) },
-      { metric: "Likelihood Ratio Chi-Square", value: fit.lrt.df > 0 ? `${fit.lrt.stat.toFixed(3)} (df = ${fit.lrt.df}, p = ${fit.lrt.p < 0.001 ? "< .001" : fit.lrt.p.toFixed(3)})` : "—" },
+      { metric: `Log ${isPweight ? "Pseudo-" : ""}Likelihood (Null Model)`, value: fit.logLikNull.toFixed(4) },
+      { metric: `Log ${isPweight ? "Pseudo-" : ""}Likelihood (Full Model)`, value: fit.logLik.toFixed(4) },
+      { metric: isPweight ? "Pseudo-LR Chi-Square" : "Likelihood Ratio Chi-Square", value: fit.lrt.df > 0 ? `${fit.lrt.stat.toFixed(3)} (df = ${fit.lrt.df}, p = ${fit.lrt.p < 0.001 ? "< .001" : fit.lrt.p.toFixed(3)})` : "—" },
       { metric: `Wald Chi-Square (${fit.vceType.toUpperCase()})`, value: fit.waldTest.df > 0 ? `${fit.waldTest.stat.toFixed(3)} (df = ${fit.waldTest.df}, p = ${fit.waldTest.p < 0.001 ? "< .001" : fit.waldTest.p.toFixed(3)})` : "—" },
       { metric: "AIC", value: fit.aic.toFixed(3) },
       { metric: "AICc", value: Number.isFinite(fit.aicc) ? fit.aicc.toFixed(3) : "—" },
-      { metric: "BIC", value: fit.bic.toFixed(3) }
+      { metric: `BIC (N = ${fit.nForIc})`, value: fit.bic.toFixed(3) }
     ];
     if (Number.isFinite(fit.mcfaddenR2)) {
       rows.push({ metric: "McFadden Pseudo R²", value: fit.mcfaddenR2.toFixed(4) });
     }
     if (c.paramCIndex) {
-      const ci = computeHarrellCIndex(dataset.times, dataset.events, dataset.weights, fit.riskScores);
+      const ci = computeHarrellCIndex(dataset.times, dataset.events, dataset.weights, fit.riskScores, {
+        startTimes: dataset.startTimes,
+        hasLeftTruncation: dataset.hasLeftTruncation,
+        weightType: dataset.weightType
+      });
       if (Number.isFinite(ci.cIndex)) {
         rows.push({ metric: "Harrell's C-Index (SE)", value: `${ci.cIndex.toFixed(4)} (${ci.se.toFixed(4)})` });
       }
     }
+    const fitNotes = [
+      `All log-likelihoods are evaluated on the T-scale for cross-distribution comparability (R survreg/flexsurv parity). BIC & AICc use N = ${fit.nForIc}.`
+    ];
+    if (c.offsetVar) fitNotes.push(`Offset variable: ${c.offsetVar} (fixed coefficient = 1 in linear predictor).`);
+    if (isPweight) fitNotes.push("Under probability weights (pweight), likelihood-ratio statistics are pseudo-LR; use the robust/cluster Wald test for primary inference.");
+    if (c.paramCIndex && dataset.hasLeftTruncation) {
+      fitNotes.push("Harrell's C-Index accounts for counting-process left-truncation (Start Time < event time).");
+    }
+
     blocks.push({
       id: "tbl_par_fit",
       type: "table",
@@ -2405,12 +2449,17 @@ function runModeParametric(dataContext, c, ciLevel, runtime) {
         { key: "value", label: "Value", align: "right", format: "text" }
       ],
       rows,
-      footnotes: ["All log-likelihoods are evaluated on the T-scale for cross-distribution comparability (R survreg / STATA streg parity)."]
+      footnotes: fitNotes
     });
   }
 
   // 4. Parameter Estimates (Primary Metric)
   if (c.paramParams) {
+    const paramNotes = [
+      `${isPH ? "Hazard Ratio = exp(B)" : "Time Ratio (Acceleration Factor) = exp(B)"}. VCE: ${fit.vceType.toUpperCase()}${fit.numClusters ? ` (${fit.numClusters} clusters)` : ""}. Converged in ${fit.iterations} iterations.`
+    ];
+    if (c.offsetVar) paramNotes.push(`Offset variable: ${c.offsetVar} (fixed coefficient = 1).`);
+
     blocks.push({
       id: "tbl_par_params",
       type: "table",
@@ -2435,12 +2484,9 @@ function runModeParametric(dataContext, c, ciLevel, runtime) {
         ciLow: numOrNull(r.ciLow),
         ciHigh: numOrNull(r.ciHigh)
       })),
-      footnotes: [
-        `${isPH ? "Hazard Ratio = exp(B)" : "Time Ratio (Acceleration Factor) = exp(B)"}. VCE: ${fit.vceType.toUpperCase()}${fit.numClusters ? ` (${fit.numClusters} clusters)` : ""}. Converged in ${fit.iterations} iterations.`
-      ]
+      footnotes: paramNotes
     });
 
-    // Ancillary Parameters Table
     if (fit.ancillaryRows.length > 0) {
       blocks.push({
         id: "tbl_par_ancillary",
@@ -2507,7 +2553,7 @@ function runModeParametric(dataContext, c, ciLevel, runtime) {
         { key: "rank", label: "Rank", align: "right", format: "integer" },
         { key: "label", label: "Distribution", align: "left", format: "text" },
         { key: "k", label: "k", align: "right", format: "integer" },
-        { key: "logLik", label: "Log-Lik", align: "right", format: "number", decimals: 3 },
+        { key: "logLik", label: isPweight ? "Log Pseudo-Lik" : "Log-Lik", align: "right", format: "number", decimals: 3 },
         { key: "aic", label: "AIC", align: "right", format: "number", decimals: 3 },
         { key: "deltaAic", label: "ΔAIC", align: "right", format: "number", decimals: 3 },
         { key: "akaikeWeight", label: "Akaike Wt", align: "right", format: "number", decimals: 3 },
@@ -2523,7 +2569,7 @@ function runModeParametric(dataContext, c, ciLevel, runtime) {
         akaikeWeight: numOrNull(r.akaikeWeight),
         bic: numOrNull(r.bic)
       })),
-      footnotes: ["Lower AIC/BIC indicates better relative fit; all distributions evaluated on identical T-scale log-likelihood."]
+      footnotes: [`Lower AIC/BIC indicates better relative fit; all distributions evaluated on identical T-scale log-likelihood (BIC N = ${fit.nForIc}).`]
     });
   }
 
@@ -2541,8 +2587,8 @@ function runModeParametric(dataContext, c, ciLevel, runtime) {
           { key: "df", label: "df", align: "right", format: "integer" },
           { key: "waldChiSq", label: "Wald Chi-Square", align: "right", format: "number", decimals: 3 },
           { key: "waldP", label: "Wald Sig.", align: "right", format: "pvalue", decimals: 3 },
-          { key: "lrChiSq", label: "LR Chi-Square", align: "right", format: "number", decimals: 3 },
-          { key: "lrP", label: "LR Sig.", align: "right", format: "pvalue", decimals: 3 }
+          { key: "lrChiSq", label: isPweight ? "Pseudo-LR Chi-Square" : "LR Chi-Square", align: "right", format: "number", decimals: 3 },
+          { key: "lrP", label: isPweight ? "Pseudo-LR Sig." : "LR Sig.", align: "right", format: "pvalue", decimals: 3 }
         ],
         rows: t3.map(r => ({
           term: r.term,
@@ -2602,7 +2648,7 @@ function runModeParametric(dataContext, c, ciLevel, runtime) {
 
   return {
     title: `Survival Analysis — Parametric (${fit.distMeta.label})`,
-    subtitle: `Time: ${c.timeVar} | VCE: ${fit.vceType.toUpperCase()}`,
+    subtitle: `Time: ${c.timeVar} | VCE: ${fit.vceType.toUpperCase()}${c.offsetVar ? ` | Offset: ${c.offsetVar}` : ""}`,
     meta: { nUsed: dataset.n, nExcluded: dataset.nExcluded },
     blocks
   };
@@ -2619,7 +2665,7 @@ export default {
     category: "regression",
     engine: "js-worker",
     requiresData: true,
-    version: "1.0.0",
+    version: "1.1.0",
     customPanel: true
   },
 
