@@ -4,10 +4,7 @@
  *
  * Estimators:
  *  - fitPanelFgls   : Feasible GLS (STATA `xtgls` / EViews EGLS)
- *                     Supports iid / heteroskedastic / correlated (SUR-Parks) panels,
- *                     independent / common AR(1) / panel-specific AR(1), and iterative IGLS.
  *  - fitPanelPcse   : Panel-Corrected Standard Errors (Beck & Katz, 1995; STATA `xtpcse`)
- *                     Supports OLS & Prais-Winsten AR(1)/PSAR(1), pairwise/casewise/hetonly Sigma.
  *  - fitFamaMacBeth : Fama-MacBeth (1973) Two-Step Cross-Sectional Regression
  *                     (STATA `xtfmb` / Python `linearmodels`) with Classical or Newey-West SE.
  */
@@ -86,7 +83,8 @@ function clampRho(val) {
 
 /**
  * Estimates common AR(1) or panel-specific AR(1) coefficients from residuals
- * using consecutive calendar lag pairs (gap-aware).
+ * using consecutive calendar lag pairs (STATA `xtpcse` / `xtgls` default `rhotype(regress)` parity:
+ * common AR(1) is the pair-count-weighted mean of per-entity OLS AR(1) slopes).
  */
 function estimateAr1Params(residuals, panel, corrType) {
   const { N, G, lag1Idx, entityOfRow } = panel;
@@ -120,7 +118,21 @@ function estimateAr1Params(residuals, panel, corrType) {
     cntG[g]++;
   }
 
-  const commonRho = denAll > 1e-18 ? clampRho(numAll / denAll) : 0;
+  // Pair-count-weighted average of per-entity regress AR(1) slopes (matches STATA xtpcse/xtgls)
+  let sumWeightedRho = 0;
+  let sumWeightPairs = 0;
+  for (let g = 0; g < G; g++) {
+    if (cntG[g] >= 2 && denG[g] > 1e-18) {
+      const rG = numG[g] / denG[g];
+      sumWeightedRho += cntG[g] * rG;
+      sumWeightPairs += cntG[g];
+    }
+  }
+
+  const fallbackPooled = denAll > 1e-18 ? numAll / denAll : 0;
+  const commonRho = clampRho(
+    sumWeightPairs > 0 ? sumWeightedRho / sumWeightPairs : fallbackPooled
+  );
 
   if (corrType === "ar1") {
     rhoByEntity.fill(commonRho);
@@ -134,10 +146,6 @@ function estimateAr1Params(residuals, panel, corrType) {
   return { rhoByEntity, commonRho, nPairsTotal: nPairsAll };
 }
 
-/**
- * Applies gap-aware Prais-Winsten transformation to y and X (N x P).
- * Preserves all N observations and returns Jacobian log-det adjustment for MLE/FGLS LL.
- */
 function applyPraisWinsten(y, X, panel, rhoByEntity) {
   const { N, lag1Idx, entityOfRow } = panel;
   const P = X[0].length;
@@ -168,9 +176,6 @@ function applyPraisWinsten(y, X, panel, rhoByEntity) {
   return { yStar, XStar, logJacobian };
 }
 
-/**
- * Computes raw-scale linear predictor X_kept * beta_slopes.
- */
 function computeSlopePredictor(X, keptMeta, beta) {
   const N = X.length;
   const xb = new Float64Array(N);
@@ -193,9 +198,6 @@ function computeSlopePredictor(X, keptMeta, beta) {
   return { xb, slopeIdx };
 }
 
-/**
- * Builds standardized parameter rows including omitted collinear variables.
- */
 function buildAdvancedParameterRows(allMeta, keptCols, beta, inference, omittedReasonFn = null) {
   const posMap = new Map();
   keptCols.forEach((c, pos) => posMap.set(c, pos));
@@ -249,20 +251,6 @@ function buildAdvancedParameterRows(allMeta, keptCols, beta, inference, omittedR
  * 2. FEASIBLE GLS (STATA xtgls / EVIEWS EGLS PARITY)
  * ========================================================================== */
 
-/**
- * Fits Panel Feasible Generalized Least Squares (FGLS / Iterative IGLS).
- *
- * @param {object} panel
- * @param {object} options - {
- *   includeIntercept: true,
- *   fglsPanels: "heteroskedastic" | "iid" | "correlated",
- *   fglsCorr: "independent" | "ar1" | "psar1",
- *   fglsIterative: false,
- *   maxIter: 25,
- *   smallSample: false,
- *   ciLevel: 95
- * }
- */
 export function fitPanelFgls(panel, options = {}) {
   const includeIntercept =
     options.includeIntercept !== undefined ? Boolean(options.includeIntercept) : true;
@@ -276,7 +264,6 @@ export function fitPanelFgls(panel, options = {}) {
   const { N, G, T, y, X, colSpecs, termSpecs, entities, times, entityOfRow, structure } = panel;
   const warnings = [];
 
-  // Validate Cross-Section SUR / Parks feasibility
   if (panelError === "correlated") {
     if (!structure.isBalanced) {
       warnings.push(
@@ -312,8 +299,10 @@ export function fitPanelFgls(panel, options = {}) {
     });
   }
 
-  // Step 0: Initial OLS to identify rank-revealed basis and initial residuals
-  const ols0 = qrSolveRankRevealing(XDesignFull, y, null, { relTol: 1e-7 });
+  const ols0 = qrSolveRankRevealing(XDesignFull, y, null, {
+    relTol: 1e-7,
+    lockFirstCol: includeIntercept
+  });
   const r = ols0.rank;
   if (r === 0 || N <= r) {
     return {
@@ -343,7 +332,6 @@ export function fitPanelFgls(panel, options = {}) {
     iterationsRun = iter + 1;
     const prevBeta = Float64Array.from(beta);
 
-    // 1) AR(1) / PSAR(1) estimation & Prais-Winsten transformation
     let yWork = y;
     let XWork = XKeptRaw;
     let logJac = 0;
@@ -355,9 +343,11 @@ export function fitPanelFgls(panel, options = {}) {
       XWork = pw.XStar;
       logJac = pw.logJacobian;
 
-      // Recompute transformed residuals using current beta (or 1-step PW OLS on iter 0)
       if (iter === 0) {
-        const pwOls = qrSolveRankRevealing(XWork, yWork, null, { relTol: 1e-8 });
+        const pwOls = qrSolveRankRevealing(XWork, yWork, null, {
+          relTol: 1e-8,
+          lockFirstCol: includeIntercept
+        });
         beta = pwOls.beta;
         residualsStar = pwOls.residuals;
       } else {
@@ -372,9 +362,11 @@ export function fitPanelFgls(panel, options = {}) {
       residualsStar = residualsRaw;
     }
 
-    // 2) Cross-sectional covariance step
     if (panelError === "iid") {
-      const qr = qrSolveRankRevealing(XWork, yWork, null, { relTol: 1e-8 });
+      const qr = qrSolveRankRevealing(XWork, yWork, null, {
+        relTol: 1e-8,
+        lockFirstCol: includeIntercept
+      });
       beta = qr.beta;
       residualsStar = qr.residuals;
       const sigma2 = Math.max(1e-18, qr.rss / N);
@@ -387,7 +379,6 @@ export function fitPanelFgls(panel, options = {}) {
       rssWeighted = qr.rss;
       logLik = -0.5 * N * (Math.log(2 * Math.PI) + 1 + Math.log(sigma2)) + logJac;
     } else if (panelError === "heteroskedastic") {
-      // Estimate per-entity variance sigma_g^2 = (1 / T_g) * sum e*_gt^2
       const sig2G = new Float64Array(G);
       let globalRSS = 0;
       for (let i = 0; i < N; i++) globalRSS += residualsStar[i] * residualsStar[i];
@@ -407,7 +398,10 @@ export function fitPanelFgls(panel, options = {}) {
       const invVarW = new Float64Array(N);
       for (let i = 0; i < N; i++) invVarW[i] = 1 / sig2G[entityOfRow[i]];
 
-      const qr = qrSolveRankRevealing(XWork, yWork, invVarW, { relTol: 1e-8 });
+      const qr = qrSolveRankRevealing(XWork, yWork, invVarW, {
+        relTol: 1e-8,
+        lockFirstCol: includeIntercept
+      });
       beta = qr.beta;
       residualsStar = qr.residuals;
       rssWeighted = qr.rss;
@@ -423,8 +417,6 @@ export function fitPanelFgls(panel, options = {}) {
       for (let g = 0; g < G; g++) logDetSum += entities[g].T_i * Math.log(sig2G[g]);
       logLik = -0.5 * N * Math.log(2 * Math.PI) - 0.5 * logDetSum - 0.5 * qr.rss + logJac;
     } else {
-      // Cross-Section SUR / Parks (balanced panel, T > G)
-      // Build G x G Sigma = (1 / T) * sum_t e*_t e*_t'
       const Sigma = Array.from({ length: G }, () => new Float64Array(G));
       const eAtTime = new Float64Array(G);
 
@@ -448,7 +440,6 @@ export function fitPanelFgls(panel, options = {}) {
 
       let L = choleskyLower(Sigma);
       if (!L) {
-        // Tiny ridge stabilization for near-singular cross-sectional covariance
         let tr = 0;
         for (let g = 0; g < G; g++) tr += Sigma[g][g];
         const eps = 1e-8 * Math.max(1e-12, tr / G);
@@ -469,7 +460,6 @@ export function fitPanelFgls(panel, options = {}) {
       let logDetSigma = 0;
       for (let g = 0; g < G; g++) logDetSigma += 2 * Math.log(L[g][g]);
 
-      // Whiten each time slice: yTilde_t = L^-1 y*_t, XTilde_t = L^-1 X*_t
       const yWhite = new Float64Array(N);
       const XWhite = Array.from({ length: N }, () => new Float64Array(r));
       const rowPosByEntity = new Int32Array(G);
@@ -495,7 +485,10 @@ export function fitPanelFgls(panel, options = {}) {
         }
       }
 
-      const qr = qrSolveRankRevealing(XWhite, yWhite, null, { relTol: 1e-8 });
+      const qr = qrSolveRankRevealing(XWhite, yWhite, null, {
+        relTol: 1e-8,
+        lockFirstCol: includeIntercept
+      });
       beta = qr.beta;
       rssWeighted = qr.rss;
       const dfScale = smallSample ? N / Math.max(1, N - r) : 1;
@@ -505,7 +498,6 @@ export function fitPanelFgls(panel, options = {}) {
         return out;
       });
 
-      // Recompute transformed residuals e*_it
       residualsStar = new Float64Array(N);
       for (let i = 0; i < N; i++) {
         let yh = 0;
@@ -516,7 +508,6 @@ export function fitPanelFgls(panel, options = {}) {
       logLik = -0.5 * N * Math.log(2 * Math.PI) - 0.5 * T * logDetSigma - 0.5 * qr.rss + logJac;
     }
 
-    // Update raw level residuals
     residualsRaw = new Float64Array(N);
     for (let i = 0; i < N; i++) {
       let yh = 0;
@@ -554,7 +545,6 @@ export function fitPanelFgls(panel, options = {}) {
 
   const r2Decomp = computePanelR2Decomposition(y, xb, panel, "individual", null);
 
-  // Raw-level RSS & RMSE for reporting
   let rawRss = 0;
   let meanY = 0;
   for (let i = 0; i < N; i++) meanY += y[i];
@@ -566,7 +556,6 @@ export function fitPanelFgls(panel, options = {}) {
     tss += dy * dy;
   }
 
-  // Information criteria parameter count
   const nCovParams =
     panelError === "iid"
       ? 1
@@ -662,19 +651,6 @@ export function fitPanelFgls(panel, options = {}) {
  * 3. PANEL-CORRECTED STANDARD ERRORS (BECK & KATZ, 1995 — STATA xtpcse)
  * ========================================================================== */
 
-/**
- * Fits OLS or Prais-Winsten AR(1)/PSAR(1) with Beck & Katz (1995) PCSE.
- *
- * @param {object} panel
- * @param {object} options - {
- *   includeIntercept: true,
- *   pcseCorr: "independent" | "ar1" | "psar1",
- *   pcseSigmaMode: "pairwise" | "casewise" | "hetonly",
- *   pcseNmk: false,
- *   smallSample: false,
- *   ciLevel: 95
- * }
- */
 export function fitPanelPcse(panel, options = {}) {
   const includeIntercept =
     options.includeIntercept !== undefined ? Boolean(options.includeIntercept) : true;
@@ -708,8 +684,10 @@ export function fitPanelPcse(panel, options = {}) {
     });
   }
 
-  // Step 1: OLS or Prais-Winsten AR(1)/PSAR(1)
-  const ols0 = qrSolveRankRevealing(XDesignFull, y, null, { relTol: 1e-7 });
+  const ols0 = qrSolveRankRevealing(XDesignFull, y, null, {
+    relTol: 1e-7,
+    lockFirstCol: includeIntercept
+  });
   const r0 = ols0.rank;
   if (r0 === 0 || N <= r0) {
     return {
@@ -731,7 +709,10 @@ export function fitPanelPcse(panel, options = {}) {
     const pw = applyPraisWinsten(y, XWork, panel, rhoInfo.rhoByEntity);
     yWork = pw.yStar;
     XWork = pw.XStar;
-    const pwQr = qrSolveRankRevealing(XWork, yWork, null, { relTol: 1e-7 });
+    const pwQr = qrSolveRankRevealing(XWork, yWork, null, {
+      relTol: 1e-7,
+      lockFirstCol: includeIntercept
+    });
     if (pwQr.rank < XWork[0].length) {
       keptCols = pwQr.keptCols.map((idx) => keptCols[idx]);
       XWork = sliceColumns(XWork, pwQr.keptCols);
@@ -744,8 +725,6 @@ export function fitPanelPcse(panel, options = {}) {
   const keptMeta = keptCols.map((c) => allMeta[c]);
   const eStar = qrFinal.residuals;
 
-  // Step 2: Estimate G x G contemporaneous residual covariance Sigma
-  // Map residuals into G x T matrix (NaN if missing)
   const eGrid = Array.from({ length: G }, () => new Float64Array(T).fill(NaN));
   for (let i = 0; i < N; i++) {
     eGrid[entityOfRow[i]][timeOfRow[i]] = eStar[i];
@@ -795,7 +774,6 @@ export function fitPanelPcse(panel, options = {}) {
       }
     }
   } else {
-    // Pairwise contemporaneous covariance (unbalanced-safe, STATA `xtpcse, pairwise`)
     for (let a = 0; a < G; a++) {
       const rowA = eGrid[a];
       for (let b = a; b < G; b++) {
@@ -817,7 +795,6 @@ export function fitPanelPcse(panel, options = {}) {
     }
   }
 
-  // Step 3: Beck-Katz Meat Matrix M = sum_t sum_{i,j in t} Sigma_{g(i), g(j)} x*_i x*_j'
   const meat = Array.from({ length: r }, () => new Float64Array(r));
   const uVec = new Float64Array(r);
 
@@ -846,7 +823,6 @@ export function fitPanelPcse(panel, options = {}) {
     }
   }
 
-  // Symmetrize meat & compute sandwich V_PCSE = (X*'X*)^-1 * M * (X*'X*)^-1
   for (let a = 0; a < r; a++) {
     for (let b = a + 1; b < r; b++) {
       const avg = 0.5 * (meat[a][b] + meat[b][a]);
@@ -870,7 +846,6 @@ export function fitPanelPcse(panel, options = {}) {
     ciLevel
   });
 
-  // Raw-scale fitted, residuals, and R^2
   const { xb, slopeIdx } = computeSlopePredictor(X, keptMeta, qrFinal.beta);
   const XKeptRaw = sliceColumns(XDesignFull, keptCols);
   const fittedRaw = new Float64Array(N);
@@ -885,7 +860,6 @@ export function fitPanelPcse(panel, options = {}) {
     rawRss += e * e;
   }
 
-  // R^2 on transformed equation (STATA xtpcse parity)
   let meanYW = 0;
   for (let i = 0; i < N; i++) meanYW += yWork[i];
   meanYW /= N;
@@ -983,18 +957,6 @@ export function fitPanelPcse(panel, options = {}) {
  * 4. FAMA-MACBETH (1973) TWO-STEP REGRESSION (STATA xtfmb / linearmodels)
  * ========================================================================== */
 
-/**
- * Fits Fama-MacBeth Two-Step Cross-Sectional Regression.
- *
- * @param {object} panel
- * @param {object} options - {
- *   includeIntercept: true,
- *   fmLag: 0 | null,          // 0 = Classical FM; >0 = Newey-West lag; null/auto = automatic Bartlett lag
- *   fmUseNeweyWest: false,    // false = Classical FM; true = Newey-West HAC across time
- *   smallSample: true,
- *   ciLevel: 95
- * }
- */
 export function fitFamaMacBeth(panel, options = {}) {
   const includeIntercept =
     options.includeIntercept !== undefined ? Boolean(options.includeIntercept) : true;
@@ -1015,9 +977,8 @@ export function fitFamaMacBeth(panel, options = {}) {
     };
   }
 
-  // Build candidate columns, dropping entity-invariant variables (collinear with intercept in every cross-section)
   const allMeta = [];
-  const activeCols = []; // indices in allMeta
+  const activeCols = [];
   if (includeIntercept) {
     allMeta.push({
       name: "(Intercept)",
@@ -1057,7 +1018,6 @@ export function fitFamaMacBeth(panel, options = {}) {
 
   const XFull = includeIntercept ? prependIntercept(X) : X;
 
-  // Step 1: Run cross-sectional OLS for each time period t
   const periodBetas = [];
   const validTimeIndices = [];
   const periodR2s = [];
@@ -1083,7 +1043,10 @@ export function fitFamaMacBeth(panel, options = {}) {
       Xt[i] = out;
     }
 
-    const qrT = qrSolveRankRevealing(Xt, yt, null, { relTol: 1e-7 });
+    const qrT = qrSolveRankRevealing(Xt, yt, null, {
+      relTol: 1e-7,
+      lockFirstCol: includeIntercept
+    });
     if (qrT.rank < pActive) {
       skippedTimes.push(times[t].label);
       continue;
@@ -1120,7 +1083,6 @@ export function fitFamaMacBeth(panel, options = {}) {
     };
   }
 
-  // Step 2: Average coefficients across valid periods
   const betaMean = new Float64Array(pActive);
   for (let m = 0; m < TValid; m++) {
     const bm = periodBetas[m];
@@ -1128,14 +1090,12 @@ export function fitFamaMacBeth(panel, options = {}) {
   }
   for (let j = 0; j < pActive; j++) betaMean[j] /= TValid;
 
-  // Deviations d_m = beta_t - betaMean
   const devs = periodBetas.map((bm) => {
     const d = new Float64Array(pActive);
     for (let j = 0; j < pActive; j++) d[j] = bm[j] - betaMean[j];
     return d;
   });
 
-  // Lag 0 sample covariance of beta_t: Gamma_0 = (1 / (TValid - 1)) * sum d_m d_m'
   const omega = Array.from({ length: pActive }, () => new Float64Array(pActive));
   const denom = TValid - 1;
   for (let m = 0; m < TValid; m++) {
@@ -1152,7 +1112,6 @@ export function fitFamaMacBeth(panel, options = {}) {
     }
   }
 
-  // Optional Newey-West Bartlett lag correction across time
   let lagUsed = 0;
   let psdClipped = false;
   if (useNw) {
@@ -1180,7 +1139,6 @@ export function fitFamaMacBeth(panel, options = {}) {
     }
   }
 
-  // Cov(betaMean) = Omega / TValid
   let cov = Array.from({ length: pActive }, (_, a) => {
     const row = new Float64Array(pActive);
     for (let b = 0; b < pActive; b++) row[b] = omega[a][b] / TValid;
@@ -1208,7 +1166,6 @@ export function fitFamaMacBeth(panel, options = {}) {
   const keptMeta = activeCols.map((c) => allMeta[c]);
   const { xb, slopeIdx } = computeSlopePredictor(X, keptMeta, betaMean);
 
-  // Full-panel fitted & residuals using averaged Fama-MacBeth parameters
   const fitted = new Float64Array(N);
   const residuals = new Float64Array(N);
   let rss = 0;
