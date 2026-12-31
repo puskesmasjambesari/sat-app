@@ -249,28 +249,39 @@ function getMappedVarsForMode(c) {
  * 2. CUSTOM PANEL RENDERER (4-MODE ADAPTIVE + CHECKBOX-FIRST UI)
  * ========================================================================== */
 
+const uiState = {
+  selectedAvail: new Set(),
+  openSections: {},
+  availScrollTop: 0
+};
+
 function renderSurvivalCustomPanel(mountEl, ctx) {
   const { config, variables, rerender, clearErrors } = ctx;
   config.custom = normalizeCustom(config.custom);
   const c = config.custom;
   const varMap = new Map(variables.map(v => [v.name, v]));
 
-  // Ephemeral checkbox selection state preserved on mountEl
-  if (!mountEl._selectedAvail) mountEl._selectedAvail = new Set();
   const mappedSet = getMappedVarsForMode(c);
   const availVars = variables.filter(v => !mappedSet.has(v.name));
   const availNames = new Set(availVars.map(v => v.name));
-  for (const s of Array.from(mountEl._selectedAvail)) {
-    if (!availNames.has(s)) mountEl._selectedAvail.delete(s);
+  for (const s of Array.from(uiState.selectedAvail)) {
+    if (!availNames.has(s)) uiState.selectedAvail.delete(s);
   }
 
-  const selCount = mountEl._selectedAvail.size;
-  const selArr = Array.from(mountEl._selectedAvail);
+  const selCount = uiState.selectedAvail.size;
+  const selArr = Array.from(uiState.selectedAvail);
 
   const selectStyle = "width:100%;max-width:100%;min-width:0;box-sizing:border-box;padding:5px 6px;font-size:12px;border:1px solid #cbd5e1;border-radius:4px;background:#fff;color:#0f172a;overflow:hidden;text-overflow:ellipsis;";
   const inputStyle = "width:100%;max-width:100%;min-width:0;box-sizing:border-box;padding:4px 6px;font-size:12px;border:1px solid #cbd5e1;border-radius:4px;background:#fff;color:#0f172a;";
   const sectionStyle = "margin-top:10px;border:1px solid #e2e8f0;border-radius:6px;background:#ffffff;overflow:hidden;";
   const summaryStyle = "padding:7px 10px;font-size:12px;font-weight:700;color:#1e293b;background:#f8fafc;cursor:pointer;user-select:none;list-style:none;display:flex;align-items:center;justify-content:space-between;border-bottom:1px solid #e2e8f0;";
+
+  const secOpen = (secId, defaultOpen = false) => {
+    const isOpen = Object.prototype.hasOwnProperty.call(uiState.openSections, secId)
+      ? uiState.openSections[secId]
+      : defaultOpen;
+    return isOpen ? "open" : "";
+  };
 
   const renderSlotBox = ({ slotKey, label, hint, multiple = false, required = false, values = [] }) => {
     const canAdd = multiple ? selCount >= 1 : (selCount === 1 && values.length === 0);
@@ -309,11 +320,10 @@ function renderSurvivalCustomPanel(mountEl, ctx) {
     { id: "parametric", label: "Parametric" }
   ];
 
-  // Build Available Variables checkbox list
   const availListHtml = availVars.length === 0
     ? `<div style="padding:10px;font-size:11.5px;color:#94a3b8;text-align:center;">All variables mapped</div>`
     : availVars.map(v => {
-        const checked = mountEl._selectedAvail.has(v.name);
+        const checked = uiState.selectedAvail.has(v.name);
         return `<label style="display:flex;align-items:center;gap:6px;padding:4px 6px;border-bottom:1px solid #f1f5f9;font-size:12px;cursor:pointer;background:${checked ? "#eff6ff" : "transparent"};">
           <input type="checkbox" data-avail-chk="${escHtml(v.name)}" ${checked ? "checked" : ""} style="accent-color:#1d4ed8;flex-shrink:0;" />
           ${renderBadgeHtml(v)}
@@ -321,7 +331,6 @@ function renderSurvivalCustomPanel(mountEl, ctx) {
         </label>`;
       }).join("");
 
-  // Mode-specific slots HTML
   let slotsHtml = "";
   slotsHtml += renderSlotBox({
     slotKey: "timeVar",
@@ -352,7 +361,6 @@ function renderSurvivalCustomPanel(mountEl, ctx) {
     values: c.statusVar ? [c.statusVar] : []
   });
 
-  // Define Event Box (SPSS-style)
   slotsHtml += `<div style="margin:-4px 0 8px 0;padding:6px 8px;background:#f8fafc;border:1px solid #e2e8f0;border-radius:5px;">
     <div style="font-size:11px;font-weight:700;color:#334155;margin-bottom:4px;">Define Event (All other values = Censored)</div>
     <div style="display:flex;gap:6px;align-items:center;margin-bottom:5px;">
@@ -397,7 +405,6 @@ function renderSurvivalCustomPanel(mountEl, ctx) {
       values: c.kmFactorVar ? [c.kmFactorVar] : []
     });
   } else {
-    // Cox PH or Parametric
     slotsHtml += renderSlotBox({
       slotKey: "factors",
       label: "Factors (Categorical Predictors)",
@@ -439,7 +446,6 @@ function renderSurvivalCustomPanel(mountEl, ctx) {
     });
   }
 
-  // Weight slot (available across all 4 modes)
   slotsHtml += renderSlotBox({
     slotKey: "weightVar",
     label: "Weight Variable (Optional)",
@@ -457,13 +463,12 @@ function renderSurvivalCustomPanel(mountEl, ctx) {
     </div>`;
   }
 
-  // Mode-specific Options Accordions
   let modeOptionsHtml = "";
 
   if (c.mode === "kaplan_meier") {
     const hasGrp = Boolean(c.kmFactorVar);
     modeOptionsHtml = `
-      <details open style="${sectionStyle}">
+      <details data-sec-id="km_stats" ${secOpen("km_stats", true)} style="${sectionStyle}">
         <summary style="${summaryStyle}"><span>Kaplan-Meier Statistics</span><span>▾</span></summary>
         <div style="padding:8px 10px;">
           ${renderChk("kmCaseSummary", "Case Processing Summary")}
@@ -495,7 +500,7 @@ function renderSurvivalCustomPanel(mountEl, ctx) {
         </div>
       </details>
 
-      <details open style="${sectionStyle}">
+      <details data-sec-id="km_compare" ${secOpen("km_compare", true)} style="${sectionStyle}">
         <summary style="${summaryStyle}"><span>Compare Factor Levels</span><span>▾</span></summary>
         <div style="padding:8px 10px;">
           ${!hasGrp ? `<div style="font-size:11px;color:#64748b;margin-bottom:5px;font-style:italic;">Assign a Factor / Group variable to enable comparison tests.</div>` : ""}
@@ -522,7 +527,7 @@ function renderSurvivalCustomPanel(mountEl, ctx) {
         </div>
       </details>
 
-      <details style="${sectionStyle}">
+      <details data-sec-id="km_plots" ${secOpen("km_plots", false)} style="${sectionStyle}">
         <summary style="${summaryStyle}"><span>Plots (SVG)</span><span>▾</span></summary>
         <div style="padding:8px 10px;">
           ${renderChk("kmPlotSurvival", "Survival Curve (Kaplan-Meier)")}
@@ -537,7 +542,7 @@ function renderSurvivalCustomPanel(mountEl, ctx) {
   } else if (c.mode === "life_tables") {
     const hasGrp = Boolean(c.kmFactorVar);
     modeOptionsHtml = `
-      <details open style="${sectionStyle}">
+      <details data-sec-id="lt_main" ${secOpen("lt_main", true)} style="${sectionStyle}">
         <summary style="${summaryStyle}"><span>Actuarial Intervals & Output</span><span>▾</span></summary>
         <div style="padding:8px 10px;">
           <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px;margin-bottom:8px;">
@@ -565,7 +570,7 @@ function renderSurvivalCustomPanel(mountEl, ctx) {
         </div>
       </details>
 
-      <details style="${sectionStyle}">
+      <details data-sec-id="lt_plots" ${secOpen("lt_plots", false)} style="${sectionStyle}">
         <summary style="${summaryStyle}"><span>Life Table Plots (SVG)</span><span>▾</span></summary>
         <div style="padding:8px 10px;">
           ${renderChk("ltPlotSurvival", "Survival Function Plot")}
@@ -574,7 +579,6 @@ function renderSurvivalCustomPanel(mountEl, ctx) {
         </div>
       </details>`;
   } else {
-    // Shared Factor Contrasts & Interactions panel for Cox PH and Parametric
     const allPreds = [...c.factors, ...c.covariates];
     const contrastHtml = c.factors.length === 0
       ? `<div style="font-size:11px;color:#64748b;font-style:italic;">Add Categorical Factors to configure SPSS contrasts.</div>`
@@ -639,7 +643,7 @@ function renderSurvivalCustomPanel(mountEl, ctx) {
       const isStepwise = c.coxMethod !== "enter";
 
       modeOptionsHtml = `
-        <details open style="${sectionStyle}">
+        <details data-sec-id="cox_est" ${secOpen("cox_est", true)} style="${sectionStyle}">
           <summary style="${summaryStyle}"><span>Cox Estimation & Method</span><span>▾</span></summary>
           <div style="padding:8px 10px;">
             <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px;margin-bottom:6px;">
@@ -676,7 +680,7 @@ function renderSurvivalCustomPanel(mountEl, ctx) {
           </div>
         </details>
 
-        <details style="${sectionStyle}">
+        <details data-sec-id="cox_terms" ${secOpen("cox_terms", false)} style="${sectionStyle}">
           <summary style="${summaryStyle}"><span>Contrasts, Interactions &amp; T_COV_</span><span>▾</span></summary>
           <div style="padding:8px 10px;">
             <div style="font-size:11px;font-weight:700;color:#334155;margin-bottom:4px;">Factor Contrasts (SPSS)</div>
@@ -688,7 +692,7 @@ function renderSurvivalCustomPanel(mountEl, ctx) {
           </div>
         </details>
 
-        <details open style="${sectionStyle}">
+        <details data-sec-id="cox_stats" ${secOpen("cox_stats", true)} style="${sectionStyle}">
           <summary style="${summaryStyle}"><span>Cox Statistics &amp; Diagnostics</span><span>▾</span></summary>
           <div style="padding:8px 10px;">
             ${renderChk("coxCaseSummary", "Case Processing Summary")}
@@ -713,7 +717,7 @@ function renderSurvivalCustomPanel(mountEl, ctx) {
           </div>
         </details>
 
-        <details style="${sectionStyle}">
+        <details data-sec-id="cox_plots" ${secOpen("cox_plots", false)} style="${sectionStyle}">
           <summary style="${summaryStyle}"><span>Cox Plots (SVG)</span><span>▾</span></summary>
           <div style="padding:8px 10px;">
             ${renderChk("coxPlotSurvival", "Adjusted Survival Function (at Mean X)")}
@@ -726,10 +730,9 @@ function renderSurvivalCustomPanel(mountEl, ctx) {
           </div>
         </details>`;
     } else {
-      // Parametric Mode
       const hasPhConversion = c.paramDist === "weibull" || c.paramDist === "exponential";
       modeOptionsHtml = `
-        <details open style="${sectionStyle}">
+        <details data-sec-id="par_est" ${secOpen("par_est", true)} style="${sectionStyle}">
           <summary style="${summaryStyle}"><span>Parametric Distribution &amp; VCE</span><span>▾</span></summary>
           <div style="padding:8px 10px;">
             <div style="margin-bottom:6px;">
@@ -750,7 +753,7 @@ function renderSurvivalCustomPanel(mountEl, ctx) {
           </div>
         </details>
 
-        <details style="${sectionStyle}">
+        <details data-sec-id="par_terms" ${secOpen("par_terms", false)} style="${sectionStyle}">
           <summary style="${summaryStyle}"><span>Contrasts &amp; Interactions</span><span>▾</span></summary>
           <div style="padding:8px 10px;">
             <div style="font-size:11px;font-weight:700;color:#334155;margin-bottom:4px;">Factor Contrasts (SPSS)</div>
@@ -760,7 +763,7 @@ function renderSurvivalCustomPanel(mountEl, ctx) {
           </div>
         </details>
 
-        <details open style="${sectionStyle}">
+        <details data-sec-id="par_stats" ${secOpen("par_stats", true)} style="${sectionStyle}">
           <summary style="${summaryStyle}"><span>Parametric Statistics</span><span>▾</span></summary>
           <div style="padding:8px 10px;">
             ${renderChk("paramCaseSummary", "Case Processing Summary")}
@@ -773,7 +776,7 @@ function renderSurvivalCustomPanel(mountEl, ctx) {
           </div>
         </details>
 
-        <details style="${sectionStyle}">
+        <details data-sec-id="par_plots" ${secOpen("par_plots", false)} style="${sectionStyle}">
           <summary style="${summaryStyle}"><span>Parametric Plots (SVG)</span><span>▾</span></summary>
           <div style="padding:8px 10px;">
             ${renderChk("paramPlotOverlay", "Fitted Parametric vs. Kaplan-Meier Survival")}
@@ -804,18 +807,34 @@ function renderSurvivalCustomPanel(mountEl, ctx) {
           ${selCount > 0 ? `<button type="button" id="surv-avail-clear" style="border:none;background:transparent;color:#dc2626;font-size:10.5px;font-weight:600;cursor:pointer;padding:0;">Clear</button>` : ""}
         </span>
       </div>
-      <div style="max-height:145px;overflow-y:auto;">${availListHtml}</div>
+      <div id="surv-avail-list" style="max-height:145px;overflow-y:auto;">${availListHtml}</div>
     </div>
 
     <div>${slotsHtml}</div>
     <div>${modeOptionsHtml}</div>
   `;
 
+  // Pulihkan posisi scroll Available Variables
+  const availListEl = mountEl.querySelector("#surv-avail-list");
+  if (availListEl) {
+    availListEl.scrollTop = uiState.availScrollTop;
+    availListEl.addEventListener("scroll", () => {
+      uiState.availScrollTop = availListEl.scrollTop;
+    });
+  }
+
+  // Simpan status buka/tutup accordion <details>
+  mountEl.querySelectorAll("details[data-sec-id]").forEach(det => {
+    det.addEventListener("toggle", () => {
+      uiState.openSections[det.dataset.secId] = det.open;
+    });
+  });
+
   // ---- Event Bindings ----
   mountEl.querySelectorAll("[data-surv-mode]").forEach(btn => {
     btn.addEventListener("click", () => {
       c.mode = btn.dataset.survMode;
-      mountEl._selectedAvail.clear();
+      uiState.selectedAvail.clear();
       clearErrors();
       rerender();
     });
@@ -824,7 +843,7 @@ function renderSurvivalCustomPanel(mountEl, ctx) {
   const clrBtn = mountEl.querySelector("#surv-avail-clear");
   if (clrBtn) {
     clrBtn.addEventListener("click", () => {
-      mountEl._selectedAvail.clear();
+      uiState.selectedAvail.clear();
       rerender();
     });
   }
@@ -832,8 +851,8 @@ function renderSurvivalCustomPanel(mountEl, ctx) {
   mountEl.querySelectorAll("[data-avail-chk]").forEach(chk => {
     chk.addEventListener("change", () => {
       const vn = chk.dataset.availChk;
-      if (chk.checked) mountEl._selectedAvail.add(vn);
-      else mountEl._selectedAvail.delete(vn);
+      if (chk.checked) uiState.selectedAvail.add(vn);
+      else uiState.selectedAvail.delete(vn);
       rerender();
     });
   });
@@ -853,7 +872,7 @@ function renderSurvivalCustomPanel(mountEl, ctx) {
           if (c.paramVce === "cluster") c.paramVce = "oim";
         }
       }
-      mountEl._selectedAvail.clear();
+      uiState.selectedAvail.clear();
       clearErrors();
       rerender();
     });
@@ -2625,6 +2644,8 @@ export default {
   ],
 
   getDefaultCustomConfig() {
+    uiState.selectedAvail.clear();
+    uiState.availScrollTop = 0;
     return buildDefaultCustom();
   },
 
