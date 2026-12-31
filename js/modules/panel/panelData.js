@@ -10,7 +10,7 @@
  *  - Panel structure summary (xtdescribe) & variance decomposition (xtsum)
  *  - Exact panel transformations: Within (1-way & 2-way Schur/PCG), Between,
  *    First-Differences (gap-aware), Forward Orthogonal Deviations, Quasi-Demeaning
- *  - Column-pivoted MGS2 Rank-Revealing QR OLS/WLS solver
+ *  - Column-pivoted MGS2 Rank-Revealing QR OLS/WLS solver (exact R & optional lockFirstCol)
  */
 
 import { solveLinear } from "../../core/math/linalg.js";
@@ -103,7 +103,6 @@ export function buildFactorContrastMatrix(levels, scheme = "indicator_last") {
       break;
     }
     case "difference": {
-      // Reverse Helmert: level (j+1) vs mean of levels (0..j)
       refIndex = -1;
       for (let j = 0; j < k; j++) {
         const denom = j + 2;
@@ -114,7 +113,6 @@ export function buildFactorContrastMatrix(levels, scheme = "indicator_last") {
       break;
     }
     case "helmert": {
-      // Helmert: level j vs mean of subsequent levels (j+1..L-1)
       refIndex = -1;
       for (let j = 0; j < k; j++) {
         const denom = L - j;
@@ -125,7 +123,6 @@ export function buildFactorContrastMatrix(levels, scheme = "indicator_last") {
       break;
     }
     case "repeated": {
-      // Repeated: level j vs level (j+1)
       refIndex = -1;
       for (let j = 0; j < k; j++) {
         for (let r = 0; r <= j; r++) matrix[r][j] = (L - 1 - j) / L;
@@ -135,14 +132,12 @@ export function buildFactorContrastMatrix(levels, scheme = "indicator_last") {
       break;
     }
     case "polynomial": {
-      // Orthogonal polynomials (exact SPSS / R contr.poly parity)
       refIndex = -1;
       const polyNames = ["Linear", "Quadratic", "Cubic", "Quartic", "Quintic"];
       const x = new Array(L);
       const mid = (L - 1) / 2;
       for (let r = 0; r < L; r++) x[r] = r - mid;
 
-      // Basis vectors [1, x, x^2, ..., x^(L-1)] orthogonalized via MGS2
       const basis = [];
       const v0 = new Array(L).fill(1 / Math.sqrt(L));
       basis.push(v0);
@@ -150,7 +145,6 @@ export function buildFactorContrastMatrix(levels, scheme = "indicator_last") {
       for (let deg = 1; deg <= k; deg++) {
         const v = new Array(L);
         for (let r = 0; r < L; r++) v[r] = Math.pow(x[r], deg);
-        // Two-pass Modified Gram-Schmidt
         for (let pass = 0; pass < 2; pass++) {
           for (let b = 0; b < basis.length; b++) {
             let dotVal = 0;
@@ -161,7 +155,6 @@ export function buildFactorContrastMatrix(levels, scheme = "indicator_last") {
         let normSq = 0;
         for (let r = 0; r < L; r++) normSq += v[r] * v[r];
         const norm = Math.sqrt(normSq) || 1;
-        // Ensure positive leading trend at upper end
         const sign = v[L - 1] < 0 ? -1 : 1;
         for (let r = 0; r < L; r++) v[r] = (sign * v[r]) / norm;
         basis.push(v);
@@ -228,9 +221,6 @@ function compareCategoryEntries(a, b, allNumeric) {
   });
 }
 
-/**
- * Computes approximate GCD / base step of sorted distinct numeric time points.
- */
 function inferNumericTimeStep(sortedNums) {
   if (sortedNums.length < 2) return 1;
   const diffs = [];
@@ -239,40 +229,13 @@ function inferNumericTimeStep(sortedNums) {
     if (d > 1e-12) diffs.push(d);
   }
   if (diffs.length === 0) return 1;
-  const minDiff = Math.min(...diffs);
-  // Check if all diffs are integer multiples of minDiff (within 1e-6)
-  let allMultiple = true;
-  for (let i = 0; i < diffs.length; i++) {
-    const ratio = diffs[i] / minDiff;
-    if (Math.abs(ratio - Math.round(ratio)) > 1e-5) {
-      allMultiple = false;
-      break;
-    }
-  }
-  return allMultiple ? minDiff : minDiff;
+  return Math.min(...diffs);
 }
 
 /* ============================================================================
  * 3. PANEL DATASET PREPARATION, INDEXING & DESIGN MATRIX
  * ========================================================================== */
 
-/**
- * Prepares a clean, sorted, indexed panel dataset with design matrix and lag maps.
- *
- * @param {object} dataContext - SAT DataContext (js-sync or computeWorker)
- * @param {object} config - {
- *   entityVar: string,
- *   timeVar: string,
- *   depVar: string,
- *   covariates: string[],
- *   factors: string[],
- *   interactions: Array<string | { terms: string[] }>,
- *   weightVar: string | null,
- *   factorContrast: string,              // default contrast scheme
- *   factorContrastMap: Object<string,string> // optional per-factor overrides
- * }
- * @returns {object} panel object (or { error: string } on fatal structural issue)
- */
 export function preparePanelDataset(dataContext, config) {
   const entityVar = config.entityVar;
   const timeVar = config.timeVar;
@@ -284,7 +247,6 @@ export function preparePanelDataset(dataContext, config) {
   const defaultContrast = config.factorContrast || "indicator_last";
   const contrastMap = config.factorContrastMap || {};
 
-  // Parse interactions into normalized arrays of variable names
   const interactions = [];
   for (const item of rawInteractions) {
     let parts = [];
@@ -298,7 +260,6 @@ export function preparePanelDataset(dataContext, config) {
     }
   }
 
-  // Collect unique variables needed for listwise deletion
   const neededSet = new Set([entityVar, timeVar, depVar, ...covariates, ...factors]);
   for (const inter of interactions) {
     for (const v of inter) neededSet.add(v);
@@ -306,7 +267,6 @@ export function preparePanelDataset(dataContext, config) {
   if (weightVar) neededSet.add(weightVar);
   const neededVars = Array.from(neededSet).filter(Boolean);
 
-  // Pull columns once
   const colCache = {};
   let totalRows = 0;
   for (const v of neededVars) {
@@ -318,10 +278,7 @@ export function preparePanelDataset(dataContext, config) {
     totalRows = col.length;
   }
 
-  const covSet = new Set(covariates);
   const facSet = new Set(factors);
-
-  // Determine numeric variables (depVar, covariates, weightVar, plus non-factor vars in interactions)
   const numericVars = new Set([depVar, ...covariates]);
   if (weightVar) numericVars.add(weightVar);
   for (const inter of interactions) {
@@ -330,7 +287,6 @@ export function preparePanelDataset(dataContext, config) {
     }
   }
 
-  // Listwise filter
   const validOrigRows = [];
   let nDroppedMissing = 0;
   let nDroppedNonPosWeight = 0;
@@ -373,7 +329,6 @@ export function preparePanelDataset(dataContext, config) {
     };
   }
 
-  // Extract unique entities & times and sort deterministically
   const entityMap = new Map();
   const timeMap = new Map();
   let allEntityNumeric = true;
@@ -446,7 +401,6 @@ export function preparePanelDataset(dataContext, config) {
     timeKeyToIdx.set(t.key, idx);
   });
 
-  // Sort usable rows by (entityIdx asc, timeIdx asc) and detect duplicates
   const sortableRows = new Array(N);
   const pairSeen = new Set();
   const duplicatePairs = [];
@@ -476,7 +430,6 @@ export function preparePanelDataset(dataContext, config) {
 
   sortableRows.sort((a, b) => (a.eIdx !== b.eIdx ? a.eIdx - b.eIdx : a.tIdx - b.tIdx));
 
-  // Build core panel arrays in canonical sorted order
   const origRowIndices = new Int32Array(N);
   const entityOfRow = new Int32Array(N);
   const timeOfRow = new Int32Array(N);
@@ -510,7 +463,6 @@ export function preparePanelDataset(dataContext, config) {
     rowLookup.set(`${eIdx}:${tIdx}`, i);
   }
 
-  // Normalized analytical weights (sum = N, STATA aweight convention)
   let normWeights = null;
   if (rawWeights && sumRawW > 0) {
     normWeights = new Float64Array(N);
@@ -518,15 +470,13 @@ export function preparePanelDataset(dataContext, config) {
     for (let i = 0; i < N; i++) normWeights[i] = rawWeights[i] * scaleW;
   }
 
-  // Time step, gap detection, lag1/lag2/lead1 maps
   const timeStep = allTimeNumeric
     ? inferNumericTimeStep(sortedTimes.map((t) => t.numVal))
     : 1;
   const timeValueToIdx = new Map();
   if (allTimeNumeric) {
     for (let t = 0; t < T; t++) {
-      // Quantize key to avoid floating drift
-      const qKey = Math.round(sortedTimes[t].numVal / timeStep * 1e6);
+      const qKey = Math.round((sortedTimes[t].numVal / timeStep) * 1e6);
       timeValueToIdx.set(qKey, t);
     }
   }
@@ -572,7 +522,6 @@ export function preparePanelDataset(dataContext, config) {
         }
       }
 
-      // Strict calendar lag1 / lag2 / lead1
       if (allTimeNumeric) {
         const tv = sortedTimes[tIdx].numVal;
         const kLag1 = Math.round(((tv - timeStep) / timeStep) * 1e6);
@@ -634,7 +583,6 @@ export function preparePanelDataset(dataContext, config) {
   const isBalanced = N === G * T;
   const isStronglyBalanced = isBalanced && totalGaps === 0;
 
-  // Build factor encodings (with Value Labels)
   const factorInfos = {};
   for (const fVar of factors) {
     const levelMap = new Map();
@@ -678,7 +626,6 @@ export function preparePanelDataset(dataContext, config) {
     };
   }
 
-  // Raw numeric covariate vectors (in sorted panel order)
   const rawCovariateCols = {};
   for (const v of numericVars) {
     const arr = new Float64Array(N);
@@ -688,12 +635,10 @@ export function preparePanelDataset(dataContext, config) {
     rawCovariateCols[v] = arr;
   }
 
-  // Assemble slope design matrix X (N x K, without intercept)
-  const XCols = []; // array of Float64Array(N)
+  const XCols = [];
   const colSpecs = [];
   const termSpecs = [];
 
-  // Helper to get column vectors & labels for a single variable (covariate or factor)
   function getVarBasis(varName) {
     if (factorInfos[varName]) {
       const fInfo = factorInfos[varName];
@@ -714,7 +659,6 @@ export function preparePanelDataset(dataContext, config) {
     return { cols: [vec], labels: [varName], isFactor: false };
   }
 
-  // 1) Main effects: covariates
   for (const cVar of covariates) {
     const startIdx = XCols.length;
     const basis = getVarBasis(cVar);
@@ -737,10 +681,9 @@ export function preparePanelDataset(dataContext, config) {
     });
   }
 
-  // 2) Main effects: factors
   for (const fVar of factors) {
     const basis = getVarBasis(fVar);
-    if (basis.cols.length === 0) continue; // constant 1-level factor
+    if (basis.cols.length === 0) continue;
     const idxs = [];
     for (let c = 0; c < basis.cols.length; c++) {
       const colIdx = XCols.length;
@@ -765,13 +708,11 @@ export function preparePanelDataset(dataContext, config) {
     });
   }
 
-  // 3) Interactions (supports 2-way and higher-order Cartesian products)
   for (const parts of interactions) {
     const termName = parts.join(" * ");
     const bases = parts.map((p) => getVarBasis(p));
     if (bases.some((b) => b.cols.length === 0)) continue;
 
-    // Recursive Cartesian product of columns
     let combos = [{ vec: new Float64Array(N).fill(1), labels: [] }];
     for (const b of bases) {
       const next = [];
@@ -821,7 +762,6 @@ export function preparePanelDataset(dataContext, config) {
     };
   }
 
-  // Convert X to row-major N x K array of Float64Array for fast linear algebra
   const X = new Array(N);
   for (let i = 0; i < N; i++) {
     const row = new Float64Array(K);
@@ -829,7 +769,6 @@ export function preparePanelDataset(dataContext, config) {
     X[i] = row;
   }
 
-  // Inspect within-entity and within-time variation per column (detect time/entity invariant vars)
   for (let j = 0; j < K; j++) {
     const col = XCols[j];
     const entSum = new Float64Array(G);
@@ -931,7 +870,6 @@ export function preparePanelDataset(dataContext, config) {
     }
   };
 
-  // Precompute bipartite connected components for exact Two-Way FE df
   panel.connectedComponents = findConnectedComponents(panel);
   panel.structure.nConnectedComponents = panel.connectedComponents.nComponents;
 
@@ -942,14 +880,8 @@ export function preparePanelDataset(dataContext, config) {
  * 4. PANEL SUMMARY STATISTICS (STATA xtsum PARITY)
  * ========================================================================== */
 
-/**
- * Computes Overall, Between (Entity), and Within summary statistics matching STATA `xtsum`.
- * @param {object} panel
- * @param {Array<{name:string, values:Float64Array}>} [customSeries]
- * @returns {Array<object>} rows for APA table
- */
 export function computePanelSummaryStats(panel, customSeries = null) {
-  const { N, G, entityOfRow, entities } = panel;
+  const { N, G, entityOfRow } = panel;
   const seriesList =
     customSeries ||
     [
@@ -966,7 +898,6 @@ export function computePanelSummaryStats(panel, customSeries = null) {
     const x = s.values;
     if (!x || x.length !== N) continue;
 
-    // Overall stats
     let sumAll = 0;
     let minAll = Infinity;
     let maxAll = -Infinity;
@@ -991,7 +922,6 @@ export function computePanelSummaryStats(panel, customSeries = null) {
     }
     const sdOverall = N > 1 ? Math.sqrt(ssOverall / (N - 1)) : 0;
 
-    // Between stats (unweighted across entities, STATA xtsum standard)
     const entMean = new Float64Array(G);
     let sumBetween = 0;
     let minBetween = Infinity;
@@ -1011,7 +941,6 @@ export function computePanelSummaryStats(panel, customSeries = null) {
     }
     const sdBetween = G > 1 ? Math.sqrt(ssBetween / (G - 1)) : 0;
 
-    // Within stats: z_it = x_it - xbar_i + xbar (STATA xtsum uses N - 1 denominator)
     let ssWithin = 0;
     let minWithin = Infinity;
     let maxWithin = -Infinity;
@@ -1046,11 +975,6 @@ export function computePanelSummaryStats(panel, customSeries = null) {
  * 5. BIPARTITE CONNECTED COMPONENTS & EXACT PANEL TRANSFORMATIONS
  * ========================================================================== */
 
-/**
- * Finds connected components of the Entity-Time bipartite observation graph.
- * Required for exact Two-Way FE degrees of freedom (G + T - nComponents) and
- * nonsingular Schur Complement projection on disconnected unbalanced panels.
- */
 export function findConnectedComponents(panel) {
   const { G, T, entities, times } = panel;
   const entityComp = new Int32Array(G).fill(-1);
@@ -1110,16 +1034,10 @@ export function findConnectedComponents(panel) {
   };
 }
 
-/**
- * Helper to detect whether input is a 1D vector or 2D N x K matrix.
- */
 function isVectorLike(x) {
   return x instanceof Float64Array || (Array.isArray(x) && (x.length === 0 || typeof x[0] === "number"));
 }
 
-/**
- * One-Way Entity Demeaning (supports optional observation weights).
- */
 export function demeanByEntity(vecOrMat, panel, weights = null) {
   const { N, G, entityOfRow } = panel;
   const w = weights || panel.normWeights;
@@ -1171,9 +1089,6 @@ export function demeanByEntity(vecOrMat, panel, weights = null) {
   return { demeaned, means };
 }
 
-/**
- * One-Way Time Demeaning (supports optional observation weights).
- */
 export function demeanByTime(vecOrMat, panel, weights = null) {
   const { N, T, timeOfRow } = panel;
   const w = weights || panel.normWeights;
@@ -1225,9 +1140,6 @@ export function demeanByTime(vecOrMat, panel, weights = null) {
   return { demeaned, means };
 }
 
-/**
- * Self-contained SPD Cholesky factorization (returns lower triangular L or null).
- */
 function choleskyDecomposeSPD(A) {
   const n = A.length;
   const L = Array.from({ length: n }, () => new Float64Array(n));
@@ -1263,21 +1175,12 @@ function choleskySolveSPD(L, b) {
   return x;
 }
 
-/**
- * Builds a reusable exact Two-Way Fixed Effects projector:
- *  - Balanced unweighted panels: exact O(N) analytical double-demeaning
- *  - Unbalanced / weighted panels with min(G, T) <= 250: exact Schur Complement Cholesky
- *  - Very large unbalanced panels (min(G, T) > 250): Jacobi-Preconditioned Conjugate Gradient
- *
- * Guarantees exact parity with STATA `reghdfe` / R `plm(..., effect="twoways")`.
- */
 export function createTwoWayProjector(panel, weights = null) {
   const { N, G, T, entityOfRow, timeOfRow, entities, times, structure, connectedComponents } = panel;
   const w = weights || panel.normWeights;
   const nComponents = connectedComponents.nComponents;
   const dfAbsorbed = G + T - nComponents;
 
-  // Fast exact path for unweighted balanced panel
   if (structure.isBalanced && !w) {
     return {
       mode: "balanced-analytic",
@@ -1311,7 +1214,6 @@ export function createTwoWayProjector(panel, weights = null) {
     };
   }
 
-  // General exact path for unbalanced or weighted panels
   const We = new Float64Array(G);
   const Wt = new Float64Array(T);
   let WTotal = 0;
@@ -1322,7 +1224,6 @@ export function createTwoWayProjector(panel, weights = null) {
     WTotal += wi;
   }
 
-  // Eliminate the larger dimension so Schur system has size min(G, T) - nComponents
   const solveForTime = T <= G;
   const anchorSet = new Set(
     solveForTime ? connectedComponents.anchorTimeOfComp : connectedComponents.anchorEntityOfComp
@@ -1339,7 +1240,6 @@ export function createTwoWayProjector(panel, weights = null) {
   }
   const m = freeToSmall.length;
 
-  // Build exact dense Schur Complement if m <= 250, otherwise implicit PCG
   let LFactor = null;
   let SMatrix = null;
   let diagPrecond = null;
@@ -1389,7 +1289,6 @@ export function createTwoWayProjector(panel, weights = null) {
     }
     LFactor = choleskyDecomposeSPD(SMatrix);
   } else if (m > 250) {
-    // Jacobi preconditioner diagonal for implicit PCG
     diagPrecond = new Float64Array(m);
     if (solveForTime) {
       for (let a = 0; a < m; a++) diagPrecond[a] = Wt[freeToSmall[a]];
@@ -1515,14 +1414,12 @@ export function createTwoWayProjector(panel, weights = null) {
       const lambdaRaw = new Float64Array(T);
 
       if (solveForTime) {
-        // Entity weighted means of vec
         const entMean = new Float64Array(G);
         for (let i = 0; i < N; i++) {
           entMean[entityOfRow[i]] += (w ? w[i] : 1) * vec[i];
         }
         for (let g = 0; g < G; g++) entMean[g] = We[g] > 0 ? entMean[g] / We[g] : 0;
 
-        // RHS for free time effects: sum_{r in t} w_r (vec_r - entMean_{i(r)})
         const rhs = new Float64Array(m);
         for (let i = 0; i < N; i++) {
           const a = smallToFree[timeOfRow[i]];
@@ -1534,20 +1431,17 @@ export function createTwoWayProjector(panel, weights = null) {
         const sol = solveSchurRHS(rhs);
         for (let a = 0; a < m; a++) lambdaRaw[freeToSmall[a]] = sol[a];
 
-        // Recover entity effects
         for (let i = 0; i < N; i++) {
           alphaRaw[entityOfRow[i]] += (w ? w[i] : 1) * (vec[i] - lambdaRaw[timeOfRow[i]]);
         }
         for (let g = 0; g < G; g++) alphaRaw[g] = We[g] > 0 ? alphaRaw[g] / We[g] : 0;
       } else {
-        // Time weighted means of vec
         const timeMean = new Float64Array(T);
         for (let i = 0; i < N; i++) {
           timeMean[timeOfRow[i]] += (w ? w[i] : 1) * vec[i];
         }
         for (let t = 0; t < T; t++) timeMean[t] = Wt[t] > 0 ? timeMean[t] / Wt[t] : 0;
 
-        // RHS for free entity effects
         const rhs = new Float64Array(m);
         for (let i = 0; i < N; i++) {
           const a = smallToFree[entityOfRow[i]];
@@ -1559,14 +1453,12 @@ export function createTwoWayProjector(panel, weights = null) {
         const sol = solveSchurRHS(rhs);
         for (let a = 0; a < m; a++) alphaRaw[freeToSmall[a]] = sol[a];
 
-        // Recover time effects
         for (let i = 0; i < N; i++) {
           lambdaRaw[timeOfRow[i]] += (w ? w[i] : 1) * (vec[i] - alphaRaw[entityOfRow[i]]);
         }
         for (let t = 0; t < T; t++) lambdaRaw[t] = Wt[t] > 0 ? lambdaRaw[t] / Wt[t] : 0;
       }
 
-      // Compute residual (invariant to normalization)
       const residual = new Float64Array(N);
       let meanAlphaW = 0;
       let meanLambdaW = 0;
@@ -1581,7 +1473,6 @@ export function createTwoWayProjector(panel, weights = null) {
       meanAlphaW /= WTotal;
       meanLambdaW /= WTotal;
 
-      // Center effects to sum to zero (weighted by observations) with explicit grandMean
       const grandMean = meanAlphaW + meanLambdaW;
       const entityEffects = new Float64Array(G);
       const timeEffects = new Float64Array(T);
@@ -1593,9 +1484,6 @@ export function createTwoWayProjector(panel, weights = null) {
   };
 }
 
-/**
- * Exact Two-Way Demeaning for a vector or N x K matrix.
- */
 export function demeanTwoWay(vecOrMat, panel, weights = null, projector = null) {
   const proj = projector || createTwoWayProjector(panel, weights);
   if (isVectorLike(vecOrMat)) {
@@ -1628,9 +1516,6 @@ export function demeanTwoWay(vecOrMat, panel, weights = null, projector = null) 
   };
 }
 
-/**
- * Unified Within transformation for effect = "individual" | "time" | "twoways".
- */
 export function transformWithin(y, X, panel, effect = "individual", weights = null, projector = null) {
   if (effect === "time") {
     const yRes = demeanByTime(y, panel, weights);
@@ -1664,9 +1549,6 @@ export function transformWithin(y, X, panel, effect = "individual", weights = nu
   };
 }
 
-/**
- * Between Transformation (aggregates to G entity means or T time means).
- */
 export function transformBetween(y, X, panel, effect = "individual", weights = null) {
   const { N, G, T, entityOfRow, timeOfRow } = panel;
   const w = weights || panel.normWeights;
@@ -1699,15 +1581,6 @@ export function transformBetween(y, X, panel, effect = "individual", weights = n
   return { yBar, XBar, groupWeights: sumW, M };
 }
 
-/**
- * Gap-Aware First-Difference Transformation: delta z_it = z_it - z_{i,t-1}.
- * Reusable for Static FD Estimator, Wooldridge xtserial, and Dynamic Panel GMM.
- *
- * @param {Float64Array} y
- * @param {Array<Float64Array>} X
- * @param {object} panel
- * @param {object} [options] - { allowGaps: false }
- */
 export function transformFirstDifference(y, X, panel, options = {}) {
   const { N, lag1Idx, prevObsIdx, entityOfRow, timeOfRow } = panel;
   const allowGaps = Boolean(options.allowGaps);
@@ -1759,10 +1632,6 @@ export function transformFirstDifference(y, X, panel, options = {}) {
   };
 }
 
-/**
- * Forward Orthogonal Deviations (Arellano & Bover, 1995).
- * Stored here for direct reuse by Dynamic Panel GMM (System/Orthogonal GMM).
- */
 export function transformForwardOrthogonal(y, X, panel) {
   const { entities, entityOfRow, timeOfRow } = panel;
   const K = X[0].length;
@@ -1777,7 +1646,6 @@ export function transformForwardOrthogonal(y, X, panel) {
     const Ti = rows.length;
     if (Ti < 2) continue;
 
-    // Suffix sums for O(Ti) computation
     const sufY = new Float64Array(Ti + 1);
     const sufX = Array.from({ length: Ti + 1 }, () => new Float64Array(K));
     for (let p = Ti - 1; p >= 0; p--) {
@@ -1814,22 +1682,8 @@ export function transformForwardOrthogonal(y, X, panel) {
   };
 }
 
-/**
- * Quasi-Demeaning for Random Effects GLS (One-Way Individual, One-Way Time, Two-Way).
- * Supports both balanced scalar theta and unbalanced entity/time-specific theta vectors.
- *
- * @param {Float64Array} y
- * @param {Array<Float64Array>} XWithIntercept - N x P matrix (typically includes intercept col 0)
- * @param {object} panel
- * @param {object} thetaCfg - {
- *   effect: "individual" | "time" | "twoways",
- *   thetaEntity: Float64Array | number,
- *   thetaTime: Float64Array | number,
- *   thetaGlobal: number
- * }
- */
 export function transformQuasiDemean(y, XWithIntercept, panel, thetaCfg) {
-  const { N, G, T, entityOfRow, timeOfRow } = panel;
+  const { N, entityOfRow, timeOfRow } = panel;
   const P = XWithIntercept[0].length;
   const effect = thetaCfg.effect || "individual";
 
@@ -1872,7 +1726,6 @@ export function transformQuasiDemean(y, XWithIntercept, panel, thetaCfg) {
     return { yStar, XStar };
   }
 
-  // Two-Way Fuller-Battese Quasi-Demeaning: z_it - th1 * z_i. - th2 * z_.t + th3 * z_..
   const { means: yEntMean } = demeanByEntity(y, panel, null);
   const { means: xEntMean } = demeanByEntity(XWithIntercept, panel, null);
   const { means: yTimeMean } = demeanByTime(y, panel, null);
@@ -1918,9 +1771,6 @@ export function transformQuasiDemean(y, XWithIntercept, panel, thetaCfg) {
  * 6. DESIGN MATRIX HELPERS & COLUMN-PIVOTED MGS2 RANK-REVEALING QR SOLVER
  * ========================================================================== */
 
-/**
- * Prepends an intercept column of 1s to an N x K matrix.
- */
 export function prependIntercept(X) {
   const N = X.length;
   const K = N > 0 ? X[0].length : 0;
@@ -1937,19 +1787,20 @@ export function prependIntercept(X) {
 
 /**
  * High-precision Column-Pivoted Modified Gram-Schmidt (2-pass MGS2) OLS/WLS solver.
- * Automatically detects collinear / zero-variance columns (e.g., time-invariant vars in FE)
- * and maps parameter estimates and (X'WX)^-1 back into ascending original column order.
+ * Computes exact upper-triangular R directly from original weighted columns `cols[bestJ]`
+ * and optionally locks column 0 (Intercept) as the first pivot.
  *
  * @param {Array<Float64Array|number[]>} X - N x P design matrix
  * @param {Float64Array|number[]} y - length N response vector
  * @param {Float64Array|number[]|null} [weights=null] - optional positive observation weights
- * @param {object} [options] - { relTol: 1e-7, preserveOrder: true, computeHat: false }
+ * @param {object} [options] - { relTol: 1e-7, computeHat: false, lockFirstCol: false }
  */
 export function qrSolveRankRevealing(X, y, weights = null, options = {}) {
   const N = X.length;
   const P = N > 0 ? X[0].length : 0;
   const relTol = options.relTol !== undefined ? options.relTol : 1e-7;
   const computeHat = Boolean(options.computeHat);
+  const lockFirstCol = Boolean(options.lockFirstCol);
 
   if (N === 0 || P === 0) {
     return {
@@ -1966,7 +1817,6 @@ export function qrSolveRankRevealing(X, y, weights = null, options = {}) {
     };
   }
 
-  // Build weighted columns W^(1/2) X and W^(1/2) y
   const sqrtW = weights ? new Float64Array(N) : null;
   if (sqrtW) {
     for (let i = 0; i < N; i++) sqrtW[i] = Math.sqrt(Math.max(0, weights[i]));
@@ -2003,41 +1853,47 @@ export function qrSolveRankRevealing(X, y, weights = null, options = {}) {
     for (let i = 0; i < N; i++) yW[i] = y[i];
   }
 
-  // Column-pivoted MGS2
+  // `work` tracks orthogonalized remainders strictly for pivot selection;
+  // exact R entries are always computed from original weighted columns `cols[bestJ]`.
   const work = cols.map((c) => new Float64Array(c));
   const remNormSq = new Float64Array(initNormSq);
   const used = new Uint8Array(P);
   const pivOrder = [];
-  const Q = []; // array of Float64Array(N)
-  const RCols = []; // R stored column-by-column in pivoted order
+  const Q = [];
+  const RCols = [];
 
   const absFloor = 1e-24;
   const tolRelSq = relTol * relTol;
   const maxRank = Math.min(N, P);
 
-  for (let step = 0; step < maxRank; step++) {
-    // Pick column with largest remaining relative norm (or absolute norm if well-scaled)
+  let step = 0;
+  while (step < maxRank) {
     let bestJ = -1;
-    let bestScore = -1;
-    for (let j = 0; j < P; j++) {
-      if (used[j]) continue;
-      if (initNormSq[j] <= absFloor) continue;
-      // Check independence against both its own initial norm and global scale
-      const ratioSelf = remNormSq[j] / initNormSq[j];
-      const ratioGlobal = remNormSq[j] / Math.max(absFloor, maxInitNormSq);
-      if (ratioSelf <= tolRelSq || ratioGlobal <= 1e-22) continue;
-      if (remNormSq[j] > bestScore) {
-        bestScore = remNormSq[j];
-        bestJ = j;
+
+    if (step === 0 && lockFirstCol && !used[0] && initNormSq[0] > absFloor) {
+      bestJ = 0;
+    } else {
+      let bestScore = -1;
+      for (let j = 0; j < P; j++) {
+        if (used[j]) continue;
+        if (initNormSq[j] <= absFloor) continue;
+        const ratioSelf = remNormSq[j] / initNormSq[j];
+        const ratioGlobal = remNormSq[j] / Math.max(absFloor, maxInitNormSq);
+        if (ratioSelf <= tolRelSq || ratioGlobal <= 1e-22) continue;
+        if (remNormSq[j] > bestScore) {
+          bestScore = remNormSq[j];
+          bestJ = j;
+        }
       }
     }
 
     if (bestJ === -1) break;
 
-    const v = work[bestJ];
+    // Start fresh from original weighted column so R[0..step-1, step] is exact
+    const v = new Float64Array(cols[bestJ]);
     const rCol = new Float64Array(step + 1);
 
-    // Full 2-pass orthogonalization against existing Q vectors for machine precision
+    // Two-pass Modified Gram-Schmidt for machine-precision orthogonality
     for (let pass = 0; pass < 2; pass++) {
       for (let k = 0; k < step; k++) {
         const qk = Q[k];
@@ -2051,11 +1907,9 @@ export function qrSolveRankRevealing(X, y, weights = null, options = {}) {
     let vNormSq = 0;
     for (let i = 0; i < N; i++) vNormSq += v[i] * v[i];
 
-    // Re-check numerical rank after reorthogonalization
     if (vNormSq <= absFloor || vNormSq / initNormSq[bestJ] <= tolRelSq) {
       used[bestJ] = 1;
       remNormSq[bestJ] = 0;
-      step--;
       continue;
     }
 
@@ -2070,7 +1924,7 @@ export function qrSolveRankRevealing(X, y, weights = null, options = {}) {
     Q.push(qNew);
     RCols.push(rCol);
 
-    // Project remaining unused columns onto qNew to update residual norms
+    // Update residual norms of remaining unused columns for next pivot selection
     for (let j = 0; j < P; j++) {
       if (used[j]) continue;
       const wj = work[j];
@@ -2083,6 +1937,8 @@ export function qrSolveRankRevealing(X, y, weights = null, options = {}) {
       }
       remNormSq[j] = newNSq;
     }
+
+    step++;
   }
 
   const r = pivOrder.length;
@@ -2109,14 +1965,12 @@ export function qrSolveRankRevealing(X, y, weights = null, options = {}) {
     };
   }
 
-  // Assemble upper-triangular R (r x r) in pivoted order
   const R = Array.from({ length: r }, () => new Float64Array(r));
   for (let col = 0; col < r; col++) {
     const rc = RCols[col];
     for (let row = 0; row <= col; row++) R[row][col] = rc[row];
   }
 
-  // Compute Qty = Q' yW
   const Qty = new Float64Array(r);
   for (let k = 0; k < r; k++) {
     const qk = Q[k];
@@ -2125,7 +1979,6 @@ export function qrSolveRankRevealing(X, y, weights = null, options = {}) {
     Qty[k] = s;
   }
 
-  // Back-substitution: R * betaPiv = Qty
   const betaPiv = new Float64Array(r);
   for (let k = r - 1; k >= 0; k--) {
     let s = Qty[k];
@@ -2133,7 +1986,6 @@ export function qrSolveRankRevealing(X, y, weights = null, options = {}) {
     betaPiv[k] = s / R[k][k];
   }
 
-  // Compute R^-1 via back-substitution, then (X'WX)^-1 = R^-1 (R^-1)'
   const RInv = Array.from({ length: r }, () => new Float64Array(r));
   for (let col = 0; col < r; col++) {
     RInv[col][col] = 1 / R[col][col];
@@ -2155,7 +2007,6 @@ export function qrSolveRankRevealing(X, y, weights = null, options = {}) {
     }
   }
 
-  // Reorder keptCols back to ascending original column order
   const sortPerm = pivOrder
     .map((origCol, pivIdx) => ({ origCol, pivIdx }))
     .sort((a, b) => a.origCol - b.origCol);
@@ -2174,7 +2025,6 @@ export function qrSolveRankRevealing(X, y, weights = null, options = {}) {
     }
   }
 
-  // Fitted values, raw residuals, weighted RSS
   const fitted = new Float64Array(N);
   const residuals = new Float64Array(N);
   let rss = 0;
@@ -2189,7 +2039,6 @@ export function qrSolveRankRevealing(X, y, weights = null, options = {}) {
     rss += (weights ? weights[i] : 1) * e * e;
   }
 
-  // Optional leverage diagonal h_ii = sum_k Q[k][i]^2
   let hatDiag = null;
   if (computeHat) {
     hatDiag = new Float64Array(N);
@@ -2213,9 +2062,6 @@ export function qrSolveRankRevealing(X, y, weights = null, options = {}) {
   };
 }
 
-/**
- * Lightweight wrapper to inspect rank and dropped columns of a matrix X.
- */
 export function computeMatrixRankAndDropped(X, weights = null, relTol = 1e-7) {
   const N = X.length;
   const dummyY = new Float64Array(N);
