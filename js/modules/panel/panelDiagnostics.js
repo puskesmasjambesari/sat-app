@@ -1295,8 +1295,8 @@ export function computeWooldridgeSerialTest(panel) {
     const prevFdPos = origToFdPos.get(prevOrig);
     if (prevFdPos === undefined) continue;
 
-    uCur.push(fd.residuals[d]);
-    uLag.push(fd.residuals[prevFdPos]);
+    uCur.push(qrFd.residuals[d]);
+    uLag.push(qrFd.residuals[prevFdPos]);
     pairEnt.push(fd.entityOfDiff[d]);
   }
 
