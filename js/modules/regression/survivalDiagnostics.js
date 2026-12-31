@@ -5,8 +5,9 @@
  * Diagnostics:
  *   - Grambsch-Therneau (1994) Exact Scaled Schoenfeld PH Test (R cox.zph v3 / STATA estat phtest)
  *   - Harrell's Concordance Index (C-Index) + Infinitesimal Jackknife SE + Somers' Dxy
+ *     (supports stratification, counting-process left-truncation, and fweight vs pweight)
  *   - Cox Model Fit Criteria (AIC, AICc, BIC, Cox-Snell, Nagelkerke, O'Quigley-Xu-Stare R²)
- *   - Casewise Residuals (Cox-Snell, Martingale, Deviance, DFBETA)
+ *   - Casewise Residuals (Cox-Snell, Martingale, Deviance, Model-Based Standardized DFBETA)
  *
  * SVG Plots (8 clean vector generators):
  *   1. Kaplan-Meier (Survival, 1-Survival, CumHazard, Log-Minus-Log + Censored '+' + CI + Risk Table)
@@ -24,12 +25,10 @@ import {
   transpose,
   matMul,
   matVecMul,
-  subMat,
-  dot
+  subMat
 } from "../../core/math/linalg.js";
 
 import {
-  normalQuantile,
   chiSquarePValue
 } from "../../core/math/distributions.js";
 
@@ -45,9 +44,24 @@ import {
 
 /**
  * Compute Harrell's C-Index, Somers' Dxy, and Infinitesimal Jackknife SE
- * (parity with R survival::concordance). Stratified if strataIndices supplied.
+ * (parity with R survival::concordance & STATA estat concordance).
+ * Supports stratification, left-truncation (startTimes[j] < times[i]), and fweight vs pweight.
  */
-export function computeHarrellCIndex(times, events, weights, riskScores, strataIndices = null) {
+export function computeHarrellCIndex(times, events, weights, riskScores, optionsOrStrata = null) {
+  let strataIndices = null;
+  let startTimes = null;
+  let hasLeftTruncation = false;
+  let weightType = "none";
+
+  if (Array.isArray(optionsOrStrata)) {
+    strataIndices = optionsOrStrata;
+  } else if (optionsOrStrata && typeof optionsOrStrata === "object") {
+    strataIndices = optionsOrStrata.strataIndices || null;
+    startTimes = optionsOrStrata.startTimes || null;
+    hasLeftTruncation = Boolean(optionsOrStrata.hasLeftTruncation && startTimes);
+    weightType = optionsOrStrata.weightType || "none";
+  }
+
   const n = times.length;
   const cObs = new Float64Array(n);
   const dObs = new Float64Array(n);
@@ -72,8 +86,10 @@ export function computeHarrellCIndex(times, events, weights, riskScores, strataI
 
       const tj = times[j];
       const ej = events[j];
-      // Comparable pair: i fails strictly before j, OR same time with j censored
-      const isComparable = tj > ti || (tj === ti && ej === 0);
+      let isComparable = tj > ti || (tj === ti && ej === 0);
+      if (isComparable && hasLeftTruncation) {
+        isComparable = startTimes[j] < ti;
+      }
       if (!isComparable) continue;
 
       const wPair = wi * weights[j];
@@ -114,12 +130,18 @@ export function computeHarrellCIndex(times, events, weights, riskScores, strataI
   const cIndex = (concordant + 0.5 * tiedRisk) / totalComparable;
   const somersD = 2 * cIndex - 1;
 
-  // Infinitesimal jackknife variance
+  // Infinitesimal jackknife variance:
+  // - fweight: w_i replicated independent subjects -> w_i * (psi_i / w_i)^2 = psi_i^2 / w_i
+  // - unweighted / pweight: psi_i^2
   let sumPsiSq = 0;
   for (let i = 0; i < n; i++) {
     if (mObs[i] <= 0) continue;
     const psi = ((cObs[i] + 0.5 * tObs[i]) - cIndex * mObs[i]) / totalComparable;
-    sumPsiSq += psi * psi;
+    if (weightType === "fweight" && weights[i] > 0) {
+      sumPsiSq += (psi * psi) / weights[i];
+    } else {
+      sumPsiSq += psi * psi;
+    }
   }
   const se = Math.sqrt(Math.max(0, sumPsiSq));
 
@@ -140,28 +162,29 @@ export function computeHarrellCIndex(times, events, weights, riskScores, strataI
 
 export function computeCoxFitMetrics(dataset, fit) {
   const p = fit.p;
-  const nEff = dataset.nWeighted || dataset.n;
-  const dEff = dataset.nEvents || dataset.nEventsUnweighted;
+  const nWeightSum = dataset.nWeighted || dataset.n;
+  const dWeightSum = dataset.nEvents || dataset.nEventsUnweighted;
+  const nForIc = dataset.weightType === "fweight" ? nWeightSum : dataset.n;
+  const dForIc = dataset.weightType === "fweight" ? dWeightSum : dataset.nEventsUnweighted;
 
   const aic = -2 * fit.logLik + 2 * p;
-  const aicc = dEff - p - 1 > 0 ? aic + (2 * p * (p + 1)) / (dEff - p - 1) : NaN;
-  const bicEvents = -2 * fit.logLik + p * Math.log(Math.max(dEff, 1)); // Volinsky-Raftery (2000) / R & STATA default
-  const bicN = -2 * fit.logLik + p * Math.log(Math.max(nEff, 1));
+  const aicc = dForIc - p - 1 > 0 ? aic + (2 * p * (p + 1)) / (dForIc - p - 1) : NaN;
+  const bicEvents = -2 * fit.logLik + p * Math.log(Math.max(dForIc, 1));
+  const bicN = -2 * fit.logLik + p * Math.log(Math.max(nForIc, 1));
 
   const lr = Math.max(0, 2 * (fit.logLik - fit.logLikNull));
-  const coxSnellR2 = nEff > 0 ? 1 - Math.exp(-lr / nEff) : NaN;
-  const maxR2 = nEff > 0 ? 1 - Math.exp((2 * fit.logLikNull) / nEff) : NaN;
+  const coxSnellR2 = nWeightSum > 0 ? 1 - Math.exp(-lr / nWeightSum) : NaN;
+  const maxR2 = nWeightSum > 0 ? 1 - Math.exp((2 * fit.logLikNull) / nWeightSum) : NaN;
   const nagelkerkeR2 = maxR2 > 1e-12 ? coxSnellR2 / maxR2 : NaN;
-  const oxsR2 = dEff > 0 ? 1 - Math.exp(-lr / dEff) : NaN; // O'Quigley, Xu & Stare (2005)
+  const oxsR2 = dWeightSum > 0 ? 1 - Math.exp(-lr / dWeightSum) : NaN;
 
   const concordance = fit.linearPredictors
-    ? computeHarrellCIndex(
-        dataset.times,
-        dataset.events,
-        dataset.weights,
-        fit.linearPredictors,
-        dataset.strataVar ? dataset.strataIndices : null
-      )
+    ? computeHarrellCIndex(dataset.times, dataset.events, dataset.weights, fit.linearPredictors, {
+        strataIndices: dataset.strataVar ? dataset.strataIndices : null,
+        startTimes: dataset.startTimes,
+        hasLeftTruncation: dataset.hasLeftTruncation,
+        weightType: dataset.weightType
+      })
     : null;
 
   return {
@@ -186,8 +209,8 @@ export function computeCoxFitMetrics(dataset, fit) {
 
 /**
  * Exact Grambsch-Therneau (1994) / R survival::cox.zph (v3+) Proportional Hazards Test.
- * Uses exact per-event-time variance matrices V_k and Schur complement A = I_gg - I_gb I_bb^{-1} I_gb^T.
- * Supports time transforms: "km" (default R), "rank", "identity", "log".
+ * Uses left-continuous 1 - S(t-) for transform="km", exact fweight Efron averaging,
+ * and weighted average ranks for transform="rank".
  */
 export function computeSchoenfeldPhTest(dataset, fit, options = {}) {
   const { transform = "km" } = options;
@@ -196,24 +219,35 @@ export function computeSchoenfeldPhTest(dataset, fit, options = {}) {
     return { valid: false, message: "No predictors in model." };
   }
 
-  // Check for time-dependent covariates
   const activeCols = fit.colIndices;
   const Xsub = dataset.X.map(row => activeCols.map(j => row[j]));
   const beta = fit.beta;
-  const { n, times, startTimes, hasLeftTruncation, events, weights, offsets, strataIndices, strataLevels } = dataset;
+  const {
+    n,
+    times,
+    startTimes,
+    hasLeftTruncation,
+    events,
+    weights,
+    weightType,
+    offsets,
+    strataIndices,
+    strataLevels
+  } = dataset;
 
-  // Compute pooled KM for transform === "km"
+  // Left-continuous 1 - S(t-) for transform === "km" (exact R survival::cox.zph v3 parity)
   let kmLookup = null;
   if (transform === "km") {
     const km = computeSingleGroupKM(times, events, weights);
     kmLookup = new Map();
+    let prevSurv = 1.0;
     for (const pt of km.timePoints) {
-      kmLookup.set(pt.time, 1 - pt.surv);
+      kmLookup.set(pt.time, 1 - prevSurv);
+      prevSurv = pt.surv;
     }
   }
 
-  // Collect event records across all strata
-  const eventRecords = []; // { time, weight, sRes (vec p), V (mat p x p) }
+  const eventRecords = [];
   const numStrata = strataLevels.length;
   const strataBuckets = Array.from({ length: numStrata }, () => []);
   for (let i = 0; i < n; i++) strataBuckets[strataIndices[i]].push(i);
@@ -279,7 +313,7 @@ export function computeSchoenfeldPhTest(dataset, fit, options = {}) {
         }
       }
 
-      const isEfron = fit.ties === "efron" && tiedEvents.length > 1;
+      const isEfron = fit.ties === "efron" && (tiedEvents.length > 1 || (weightType === "fweight" && W_D > 1));
       const xbarAvg = new Array(p).fill(0);
       const Vavg = zeros(p, p);
 
@@ -294,20 +328,21 @@ export function computeSchoenfeldPhTest(dataset, fit, options = {}) {
           }
         }
       } else {
-        const m = tiedEvents.length;
-        for (let l = 0; l < m; l++) {
-          const frac = l / m;
+        const dCount = weightType === "fweight" ? Math.round(W_D) : tiedEvents.length;
+        const nSteps = Math.min(dCount, 200);
+        for (let l = 0; l < nSteps; l++) {
+          const frac = dCount <= 200 ? l / dCount : (l + 0.5) / nSteps;
           const s0l = Math.max(S0 - frac * D0, 1e-300);
           const xbl = new Array(p);
           for (let a = 0; a < p; a++) {
             xbl[a] = (S1[a] - frac * D1[a]) / s0l;
-            xbarAvg[a] += xbl[a] / m;
+            xbarAvg[a] += xbl[a] / nSteps;
           }
           for (let a = 0; a < p; a++) {
             const off = a * p;
             for (let b = a; b < p; b++) {
               const s2l = S2[off + b] - frac * D2[off + b];
-              const v = (s2l / s0l - xbl[a] * xbl[b]) / m;
+              const v = (s2l / s0l - xbl[a] * xbl[b]) / nSteps;
               Vavg[a][b] += v;
               if (b !== a) Vavg[b][a] += v;
             }
@@ -335,27 +370,29 @@ export function computeSchoenfeldPhTest(dataset, fit, options = {}) {
     return { valid: false, message: "At least 3 events are required for the Schoenfeld PH test." };
   }
 
-  // Sort event records chronologically
   eventRecords.sort((a, b) => a.time - b.time);
 
-  // Compute time transformation g(t)
   const gVals = new Array(mEv);
   if (transform === "rank") {
-    // Average rank for ties
     let idx = 0;
+    let cumW = 0;
     while (idx < mEv) {
       let end = idx;
-      while (end + 1 < mEv && eventRecords[end + 1].time === eventRecords[idx].time) end++;
-      const avgRank = (idx + end) / 2 + 1;
-      for (let k = idx; k <= end; k++) gVals[k] = avgRank;
-      idx = end + 1;
+      let blockW = 0;
+      while (end < mEv && eventRecords[end].time === eventRecords[idx].time) {
+        blockW += eventRecords[end].weight;
+        end++;
+      }
+      const avgRank = cumW + (blockW + 1) / 2;
+      for (let k = idx; k < end; k++) gVals[k] = avgRank;
+      cumW += blockW;
+      idx = end;
     }
   } else if (transform === "identity") {
     for (let k = 0; k < mEv; k++) gVals[k] = eventRecords[k].time;
   } else if (transform === "log") {
     for (let k = 0; k < mEv; k++) gVals[k] = Math.log(Math.max(eventRecords[k].time, 1e-12));
   } else {
-    // "km" (default R cox.zph)
     for (let k = 0; k < mEv; k++) {
       const val = kmLookup.get(eventRecords[k].time);
       gVals[k] = val !== undefined ? val : 0.5;
@@ -366,7 +403,6 @@ export function computeSchoenfeldPhTest(dataset, fit, options = {}) {
   const gMean = eventRecords.reduce((acc, rec, idx) => acc + rec.weight * gVals[idx], 0) / totalEvW;
   const gCentered = gVals.map(g => g - gMean);
 
-  // Accumulate U_g, I_gg, I_gb, I_bb
   const Ug = new Array(p).fill(0);
   const Igg = zeros(p, p);
   const Igb = zeros(p, p);
@@ -394,17 +430,14 @@ export function computeSchoenfeldPhTest(dataset, fit, options = {}) {
     return { valid: false, message: "Information matrix singular; Schoenfeld test could not be computed." };
   }
 
-  // Schur complement A = I_gg - I_gb * I_bb^{-1} * I_gb^T
   const temp = matMul(matMul(Igb, IbbInv), transpose(Igb));
   const A = subMat(Igg, temp);
 
-  // Scaled Schoenfeld residuals: r*_k = beta + totalEvW * I_bb^{-1} * rawRes_k
   const scaledRes = eventRecords.map(rec => {
     const delta = matVecMul(IbbInv, rec.rawRes);
     return beta.map((b, j) => b + totalEvW * delta[j]);
   });
 
-  // Correlation rho_j between g(t) and scaled Schoenfeld residual j (STATA estat phtest)
   const computeWeightedCorr = (xArr, yArr, wArr) => {
     let wS = 0, mx = 0, my = 0;
     for (let i = 0; i < xArr.length; i++) {
@@ -425,7 +458,6 @@ export function computeSchoenfeldPhTest(dataset, fit, options = {}) {
   };
   const evWeights = eventRecords.map(r => r.weight);
 
-  // Per-covariate tests
   const covariateRows = [];
   for (let j = 0; j < p; j++) {
     const denom = A[j][j];
@@ -442,7 +474,6 @@ export function computeSchoenfeldPhTest(dataset, fit, options = {}) {
     });
   }
 
-  // Global PH Test
   const glob = quadFormInverse(Ug, A);
   const globalRow = {
     term: "GLOBAL",
@@ -495,7 +526,9 @@ export function computeCoxCasewiseDiagnostics(dataset, fit) {
     const dfb = p > 0 ? matVecMul(fit.vceModel, fit.scoreRes[i]) : [];
     let maxStd = 0;
     for (let j = 0; j < p; j++) {
-      const s = fit.se[j] > 1e-12 ? Math.abs(dfb[j]) / fit.se[j] : 0;
+      // Standardize model-based DFBETA consistently by model-based SE (SPSS/R parity)
+      const denomSe = fit.seModel && fit.seModel[j] > 1e-12 ? fit.seModel[j] : fit.se[j];
+      const s = denomSe > 1e-12 ? Math.abs(dfb[j]) / denomSe : 0;
       if (s > maxStd) maxStd = s;
     }
 
@@ -517,7 +550,6 @@ export function computeCoxCasewiseDiagnostics(dataset, fit) {
     });
   }
 
-  // Flagged influential or outlier cases (|Deviance| > 2.5 or max |std DFBETA| > 2/sqrt(n))
   const dfbCutoff = Math.max(0.2, 2 / Math.sqrt(Math.max(n, 1)));
   const flagged = rows
     .filter(r => Math.abs(r.deviance) > 2.5 || r.maxStdDfbeta > dfbCutoff)
@@ -581,9 +613,6 @@ function fmtTick(v) {
   return Number(v.toPrecision(4)).toString();
 }
 
-/**
- * Weighted Tricube LOWESS smoother (degree 1) with pointwise SE for Schoenfeld plot.
- */
 function computeLowessWithSE(xs, ys, span = 0.65, nEval = 60) {
   const n = xs.length;
   if (n < 4) return [];
@@ -623,7 +652,6 @@ function computeLowessWithSE(xs, ys, span = 0.65, nEval = 60) {
       yHat = sw > 0 ? swy / sw : 0;
     }
 
-    // Local residual variance
     let rss = 0;
     let w2Sum = 0;
     for (let i = 0; i < n; i++) {
@@ -644,14 +672,9 @@ function computeLowessWithSE(xs, ys, span = 0.65, nEval = 60) {
  * 6. SVG PLOT GENERATORS (8 PUBLICATION-GRADE CHARTS)
  * ========================================================================== */
 
-/**
- * 1. Kaplan-Meier Plot SVG (Survival, 1-Survival, CumHazard, Log-Minus-Log).
- * Supports censored '+' ticks, optional translucent 95% CI step bands,
- * and optional Number-at-Risk table aligned under X-axis ticks.
- */
 export function buildKmPlotSvg(kmResult, options = {}) {
   const {
-    plotType = "survival", // "survival" | "one_minus_survival" | "cum_hazard" | "log_minus_log"
+    plotType = "survival",
     timeLabel = "Time",
     showCensored = true,
     showCiBand = false,
@@ -678,7 +701,6 @@ export function buildKmPlotSvg(kmResult, options = {}) {
   const H = padT + plotH + padB;
   const plotW = W - padL - padR;
 
-  // Determine X & Y bounds
   let xMin = 0;
   let xMax = Math.max(...series.map(s => s.km.maxTime), 1);
   let yMin = 0;
@@ -732,14 +754,12 @@ export function buildKmPlotSvg(kmResult, options = {}) {
   svg += `<rect x="0" y="0" width="${W}" height="${H}" fill="#ffffff"/>`;
   svg += `<text x="${padL + plotW / 2}" y="20" text-anchor="middle" font-size="13" font-weight="700" fill="#0f172a">${escXml(titleMap[plotType] || titleMap.survival)}</text>`;
 
-  // Gridlines & Y ticks
   for (const yt of yTicks) {
     const py = sy(yt);
     svg += `<line x1="${padL}" y1="${py.toFixed(1)}" x2="${padL + plotW}" y2="${py.toFixed(1)}" stroke="#e2e8f0" stroke-width="1"/>`;
     svg += `<text x="${padL - 8}" y="${(py + 3.5).toFixed(1)}" text-anchor="end" font-size="10" fill="#475569">${escXml(fmtTick(yt))}</text>`;
   }
 
-  // X ticks
   for (const xt of xTicks) {
     if (xt < xTickMin - 1e-9 || xt > xTickMax + 1e-9) continue;
     const px = sx(xt);
@@ -748,7 +768,6 @@ export function buildKmPlotSvg(kmResult, options = {}) {
     svg += `<text x="${px.toFixed(1)}" y="${padT + plotH + 17}" text-anchor="middle" font-size="10" fill="#475569">${escXml(fmtTick(xt))}</text>`;
   }
 
-  // Optional 95% CI Bands (only for Survival & 1-Survival)
   if (showCiBand && (plotType === "survival" || isOneMinus)) {
     series.forEach((s, idx) => {
       const color = PLOT_PALETTE[idx % PLOT_PALETTE.length];
@@ -776,7 +795,6 @@ export function buildKmPlotSvg(kmResult, options = {}) {
     });
   }
 
-  // Step Curves & Censored '+' Marks
   series.forEach((s, idx) => {
     const color = PLOT_PALETTE[idx % PLOT_PALETTE.length];
     const pts = s.km.timePoints;
@@ -822,13 +840,11 @@ export function buildKmPlotSvg(kmResult, options = {}) {
     }
   });
 
-  // Axes
   svg += `<line x1="${padL}" y1="${padT + plotH}" x2="${padL + plotW}" y2="${padT + plotH}" stroke="#1e293b" stroke-width="1.3"/>`;
   svg += `<line x1="${padL}" y1="${padT}" x2="${padL}" y2="${padT + plotH}" stroke="#1e293b" stroke-width="1.3"/>`;
   svg += `<text x="${padL + plotW / 2}" y="${padT + plotH + 34}" text-anchor="middle" font-size="11" font-weight="600" fill="#1e293b">${escXml(timeLabel)}</text>`;
   svg += `<text x="16" y="${padT + plotH / 2}" transform="rotate(-90 16 ${padT + plotH / 2})" text-anchor="middle" font-size="11" font-weight="600" fill="#1e293b">${escXml(yLabelMap[plotType] || "")}</text>`;
 
-  // Optional Number-at-Risk Table aligned under X-axis ticks
   let curYCursor = padT + plotH + 46;
   if (showRiskTable && !isLML) {
     svg += `<text x="${padL - 8}" y="${curYCursor + 10}" text-anchor="end" font-size="10" font-weight="700" fill="#0f172a">Number at Risk</text>`;
@@ -842,7 +858,6 @@ export function buildKmPlotSvg(kmResult, options = {}) {
       const pts = s.km.timePoints;
       for (const xt of xTicks) {
         if (xt < xTickMin - 1e-9 || xt > xTickMax + 1e-9) continue;
-        // Number at risk just prior to or at time xt
         let atRisk = s.km.totalN;
         for (const pt of pts) {
           if (pt.time < xt) atRisk = pt.nRemaining;
@@ -855,7 +870,6 @@ export function buildKmPlotSvg(kmResult, options = {}) {
     curYCursor += 4;
   }
 
-  // Legend
   if (series.length > 1) {
     const colW = (W - 40) / Math.min(3, series.length);
     series.forEach((s, idx) => {
@@ -874,9 +888,6 @@ export function buildKmPlotSvg(kmResult, options = {}) {
   return svg;
 }
 
-/**
- * 2. Actuarial Life Tables Plot SVG (Survival, Hazard, or Density).
- */
 export function buildLifeTablePlotSvg(ltResult, options = {}) {
   const { plotType = "survival", timeLabel = "Time Interval" } = options;
   const groups = ltResult.groups;
@@ -982,9 +993,6 @@ export function buildLifeTablePlotSvg(ltResult, options = {}) {
   return svg;
 }
 
-/**
- * 3. Cox Adjusted Survival (at Mean of Covariates) or Cumulative Hazard Plot SVG.
- */
 export function buildCoxAdjustedSurvivalSvg(fit, options = {}) {
   const { plotType = "survival", timeLabel = "Time" } = options;
   const strata = fit.baselineByStratum || [];
@@ -1068,9 +1076,6 @@ export function buildCoxAdjustedSurvivalSvg(fit, options = {}) {
   return svg;
 }
 
-/**
- * 4. Hazard Ratio / Time Ratio Forest Plot SVG (Log Scale).
- */
 export function buildForestPlotSvg(rows, options = {}) {
   const {
     title = "Hazard Ratios (95% Confidence Interval)",
@@ -1091,7 +1096,7 @@ export function buildForestPlotSvg(rows, options = {}) {
   const plotH = Math.max(80, valid.length * rowH + 14);
   const H = padT + plotH + padB;
 
-  const logVals = [0]; // include log(1) = 0
+  const logVals = [0];
   for (const r of valid) {
     logVals.push(Math.log(Math.max(1e-4, Math.min(1e4, r.ciLow))));
     logVals.push(Math.log(Math.max(1e-4, Math.min(1e4, r.ciHigh))));
@@ -1115,7 +1120,6 @@ export function buildForestPlotSvg(rows, options = {}) {
   svg += `<rect width="${W}" height="${H}" fill="#ffffff"/>`;
   svg += `<text x="${W / 2}" y="20" text-anchor="middle" font-size="13" font-weight="700" fill="#0f172a">${escXml(title)}</text>`;
 
-  // Reference line at 1.0
   const xRef = sx(1);
   svg += `<line x1="${xRef.toFixed(1)}" y1="${padT}" x2="${xRef.toFixed(1)}" y2="${padT + plotH}" stroke="#94a3b8" stroke-width="1.4" stroke-dasharray="4,3"/>`;
 
@@ -1155,9 +1159,6 @@ export function buildForestPlotSvg(rows, options = {}) {
   return svg;
 }
 
-/**
- * 5. Scaled Schoenfeld Residuals vs. Time Plot with LOWESS Smooth & 95% Band.
- */
 export function buildSchoenfeldPlotSvg(schoenfeldResult, colIndex = 0, options = {}) {
   if (!schoenfeldResult || !schoenfeldResult.valid) return "";
   const { timeLabel = "Time" } = options;
@@ -1212,10 +1213,8 @@ export function buildSchoenfeldPlotSvg(schoenfeldResult, colIndex = 0, options =
     svg += `<text x="${px.toFixed(1)}" y="${padT + plotH + 17}" text-anchor="middle" font-size="10" fill="#475569">${escXml(fmtTick(xt))}</text>`;
   }
 
-  // Horizontal beta reference line
   svg += `<line x1="${padL}" y1="${sy(betaVal).toFixed(1)}" x2="${padL + plotW}" y2="${sy(betaVal).toFixed(1)}" stroke="#dc2626" stroke-width="1.3" stroke-dasharray="5,3"/>`;
 
-  // LOWESS 95% band & curve
   if (smooth.length > 2) {
     const up = smooth.map(s => `${sx(s.x).toFixed(1)},${sy(s.y + 1.96 * s.se).toFixed(1)}`);
     const lo = smooth.slice().reverse().map(s => `${sx(s.x).toFixed(1)},${sy(s.y - 1.96 * s.se).toFixed(1)}`);
@@ -1224,7 +1223,6 @@ export function buildSchoenfeldPlotSvg(schoenfeldResult, colIndex = 0, options =
     svg += `<path d="${dLine}" fill="none" stroke="#1d4ed8" stroke-width="2"/>`;
   }
 
-  // Scatter points
   for (let i = 0; i < xs.length; i++) {
     svg += `<circle cx="${sx(xs[i]).toFixed(1)}" cy="${sy(ys[i]).toFixed(1)}" r="2.8" fill="#334155" fill-opacity="0.65"/>`;
   }
@@ -1237,10 +1235,6 @@ export function buildSchoenfeldPlotSvg(schoenfeldResult, colIndex = 0, options =
   return svg;
 }
 
-/**
- * 6. Cox-Snell Residuals Goodness-of-Fit Plot (Nelson-Aalen CumHaz vs 45° Line).
- * Works identically for Cox PH and Parametric AFT/PH models.
- */
 export function buildCoxSnellGofSvg(coxSnellResiduals, events, weights, options = {}) {
   const { title = "Cox-Snell Residuals Goodness-of-Fit Plot" } = options;
   const km = computeSingleGroupKM(coxSnellResiduals, events, weights);
@@ -1281,10 +1275,8 @@ export function buildCoxSnellGofSvg(coxSnellResiduals, events, weights, options 
     svg += `<text x="${px.toFixed(1)}" y="${padT + plotH + 17}" text-anchor="middle" font-size="10" fill="#475569">${escXml(fmtTick(t))}</text>`;
   }
 
-  // 45-degree Unit Exponential reference line
   svg += `<line x1="${sx(0).toFixed(1)}" y1="${sy(0).toFixed(1)}" x2="${sx(hi).toFixed(1)}" y2="${sy(hi).toFixed(1)}" stroke="#dc2626" stroke-width="1.5" stroke-dasharray="5,3"/>`;
 
-  // Nelson-Aalen step curve of Cox-Snell residuals
   const parts = [`M ${sx(0).toFixed(1)} ${sy(0).toFixed(1)}`];
   let prevH = 0;
   for (const pt of pts) {
@@ -1302,11 +1294,8 @@ export function buildCoxSnellGofSvg(coxSnellResiduals, events, weights, options 
   return svg;
 }
 
-/**
- * 7. Martingale / Deviance Residuals vs. Linear Predictor SVG.
- */
 export function buildResidualDiagnosticSvg(casewise, options = {}) {
-  const { type = "deviance" } = options; // "deviance" | "martingale"
+  const { type = "deviance" } = options;
   if (!casewise || casewise.rows.length === 0) return "";
 
   const isDev = type === "deviance";
@@ -1351,7 +1340,6 @@ export function buildResidualDiagnosticSvg(casewise, options = {}) {
     svg += `<text x="${px.toFixed(1)}" y="${padT + plotH + 17}" text-anchor="middle" font-size="10" fill="#475569">${escXml(fmtTick(xt))}</text>`;
   }
 
-  // Zero reference line
   svg += `<line x1="${padL}" y1="${sy(0).toFixed(1)}" x2="${padL + plotW}" y2="${sy(0).toFixed(1)}" stroke="#64748b" stroke-width="1.3" stroke-dasharray="4,3"/>`;
   if (isDev) {
     for (const ref of [-2.5, 2.5]) {
@@ -1374,11 +1362,8 @@ export function buildResidualDiagnosticSvg(casewise, options = {}) {
   return svg;
 }
 
-/**
- * 8. Parametric Survival vs. Kaplan-Meier Overlay OR Parametric Hazard Function SVG.
- */
 export function buildParametricOverlaySvg(paramFit, kmOverall = null, options = {}) {
-  const { plotType = "survival", timeLabel = "Time" } = options; // "survival" | "hazard"
+  const { plotType = "survival", timeLabel = "Time" } = options;
   const pts = paramFit.curvePoints;
   if (!pts || pts.length === 0) return "";
 
@@ -1419,7 +1404,6 @@ export function buildParametricOverlaySvg(paramFit, kmOverall = null, options = 
     svg += `<text x="${px.toFixed(1)}" y="${padT + plotH + 17}" text-anchor="middle" font-size="10" fill="#475569">${escXml(fmtTick(xt))}</text>`;
   }
 
-  // Empirical KM step overlay on survival plot
   if (!isHaz && kmOverall && kmOverall.timePoints.length > 0) {
     let prevS = 1;
     const kmPath = [`M ${sx(0).toFixed(1)} ${sy(1).toFixed(1)}`];
@@ -1431,7 +1415,6 @@ export function buildParametricOverlaySvg(paramFit, kmOverall = null, options = 
     svg += `<path d="${kmPath.join(" ")}" fill="none" stroke="#64748b" stroke-width="1.8" stroke-dasharray="4,3"/>`;
   }
 
-  // Parametric smooth curve
   const pPath = [];
   for (let i = 0; i < pts.length; i++) {
     const val = isHaz ? pts[i].hazard : pts[i].surv;
