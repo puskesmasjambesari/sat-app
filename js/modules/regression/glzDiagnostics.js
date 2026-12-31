@@ -1,17 +1,15 @@
 /**
  * js/modules/regression/glzDiagnostics.js
- * Diagnostics, Specification Tests, Residuals, & Vector SVG Plots for SAT GLMz
+ * Diagnostics, Specification Tests, Residuals, & Vector SVG Plots for SAT GLMz (Revised v1.1)
  *
  * Parity targets:
  *  - IBM SPSS GENLIN (GoF, Omnibus, LM Test for fixed scale/NB, Likelihood Residuals)
  *  - STATA (nbreg LR boundary test alpha=0, Pregibon linktest, Cook's D)
- *  - R (Dunn-Smyth Randomized Quantile Residuals, QAIC/QAICc, Deviance R^2)
+ *  - R (Dunn-Smyth Randomized Quantile Residuals, QAIC/QAICc, Nested Deviance R^2)
  *  - Python statsmodels (Anscombe Residuals)
  */
 
 import {
-  transpose,
-  matMul,
   matVecMul,
   invertMatrix
 } from "../../core/math/linalg.js";
@@ -32,6 +30,7 @@ import {
   GLZ_LINKS,
   digamma,
   trigamma,
+  clampToDistributionDomain,
   computeLogLikelihood,
   fitGlzModel,
   computeGlzVce
@@ -43,9 +42,9 @@ import {
 
 /**
  * Computes SPSS GENLIN Goodness of Fit table, QAIC/QAICc (when quasi-scaled),
- * and comprehensive Pseudo R-squared measures.
+ * and comprehensive Pseudo R-squared measures (with nested NB2 Deviance R^2).
  */
-export function computeGoodnessOfFit(dataset, fullFit, nullFit, options = {}) {
+export function computeGoodnessOfFit(dataset, fullFit, nullFit) {
   const { nEff } = dataset;
   const {
     deviance,
@@ -64,30 +63,29 @@ export function computeGoodnessOfFit(dataset, fullFit, nullFit, options = {}) {
 
   const isQuasi = scaleMethod === "deviance" || scaleMethod === "pearson";
 
-  // Standard Information Criteria (SPSS GENLIN formulas)
   const aic = -2 * llSelected + 2 * kParams;
   const denomAicc = Math.max(nEff - kParams - 1, 1);
   const aicc = aic + (2 * kParams * (kParams + 1)) / denomAicc;
   const bic = -2 * llSelected + kParams * Math.log(Math.max(nEff, 1));
   const caic = -2 * llSelected + kParams * (Math.log(Math.max(nEff, 1)) + 1);
 
-  // Quasi-AIC / QAICc (Burnham & Anderson, 2002) when overdispersion scale is estimated via Deviance/df or Pearson/df
   let qaic = null;
   let qaicc = null;
   if (isQuasi && (distribution === "poisson" || distribution === "binomial" || distribution === "negbin")) {
     const llUnit = computeLogLikelihood(dataset, fullFit.mu, distribution, 1.0, fullFit.aux, "full");
-    const kQ = kParams + 1; // +1 for estimated dispersion c-hat
+    const kQ = kParams + 1;
     qaic = -2 * (llUnit / Math.max(phi, 1e-12)) + 2 * kQ;
     const dQ = Math.max(nEff - kQ - 1, 1);
     qaicc = qaic + (2 * kQ * (kQ + 1)) / dQ;
   }
 
-  // Pseudo R-squared
-  const devNull = nullFit.deviance;
+  // Nested Deviance R^2: uses null deviance evaluated at full model's alpha for NB2 MLE (Cameron & Windmeijer, 1996)
+  const devNull = Number.isFinite(nullFit.devianceAtFullAlpha)
+    ? nullFit.devianceAtFullAlpha
+    : nullFit.deviance;
   const llNull = nullFit.llFull;
   const devianceR2 = devNull > 1e-12 ? Math.max(0, 1 - deviance / devNull) : NaN;
 
-  // McFadden & Nagelkerke are only strictly bounded when LL_null < 0 (discrete/negative log-density)
   const llDiff = Math.max(0, llFull - llNull);
   const mcfadden = llNull < -1e-12 ? 1 - llFull / llNull : NaN;
   const kPred = Math.max(fullFit.rank - nullFit.rank, 0);
@@ -98,7 +96,6 @@ export function computeGoodnessOfFit(dataset, fullFit, nullFit, options = {}) {
     ? Math.min(1, coxSnell / maxCoxSnell)
     : NaN;
 
-  // Efron / Weighted Squared Correlation R^2 = Corr(y, mu)^2
   let wSum = 0;
   let wy = 0;
   let wm = 0;
@@ -172,7 +169,6 @@ export function computeOmnibusTest(dataset, fullFit, nullFit, vceResult, options
   const { smallSample = false } = options;
   const df = Math.max(fullFit.rank - nullFit.rank, 0);
 
-  // Full MLE LRT when scale/NB is MLE, else scaled deviance difference
   let lrChi = 0;
   if (fullFit.scaleMethod === "mle" || (fullFit.distribution === "negbin" && fullFit.nbMethod === "mle")) {
     lrChi = Math.max(0, 2 * (fullFit.llFull - nullFit.llFull));
@@ -181,7 +177,6 @@ export function computeOmnibusTest(dataset, fullFit, nullFit, vceResult, options
   }
   const lrP = df > 0 ? chiSquarePValue(lrChi, df) : NaN;
 
-  // Omnibus Wald test on all non-intercept active parameters (or all active parameters if no intercept)
   const testPositions = [];
   fullFit.keptIndices.forEach((cIdx, pos) => {
     if (!dataset.includeIntercept || !dataset.colMeta[cIdx].isIntercept) {
@@ -227,20 +222,12 @@ export function computeOmnibusTest(dataset, fullFit, nullFit, vceResult, options
  * 2. OVERDISPERSION TESTS & SPSS LAGRANGE MULTIPLIER TESTS
  * ========================================================================== */
 
-/**
- * Computes distribution-appropriate Dispersion & Lagrange Multiplier tests:
- *  - Poisson: Cameron-Trivedi (1990) NB2 regression test + Dean-Lawless (1989) score test
- *  - Negative Binomial: STATA nbreg LR boundary test (alpha = 0) + SPSS LM test if alpha fixed
- *  - Normal / Gamma / Inverse Gaussian (with Fixed scale): SPSS GENLIN LM test for scale = phi_0
- */
 export function computeOverdispersionAndLmTests(dataset, fullFit, options = {}) {
   const { n, y, obsWeights, weightType } = dataset;
   const { distribution, link, mu, phi, dfResid, scaleMethod, nbMethod, nbAlpha } = fullFit;
   const rows = [];
 
-  // 1. Poisson Overdispersion Tests
   if (distribution === "poisson") {
-    // Cameron & Trivedi (1990) auxiliary OLS without intercept: z_i = ((y_i - mu_i)^2 - y_i) / mu_i on mu_i
     let num = 0;
     let den = 0;
     const zVec = new Array(n);
@@ -278,7 +265,6 @@ export function computeOverdispersionAndLmTests(dataset, fullFit, options = {}) 
       pTwoSided: pTwo
     });
 
-    // Dean & Lawless (1989) Score Test P_B
     let dlNum = 0;
     let dlDen = 0;
     for (let i = 0; i < n; i++) {
@@ -304,7 +290,6 @@ export function computeOverdispersionAndLmTests(dataset, fullFit, options = {}) 
     });
   }
 
-  // 2. Negative Binomial LR Boundary Test (alpha = 0) & Fixed-alpha LM Test
   if (distribution === "negbin") {
     if (link !== "nbcanonical") {
       const poisFit = fitGlzModel(dataset, {
@@ -317,7 +302,6 @@ export function computeOverdispersionAndLmTests(dataset, fullFit, options = {}) 
       const llNbUnit = computeLogLikelihood(dataset, mu, "negbin", 1.0, fullFit.aux, "full");
       const llPoisUnit = computeLogLikelihood(dataset, poisFit.mu, "poisson", 1.0, {}, "full");
       const lrChibar = Math.max(0, 2 * (llNbUnit - llPoisUnit));
-      // Exact 50:50 mixture of chi2(0) and chi2(1) per Self & Liang (1987) / STATA nbreg
       const pBoundary = lrChibar <= 1e-10 ? 1.0 : 0.5 * chiSquarePValue(lrChibar, 1);
 
       rows.push({
@@ -333,7 +317,6 @@ export function computeOverdispersionAndLmTests(dataset, fullFit, options = {}) 
     }
 
     if (nbMethod === "fixed" && nbAlpha > 1e-8) {
-      // SPSS GENLIN Lagrange Multiplier Test for fixed NB alpha
       const r = 1 / nbAlpha;
       let d1r = 0;
       let d2r = 0;
@@ -346,7 +329,6 @@ export function computeOverdispersionAndLmTests(dataset, fullFit, options = {}) 
         d1r += w * (digamma(yr) - digamma(r) + Math.log(r / mr) + 1 - yr / mr);
         d2r += w * (trigamma(yr) - trigamma(r) + 1 / r - 2 / mr + yr / (mr * mr));
       }
-      // Score wrt alpha: U_alpha = -r^2 * d1r; Info I_alpha = -r^4 * d2r
       const uAlpha = -(r * r) * d1r;
       const infoAlpha = Math.max(-(r * r * r * r) * d2r, 1e-12);
       const lmChi = (uAlpha * uAlpha) / infoAlpha;
@@ -364,15 +346,12 @@ export function computeOverdispersionAndLmTests(dataset, fullFit, options = {}) 
     }
   }
 
-  // 3. SPSS GENLIN Lagrange Multiplier Test for Fixed Scale Parameter (Normal / Gamma / InvGauss)
   if (scaleMethod === "fixed" && (distribution === "normal" || distribution === "gamma" || distribution === "invgauss")) {
     let uPhi = 0;
     let infoPhi = 0;
     const safePhi = Math.max(phi, 1e-12);
 
     if (distribution === "normal" || distribution === "invgauss") {
-      // ell = sum mult * (-0.5 ln(phi_eff) - d_i / (2 phi_eff))
-      // d ell / d phi = -0.5 * sum(mult)/phi + D / (2 phi^2); E[-d2ell/dphi2] = sum(mult) / (2 phi^2)
       const nMult = weightType === "scale" ? n : dataset.sumWeights;
       uPhi = -nMult / (2 * safePhi) + fullFit.deviance / (2 * safePhi * safePhi);
       infoPhi = nMult / (2 * safePhi * safePhi);
@@ -385,7 +364,6 @@ export function computeOverdispersionAndLmTests(dataset, fullFit, options = {}) 
         const ys = Math.max(y[i], 1e-12);
         const mi = Math.max(mu[i], 1e-12);
         const d1Nu = Math.log(nu) + 1 - digamma(nu) + Math.log(ys / mi) - ys / mi;
-        // d nu / d phi = -nu / phi
         uPhi += mult * (-nu / safePhi) * d1Nu;
         infoPhi += mult * (nu * nu / (safePhi * safePhi)) * (trigamma(nu) - 1 / nu);
       }
@@ -413,13 +391,10 @@ export function computeOverdispersionAndLmTests(dataset, fullFit, options = {}) 
  * 3. PREGIBON LINK TEST (STATA linktest)
  * ========================================================================== */
 
-/**
- * Fits auxiliary GLM: g(E[Y]) = b0 + b1 * _hat + b2 * _hat^2 (+ offset).
- * Significant _hatsq indicates link misspecification or omitted predictors.
- */
 export function computePregibonLinkTest(dataset, fullFit, vceResult, options = {}) {
   const { n, offset } = dataset;
   const { eta } = fullFit;
+  const smallSample = Boolean(options.smallSample);
 
   const hat = new Array(n);
   const hatSq = new Array(n);
@@ -429,7 +404,6 @@ export function computePregibonLinkTest(dataset, fullFit, vceResult, options = {
     hatSq[i] = h * h;
   }
 
-  // Check variation of _hat
   let minH = Infinity;
   let maxH = -Infinity;
   for (let i = 0; i < n; i++) {
@@ -461,8 +435,7 @@ export function computePregibonLinkTest(dataset, fullFit, vceResult, options = {
     nbMethod: "fixed",
     nbFixedAlpha: fullFit.nbAlpha ?? (options.nbFixedAlpha ?? 1.0)
   });
-  const auxVce = computeGlzVce(auxDs, auxFit, vceResult.vceType);
-  const smallSample = Boolean(options.smallSample);
+  const auxVce = computeGlzVce(auxDs, auxFit, vceResult.vceType, { smallSample });
   const dfResid = auxFit.dfResid;
   const colToPos = new Map();
   auxFit.keptIndices.forEach((cIdx, pos) => colToPos.set(cIdx, pos));
@@ -505,10 +478,6 @@ export function computePregibonLinkTest(dataset, fullFit, vceResult, options = {
  * 4. CASEWISE PREDICTIONS, 8 RESIDUAL TYPES, LEVERAGE & COOK'S DISTANCE
  * ========================================================================== */
 
-/**
- * Helper: 5-point Gauss-Legendre quadrature for NB2 Anscombe residual integral
- * int_{mu}^{y} (t + alpha * t^2)^(-1/3) dt
- */
 function nbAnscombeIntegral(mu, y, alpha) {
   if (Math.abs(y - mu) < 1e-12) return 0;
   const nodes = [-0.906179845938664, -0.538469310105683, 0, 0.538469310105683, 0.906179845938664];
@@ -525,9 +494,6 @@ function nbAnscombeIntegral(mu, y, alpha) {
 
 const BETA_TWO_THIRDS = Math.exp(2 * logGamma(2 / 3) - logGamma(4 / 3));
 
-/**
- * Computes Anscombe variance-stabilizing residual for each GLM family.
- */
 function computeAnscombeResidual(y, mu, mTrials, distId, aux) {
   const m = Math.max(mu, 1e-12);
   if (distId === "normal") return y - mu;
@@ -565,9 +531,6 @@ function computeAnscombeResidual(y, mu, mTrials, distId, aux) {
   return y - mu;
 }
 
-/**
- * Computes exact Dunn & Smyth (1996) Randomized Quantile Residual using seeded RNG.
- */
 function computeQuantileResidual(y, ev, tr, mu, phiEff, distId, aux, rng) {
   const clampU = (u) => Math.min(Math.max(u, 1e-12), 1 - 1e-12);
 
@@ -593,7 +556,6 @@ function computeQuantileResidual(y, ev, tr, mu, phiEff, distId, aux, rng) {
     if (logExp < 600) {
       term2 = Math.exp(logExp) * normalCDF(z2);
     } else if (z2 < -5) {
-      // Mill's ratio tail approximation: exp(logExp) * Phi(z2) ~ exp(logExp - z2^2/2) / (-z2 * sqrt(2pi))
       const logT2 = logExp - 0.5 * z2 * z2 - Math.log(-z2 * Math.sqrt(2 * Math.PI));
       term2 = logT2 > -700 ? Math.exp(logT2) : 0;
     }
@@ -666,9 +628,6 @@ function computeQuantileResidual(y, ev, tr, mu, phiEff, distId, aux, rng) {
   return 0;
 }
 
-/**
- * Computes complete Casewise Predictions, Residuals, Leverage, and Cook's Distance.
- */
 export function computeCasewiseDiagnostics(dataset, fullFit, vceResult, options = {}) {
   const {
     ciLevel = 95,
@@ -706,15 +665,19 @@ export function computeCasewiseDiagnostics(dataset, fullFit, vceResult, options 
     const dmu = linkObj.dmu(ei, mi, aux);
     const seMu = Math.abs(dmu) * seEta;
 
-    // Predicted Mean CI via inverse-link transformation of eta CI
-    const loInv = linkObj.inv(ei - crit * seEta, aux);
-    const hiInv = linkObj.inv(ei + crit * seEta, aux);
-    let muLower = mi - crit * seMu;
-    let muUpper = mi + crit * seMu;
-    if (!loInv.invalid && !hiInv.invalid && Number.isFinite(loInv.mu) && Number.isFinite(hiInv.mu)) {
-      muLower = Math.min(loInv.mu, hiInv.mu);
-      muUpper = Math.max(loInv.mu, hiInv.mu);
-    }
+    // Endpoint-wise inverse-link CI clamped to distribution domain
+    const etaForLo = dmu >= 0 ? ei - crit * seEta : ei + crit * seEta;
+    const etaForHi = dmu >= 0 ? ei + crit * seEta : ei - crit * seEta;
+    const loInv = linkObj.inv(etaForLo, aux);
+    const hiInv = linkObj.inv(etaForHi, aux);
+    const loCand = (!loInv.invalid && Number.isFinite(loInv.mu))
+      ? loInv.mu
+      : clampToDistributionDomain(mi - crit * seMu, distribution);
+    const hiCand = (!hiInv.invalid && Number.isFinite(hiInv.mu))
+      ? hiInv.mu
+      : clampToDistributionDomain(mi + crit * seMu, distribution);
+    const muLower = clampToDistributionDomain(Math.min(loCand, hiCand, mi), distribution);
+    const muUpper = clampToDistributionDomain(Math.max(loCand, hiCand, mi), distribution);
 
     const a = obsWeights[i] * trials[i];
     const yi = y[i];
@@ -731,7 +694,6 @@ export function computeCasewiseDiagnostics(dataset, fullFit, vceResult, options 
     const devianceResid = sign * Math.sqrt(a * dUnit);
     const stdDevianceResid = devianceResid / Math.sqrt(Math.max(phi, 1e-12) * oneMinusH);
 
-    // SPSS GENLIN Likelihood Residual
     const likelihoodResid = sign * Math.sqrt(
       Math.max(0, oneMinusH * stdDevianceResid * stdDevianceResid + hii * stdPearsonResid * stdPearsonResid)
     );
@@ -826,9 +788,6 @@ const RESID_META = {
   quantile: { key: "quantileResid", label: "Randomized Quantile Residual" }
 };
 
-/**
- * Plot 1: Residuals vs. Fitted Values (Linear Predictor or Predicted Mean)
- */
 export function buildResidualsVsFittedSvg(casewise, residualType = "deviance", xAxis = "eta") {
   const meta = RESID_META[residualType] || RESID_META.deviance;
   const pts = casewise.cases
@@ -854,22 +813,18 @@ export function buildResidualsVsFittedSvg(casewise, residualType = "deviance", x
   const sx = (v) => ml + ((v - xr.min) / (xr.max - xr.min)) * pw;
   const sy = (v) => mt + ph - ((v - yr.min) / (yr.max - yr.min)) * ph;
 
-  const xTicks = makeTicks(xr.min, xr.max, 5);
-  const yTicks = makeTicks(yr.min, yr.max, 5);
-
   let grid = "";
-  for (const t of yTicks) {
+  for (const t of makeTicks(yr.min, yr.max, 5)) {
     const yy = sy(t).toFixed(1);
     grid += `<line x1="${ml}" y1="${yy}" x2="${W - mr}" y2="${yy}" stroke="#e5e7eb" stroke-width="1"/>`;
     grid += `<text x="${ml - 8}" y="${Number(yy) + 4}" text-anchor="end" font-size="10" fill="#475569">${fmtTick(t)}</text>`;
   }
-  for (const t of xTicks) {
+  for (const t of makeTicks(xr.min, xr.max, 5)) {
     const xx = sx(t).toFixed(1);
     grid += `<line x1="${xx}" y1="${mt}" x2="${xx}" y2="${mt + ph}" stroke="#f1f5f9" stroke-width="1"/>`;
     grid += `<text x="${xx}" y="${mt + ph + 16}" text-anchor="middle" font-size="10" fill="#475569">${fmtTick(t)}</text>`;
   }
 
-  // Reference lines at y = 0 and y = ±2
   let refs = "";
   if (yr.min < 0 && yr.max > 0) {
     refs += `<line x1="${ml}" y1="${sy(0).toFixed(1)}" x2="${W - mr}" y2="${sy(0).toFixed(1)}" stroke="#dc2626" stroke-width="1.2" stroke-dasharray="5,3"/>`;
@@ -899,9 +854,6 @@ export function buildResidualsVsFittedSvg(casewise, residualType = "deviance", x
   </svg>`;
 }
 
-/**
- * Plot 2: Normal Q-Q Plot of Standardized Deviance or Randomized Quantile Residuals
- */
 export function buildNormalQQSvg(casewise, residualType = "quantile") {
   const meta = RESID_META[residualType] || RESID_META.quantile;
   const vals = casewise.cases
@@ -941,7 +893,6 @@ export function buildNormalQQSvg(casewise, residualType = "quantile") {
     grid += `<text x="${xx}" y="${mt + ph + 16}" text-anchor="middle" font-size="10" fill="#475569">${fmtTick(t)}</text>`;
   }
 
-  // 45-degree identity line clipped to plot bounds
   const loLine = Math.max(xr.min, yr.min);
   const hiLine = Math.min(xr.max, yr.max);
   const refLine = hiLine > loLine
@@ -963,9 +914,6 @@ export function buildNormalQQSvg(casewise, residualType = "quantile") {
   </svg>`;
 }
 
-/**
- * Plot 3: Cook's Distance Influence Plot with 4/n threshold & labeled top cases
- */
 export function buildInfluenceCookSvg(casewise) {
   const cases = casewise.cases.filter((c) => Number.isFinite(c.cooksD));
   const n = cases.length;
@@ -990,7 +938,6 @@ export function buildInfluenceCookSvg(casewise) {
     grid += `<text x="${ml - 8}" y="${Number(yy) + 4}" text-anchor="end" font-size="10" fill="#475569">${fmtTick(t)}</text>`;
   }
 
-  // Top 4 influential cases for labeling
   const topSet = new Set(
     cases
       .slice()
@@ -1028,9 +975,6 @@ export function buildInfluenceCookSvg(casewise) {
   </svg>`;
 }
 
-/**
- * Plot 4: Parameter Estimate / Exp(B) Forest Plot with Confidence Intervals
- */
 export function buildCoefficientForestSvg(paramRows, useExp = false, ciLevel = 95) {
   const items = paramRows.filter((r) =>
     !r.isAuxRow &&
@@ -1100,9 +1044,6 @@ export function buildCoefficientForestSvg(paramRows, useExp = false, ciLevel = 9
   </svg>`;
 }
 
-/**
- * Plot 5: Estimated Marginal Means Profile Plot (supports 1-factor and 2-way factor interaction)
- */
 export function buildEmMeansProfileSvg(emGroupResult, ciLevel = 95) {
   if (!emGroupResult || !emGroupResult.cells || emGroupResult.cells.length === 0) return null;
 
@@ -1162,7 +1103,6 @@ export function buildEmMeansProfileSvg(emGroupResult, ciLevel = 95) {
       seriesSvg = `<polyline points="${pathPts.join(" ")}" fill="none" stroke="#1d4ed8" stroke-width="1.8" stroke-opacity="0.7"/>` + seriesSvg;
     }
   } else {
-    // 2-way interaction: factor 0 on X-axis, factor 1 as separate colored lines
     const fX = groupVars[0];
     const fZ = groupVars[1];
     const xKeys = [...new Set(cells.map((c) => c.combo[fX]))];
