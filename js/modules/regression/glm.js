@@ -1,6 +1,6 @@
 /**
  * js/modules/regression/glm.js
- * Generalized Linear Models (GLMz) Module for SAT
+ * Generalized Linear Models (GLMz) Module for SAT (Revised v1.1)
  *
  * Engine: js-worker | Custom Panel: true | 100% English APA Output
  * Integrates glzCore.js + glzDiagnostics.js with full IBM SPSS GENLIN parity
@@ -86,7 +86,6 @@ function syncModelTerms(custom) {
     custom.terms = buildModelTerms(custom.factors, custom.covariates, custom.termBuildMode);
     return;
   }
-  // Custom mode: prune terms with removed predictors and ensure new predictors have main effects
   const existing = Array.isArray(custom.terms) ? custom.terms : [];
   const pruned = existing.filter((t) => Array.isArray(t.vars) && t.vars.every((v) => allPreds.has(v)));
   const keys = new Set(pruned.map((t) => t.key || termKey(t.vars)));
@@ -117,25 +116,25 @@ function ensureCustomDefaults(custom) {
     tweediePower: 1.5,
     nbMethod: "mle",
     nbFixedAlpha: 1.0,
-    binomialMode: "binary",      // "binary" | "events_trials"
-    binaryReference: "first",    // "first" (models 2nd/1) | "last" (models 1st/0)
-    trialsSource: "variable",    // "variable" | "fixed"
+    binomialMode: "binary",
+    binaryReference: "first",
+    trialsSource: "variable",
     trialsVar: null,
     fixedTrials: 10,
     dependent: null,
     factors: [],
     covariates: [],
-    offsetSource: "none",        // "none" | "variable" | "fixed"
+    offsetSource: "none",
     offsetVar: null,
     fixedOffset: 0,
-    offsetMode: "offset",        // "offset" | "exposure"
+    offsetMode: "offset",
     weightVar: null,
-    weightType: "scale",         // "scale" | "fweight" | "pweight"
+    weightType: "scale",
     clusterVar: null,
     includeIntercept: true,
-    termBuildMode: "main",       // "main" | "two_way" | "three_way" | "full_factorial" | "custom"
+    termBuildMode: "main",
     terms: [],
-    categoryOrder: "ascending",  // "ascending" | "descending" | "data"
+    categoryOrder: "ascending",
     factorContrasts: {}
   };
   return Object.assign(base, custom || {});
@@ -185,7 +184,7 @@ export default {
     category: "regression",
     engine: "js-worker",
     requiresData: true,
-    version: "1.0.0",
+    version: "1.1.0",
     customPanel: true
   },
 
@@ -506,7 +505,6 @@ export default {
     const varMap = new Map(variables.map((v) => [v.name, v]));
     const selectedAvail = getSelectedSet(config);
 
-    // Determine assigned variables
     const assigned = new Set();
     if (c.dependent) assigned.add(c.dependent);
     if (c.distribution === "binomial" && c.binomialMode === "events_trials" && c.trialsSource === "variable" && c.trialsVar) {
@@ -530,7 +528,6 @@ export default {
       c.link = distObj.canonicalLink;
     }
 
-    // Build Preset, Distribution, Link HTML
     const presetOpts = Object.values(GLZ_MODEL_PRESETS)
       .map((p) => `<option value="${p.id}" ${c.preset === p.id ? "selected" : ""}>${escapeHtml(p.label)}</option>`)
       .join("");
@@ -544,7 +541,6 @@ export default {
       })
       .join("");
 
-    // Render helper for single/multi slot chips
     const renderChip = (varName, slotId) => {
       const vm = varMap.get(varName);
       return `<div style="display:flex;align-items:center;justify-content:space-between;gap:6px;padding:3px 6px;background:#f8fafc;border:1px solid #cbd5e1;border-radius:4px;font-size:12px;">
@@ -573,7 +569,6 @@ export default {
       </div>`;
     };
 
-    // Available variables checkbox list
     const availHtml = availableVars.length > 0
       ? availableVars.map((v) => {
           const checked = selectedAvail.has(v.name);
@@ -585,7 +580,6 @@ export default {
         }).join("")
       : `<div style="padding:10px;text-align:center;font-size:11px;color:#94a3b8;font-style:italic;">All variables assigned</div>`;
 
-    // Conditional Model Specification Controls
     let extraDistHtml = "";
     if (c.link === "power" || c.link === "oddspower") {
       extraDistHtml += `<div style="margin-top:6px;">
@@ -615,7 +609,6 @@ export default {
       </div>`;
     }
 
-    // Binomial Response Sub-controls
     let binomialHtml = "";
     if (c.distribution === "binomial") {
       binomialHtml = `<div style="background:#f8fafc;border:1px solid #e2e8f0;border-radius:5px;padding:7px 8px;margin-bottom:8px;">
@@ -646,7 +639,6 @@ export default {
       </div>`;
     }
 
-    // Offset / Exposure Sub-controls
     const offsetControlsHtml = `<div style="background:#faf5ff;border:1px solid #e9d5ff;border-radius:5px;padding:7px 8px;margin-bottom:8px;">
       <div style="font-size:11px;font-weight:600;color:#6d28d9;margin-bottom:4px;">Offset / Exposure (Optional)</div>
       <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px;">
@@ -669,7 +661,6 @@ export default {
       ` : ""}
     </div>`;
 
-    // Model Terms Builder HTML
     const allPredictors = [...c.factors, ...c.covariates];
     const termsListHtml = (c.terms || []).map((t, idx) => `
       <div style="display:flex;align-items:center;justify-content:space-between;padding:3px 6px;background:#f8fafc;border:1px solid #e2e8f0;border-radius:3px;font-size:11.5px;">
@@ -690,7 +681,6 @@ export default {
       </div>
     ` : "";
 
-    // Factor Contrasts HTML
     const factorContrastsHtml = c.factors.length > 0 ? `
       <div style="border:1px solid #cbd5e1;border-radius:6px;padding:8px;background:#ffffff;margin-top:8px;">
         <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:6px;">
@@ -802,7 +792,6 @@ export default {
       </div>
     `;
 
-    // Helper to refresh Add buttons & counter without losing listbox scroll position
     const refreshButtons = () => {
       const countEl = mountEl.querySelector("#glz-sel-count");
       if (countEl) countEl.textContent = `${selectedAvail.size} selected`;
@@ -818,7 +807,6 @@ export default {
       });
     };
 
-    // Checkbox selection handlers
     mountEl.querySelectorAll(".glz-avail-cb").forEach((cb) => {
       cb.addEventListener("change", () => {
         if (cb.checked) selectedAvail.add(cb.value);
@@ -842,7 +830,6 @@ export default {
       });
     }
 
-    // Add to slot handlers
     mountEl.querySelectorAll("[data-add-slot]").forEach((btn) => {
       btn.addEventListener("click", () => {
         const sid = btn.getAttribute("data-add-slot");
@@ -864,7 +851,6 @@ export default {
       });
     });
 
-    // Remove from slot handlers
     mountEl.querySelectorAll("[data-remove-slot]").forEach((btn) => {
       btn.addEventListener("click", () => {
         const sid = btn.getAttribute("data-remove-slot");
@@ -881,7 +867,6 @@ export default {
       });
     });
 
-    // Model Type / Distribution / Link listeners
     mountEl.querySelector("#glz-preset")?.addEventListener("change", (e) => {
       c.preset = e.target.value;
       const p = GLZ_MODEL_PRESETS[c.preset];
@@ -1052,7 +1037,6 @@ export default {
       errors.push("Custom model has no terms and no intercept.");
     }
 
-    // Numeric checks
     const checkNum = (vn, label) => {
       if (!vn) return;
       const meta = dataContext.getVariableMeta(vn);
@@ -1137,7 +1121,6 @@ export default {
       ? distObj.defaultScaleMethod
       : opt.scaleMethod;
 
-    // Auto-select Cluster-Robust VCE if Cluster Variable is assigned
     let vceRequested = opt.vceType || "model_based";
     const autoNotes = [];
     if (c.clusterVar && vceRequested !== "cluster") {
@@ -1190,13 +1173,31 @@ export default {
     runtime?.reportProgress?.("Estimating GLM parameters via Maximum Likelihood...");
     const fullFit = fitGlzModel(dataset, fitOptions);
     const nullFit = fitNullGlzModel(dataset, fullFit, fitOptions);
-    const vceResult = computeGlzVce(dataset, fullFit, vceRequested);
+    const vceResult = computeGlzVce(dataset, fullFit, vceRequested, {
+      smallSample: fitOptions.smallSample
+    });
 
     const blocks = [];
+    const isSandwichVce = vceResult.vceType !== "model_based" && vceResult.vceType !== "oim";
 
-    // Technical Notices (Convergence, Separation, Aliasing, Auto VCE)
     for (const msg of autoNotes) {
       blocks.push({ id: `notice_auto_${blocks.length}`, type: "notice", level: "info", message: msg });
+    }
+    if (!dataset.includeIntercept && dataset.firstNoInterceptFactor) {
+      blocks.push({
+        id: "notice_no_intercept_factor",
+        type: "notice",
+        level: "info",
+        message: `No-intercept model: first main-effect factor "${dataset.firstNoInterceptFactor}" uses full-level encoding (k indicator columns) per SPSS GENLIN / R convention.`
+      });
+    }
+    if (fitOptions.ciType === "profile" && isSandwichVce) {
+      blocks.push({
+        id: "notice_profile_sandwich",
+        type: "notice",
+        level: "info",
+        message: `Profile Likelihood confidence intervals are derived from model-based deviance (scale phi = ${fullFit.phi.toFixed(4)}) and do not reflect the ${vceResult.vceType.toUpperCase()} sandwich covariance matrix used for standard errors and Wald/t tests.`
+      });
     }
     if (!fullFit.converged) {
       blocks.push({
@@ -1278,6 +1279,21 @@ export default {
           ? `Negative Binomial (NB2, alpha = ${fullFit.nbAlpha.toFixed(4)} [${fullFit.nbMethod.toUpperCase()}])`
           : distObj.label);
 
+      const iterSummary = c.distribution === "negbin" && c.nbMethod === "mle"
+        ? `${fitOptions.method.toUpperCase()} (${fullFit.converged ? "Converged" : "Not Converged"} in ${fullFit.nbOuterIterations} outer / ${fullFit.iterations} total iter)`
+        : `${fitOptions.method.toUpperCase()} (${fullFit.converged ? "Converged" : "Not Converged"} in ${fullFit.iterations} iter)`;
+
+      const contrastSummary = dataset.factors.map((fn) => {
+        const fi = dataset.factorInfo[fn];
+        if (!dataset.includeIntercept && fn === dataset.firstNoInterceptFactor) {
+          return `${fn}: Full-Level (No Intercept)`;
+        }
+        const schemeObj = GLZ_CONTRAST_SCHEMES.find((s) => s.value === fi.scheme);
+        const sLabel = schemeObj ? schemeObj.label : fi.scheme;
+        const needsRef = fi.scheme === "indicator" || fi.scheme === "simple" || fi.scheme === "deviation";
+        return needsRef ? `${fn}: ${sLabel} [Ref=${fi.reference}]` : `${fn}: ${sLabel}`;
+      }).join("; ");
+
       const modRows = [
         { item: "Dependent Variable", value: dataset.isEventsTrials ? `${c.dependent} / ${c.trialsSource === "variable" ? c.trialsVar : c.fixedTrials} (Events / Trials)` : c.dependent },
         ...(c.distribution === "binomial" && !dataset.isEventsTrials ? [{
@@ -1287,8 +1303,12 @@ export default {
         { item: "Probability Distribution", value: distDesc },
         { item: "Link Function", value: linkDesc },
         { item: "Scale Parameter Method", value: `${fullFit.scaleMethod.toUpperCase()} (phi = ${fullFit.phi.toFixed(4)})` },
-        { item: "Estimation Method", value: `${fitOptions.method.toUpperCase()} (${fullFit.converged ? "Converged" : "Not Converged"} in ${fullFit.iterations} iter)` },
+        { item: "Estimation Method", value: iterSummary },
         { item: "Covariance Matrix", value: vceLabels[vceResult.vceType] || vceResult.vceType },
+        ...(dataset.factors.length > 0 ? [
+          { item: "Factor Contrasts", value: contrastSummary },
+          { item: "Category Order", value: dataset.categoryOrder.toUpperCase() }
+        ] : []),
         ...(dataset.hasOffset ? [{
           item: dataset.offsetMode === "exposure" ? "Exposure Variable (ln E)" : "Offset",
           value: c.offsetSource === "variable" ? c.offsetVar : `Fixed (${c.fixedOffset})`
@@ -1421,7 +1441,7 @@ export default {
     }
 
     // 4. GOODNESS OF FIT & PSEUDO R-SQUARED
-    const gof = computeGoodnessOfFit(dataset, fullFit, nullFit, fitOptions);
+    const gof = computeGoodnessOfFit(dataset, fullFit, nullFit);
     if (opt.goodnessOfFit !== false) {
       blocks.push({
         id: "tbl_gof",
@@ -1442,6 +1462,10 @@ export default {
 
     if (opt.pseudoR2) {
       const pr = gof.pseudoR2;
+      const prNotes = ["Note. McFadden and Nagelkerke are reported when the null log-likelihood is strictly negative."];
+      if (fullFit.distribution === "negbin" && fullFit.nbMethod === "mle") {
+        prNotes.push(`Deviance R-Squared evaluates the nested null deviance at the full model's dispersion alpha = ${fullFit.nbAlpha.toFixed(4)} (Cameron & Windmeijer, 1996).`);
+      }
       blocks.push({
         id: "tbl_pseudo_r2",
         type: "table",
@@ -1458,7 +1482,7 @@ export default {
           { measure: "Nagelkerke (Cragg-Uhler)", value: pr.nagelkerke },
           { measure: "Squared Correlation Corr(Y, mu)^2", value: pr.corrSqR2 }
         ],
-        footnotes: ["Note. McFadden and Nagelkerke are reported when the null log-likelihood is strictly negative."]
+        footnotes: prNotes
       });
     }
 
@@ -1578,17 +1602,22 @@ export default {
         );
       }
 
+      const paramNotes = [
+        `Note. Dependent Variable: ${c.dependent}. Distribution: ${distObj.label}; Link: ${linkObj.label}.`
+        + (fitOptions.smallSample ? ` t-tests evaluated at df = ${fullFit.dfResid}.` : "")
+        + (fullFit.aliasedIndices.length > 0 ? " Redundant parameters are set to 0." : "")
+      ];
+      if (fitOptions.ciType === "profile" && isSandwichVce) {
+        paramNotes.push(`Profile LR CIs are model-based (unadjusted for ${vceResult.vceType.toUpperCase()} sandwich VCE).`);
+      }
+
       blocks.push({
         id: "tbl_param_estimates",
         type: "table",
         title: `Parameter Estimates (${ciLbl} ${ciKind} CI)`,
         columns: cols,
         rows: paramRows,
-        footnotes: [
-          `Note. Dependent Variable: ${c.dependent}. Distribution: ${distObj.label}; Link: ${linkObj.label}.`
-          + (fitOptions.smallSample ? ` t-tests evaluated at df = ${fullFit.dfResid}.` : "")
-          + (fullFit.aliasedIndices.length > 0 ? " Redundant parameters are set to 0." : "")
-        ]
+        footnotes: paramNotes
       });
     }
 
@@ -1698,10 +1727,17 @@ export default {
             { key: "ciUpper", label: `${ciLbl} CI Upper`, align: "right", format: "number", decimals: 4 }
           ],
           rows: grp.cells,
-          footnotes: ["Note. Evaluated at sample means of covariates and balanced equal weights across non-displayed factors."]
+          footnotes: [
+            grp.scale === "response"
+              ? "Note. Evaluated at sample means of covariates and balanced equal weights across non-displayed factors. Confidence intervals back-transformed from linear predictor scale and bounded to distribution domain."
+              : "Note. Evaluated on the linear predictor scale (eta) at sample means of covariates and balanced equal weights across non-displayed factors."
+          ]
         });
 
         if (grp.comparisons.length > 0) {
+          const scaleSeNote = grp.scale === "response"
+            ? "Delta-method standard errors used on response scale."
+            : "Standard errors evaluated on the linear predictor scale (eta).";
           blocks.push({
             id: `tbl_em_comp_${gIdx}`,
             type: "table",
@@ -1716,7 +1752,7 @@ export default {
               { key: "p", label: "Adj. p", align: "right", format: "pvalue", decimals: 3 }
             ],
             rows: grp.comparisons,
-            footnotes: [`Note. Multiple comparison adjustment: ${adjTag}. Delta-method standard errors used on response scale.`]
+            footnotes: [`Note. Multiple comparison adjustment: ${adjTag}. ${scaleSeNote}`]
           });
         }
       }
@@ -1732,6 +1768,16 @@ export default {
         smallSample: fitOptions.smallSample
       });
       if (meRows.length > 0) {
+        const meNotes = [
+          "Note. Evaluated on the expected response scale E[Y|X]. Discrete change reported for factors; central-difference derivative for covariates."
+        ];
+        if (meType === "mem" && dataset.hasOffset) {
+          meNotes.push(
+            dataset.offsetMode === "exposure"
+              ? "Exposure evaluated at the weighted mean of ln(E) on the linear predictor scale (SPSS EMMEANS convention)."
+              : "Offset evaluated at the weighted sample mean."
+          );
+        }
         blocks.push({
           id: "tbl_marginal_effects",
           type: "table",
@@ -1749,7 +1795,7 @@ export default {
             { key: "ciUpper", label: `${ciLbl} CI Upper`, align: "right", format: "number", decimals: 4 }
           ],
           rows: meRows,
-          footnotes: ["Note. Evaluated on the expected response scale E[Y|X]. Discrete change reported for factors; central-difference derivative for covariates."]
+          footnotes: meNotes
         });
       }
     }
