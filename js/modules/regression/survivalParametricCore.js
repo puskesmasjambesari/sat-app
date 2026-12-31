@@ -18,7 +18,6 @@ import {
   zeros,
   cloneMatrix,
   matMul,
-  matVecMul,
   solveLinear,
   dot
 } from "../../core/math/linalg.js";
@@ -78,14 +77,12 @@ function normalSurvivalLogDerivs(z) {
     return { g: Math.log(sf), d1, d2 };
   }
 
-  // Laplace continued fraction for upper Mills ratio R(z) = (1 - Phi(z)) / phi(z)
-  // R(z) = 1 / (z + 1/(z + 2/(z + 3/(z + ...))))
   let cf = 0;
   for (let k = 40; k >= 1; k--) {
     cf = k / (z + cf);
   }
   const R = 1 / (z + cf);
-  const lam = 1 / R; // = z + cf, so (lam - z) === cf with ZERO cancellation!
+  const lam = 1 / R;
   const logPdf = -LOG_SQRT_2PI - 0.5 * z * z;
   const g = logPdf + Math.log(R);
   const d1 = -lam;
@@ -94,9 +91,7 @@ function normalSurvivalLogDerivs(z) {
 }
 
 /**
- * Evaluate g(z), g'(z), g''(z) for AFT error distributions:
- *   isEvent = 1 -> log f_W(z), d/dz, d^2/dz^2
- *   isEvent = 0 -> log S_W(z), d/dz, d^2/dz^2
+ * Evaluate g(z), g'(z), g''(z) for AFT error distributions.
  */
 function evalAftKernel(dist, z, isEvent) {
   if (dist === "weibull" || dist === "exponential") {
@@ -129,10 +124,7 @@ function evalAftKernel(dist, z, isEvent) {
 }
 
 /**
- * Singularity-free Gompertz integral functions:
- *   K(t)   = (exp(gamma*t) - 1) / gamma = t * phi0(gamma*t)
- *   K'(t)  = dK/dgamma                  = t^2 * phi1(gamma*t)
- *   K''(t) = d^2K/dgamma^2              = t^3 * phi2(gamma*t)
+ * Singularity-free Gompertz integral functions.
  */
 function gompertzK(t, gamma) {
   if (t <= 0) return { K: 0, Kp: 0, Kpp: 0 };
@@ -159,22 +151,18 @@ function gompertzK(t, gamma) {
  * 2. LOG-LIKELIHOOD, ANALYTICAL GRADIENT & OBSERVED HESSIAN EVALUATOR
  * ========================================================================== */
 
-/**
- * Evaluate T-scale log-likelihood, score vector, negative Hessian (Observed Info),
- * and per-observation score matrix (for Huber-White / Cluster VCE).
- */
 function evaluateParametricLL(params, dist, data, computeObsScores = false) {
   const { n, times, startTimes, hasLeftTruncation, events, weights, offsets, X } = data;
-  const p = X[0].length; // includes intercept if present
+  const p = X[0].length;
   const hasAnc = dist !== "exponential";
   const k = hasAnc ? p + 1 : p;
 
   const beta = params.slice(0, p);
-  const anc = hasAnc ? params[p] : 0; // theta = ln(sigma) for AFT; gamma for Gompertz
+  const anc = hasAnc ? params[p] : 0;
 
   let logLik = 0;
   const grad = new Array(k).fill(0);
-  const info = zeros(k, k); // Observed Information = -Hessian
+  const info = zeros(k, k);
   const obsScores = computeObsScores ? Array.from({ length: n }, () => new Array(k).fill(0)) : null;
 
   if (dist === "gompertz") {
@@ -204,9 +192,9 @@ function evaluateParametricLL(params, dist, data, computeObsScores = false) {
       const gEta = di - expEta * dK;
       const gGam = di * ti - expEta * dKp;
 
-      const hEE = expEta * dK;   // -d^2 l / d eta^2
-      const hEG = expEta * dKp;  // -d^2 l / d eta d gamma
-      const hGG = expEta * dKpp; // -d^2 l / d gamma^2
+      const hEE = expEta * dK;
+      const hEG = expEta * dKp;
+      const hGG = expEta * dKpp;
 
       logLik += wi * ll_i;
 
@@ -231,7 +219,6 @@ function evaluateParametricLL(params, dist, data, computeObsScores = false) {
     return { logLik, grad, info, obsScores };
   }
 
-  // AFT Distributions (Weibull, Exponential, Log-Normal, Log-Logistic)
   const theta = hasAnc ? Math.min(12, Math.max(-12, anc)) : 0;
   const sigma = Math.exp(theta);
   const invSigma = 1 / sigma;
@@ -254,12 +241,10 @@ function evaluateParametricLL(params, dist, data, computeObsScores = false) {
     let gEta = -invSigma * kr.d1;
     let gTheta = hasAnc ? -z * kr.d1 - di : 0;
 
-    // Observed Info = -Hessian
     let hEE = -invSigma2 * kr.d2;
     let hET = hasAnc ? -invSigma * (kr.d1 + z * kr.d2) : 0;
     let hTT = hasAnc ? -(z * kr.d1 + z * z * kr.d2) : 0;
 
-    // Left-truncation adjustment: subtract log S_W(z0)
     if (hasLeftTruncation && startTimes[i] > 0) {
       const z0 = (Math.log(startTimes[i]) - eta) * invSigma;
       const k0 = evalAftKernel(dist, z0, false);
@@ -307,9 +292,6 @@ function evaluateParametricLL(params, dist, data, computeObsScores = false) {
  * 3. PARAMETRIC MLE SOLVER (STANDARDIZED NEWTON-RAPHSON + LM + STEP-HALVING)
  * ========================================================================== */
 
-/**
- * Compute OLS warm start for AFT models or constant-rate warm start for Gompertz.
- */
 function buildWarmStart(dist, data) {
   const { n, times, events, weights, offsets, X } = data;
   const p = X[0].length;
@@ -326,11 +308,10 @@ function buildWarmStart(dist, data) {
     const rate = Math.max(1e-8, evSum / Math.max(timeSum, 1e-8));
     const init = new Array(k).fill(0);
     init[0] = Math.log(rate);
-    init[p] = 0; // gamma = 0 (Exponential start)
+    init[p] = 0;
     return init;
   }
 
-  // Weighted OLS on log(T) for AFT warm start
   const XtX = zeros(p, p);
   const Xty = new Array(p).fill(0);
   let wSum = 0;
@@ -372,16 +353,12 @@ function buildWarmStart(dist, data) {
   return [...betaInit, thetaInit];
 }
 
-/**
- * Core Newton-Raphson + LM Damping + Step-Halving MLE optimizer for Parametric Survival.
- */
 function optimizeParametricCore(dist, data, maxIter = 80, tol = 1e-9) {
   const { n, weights, X } = data;
   const p = X[0].length;
   const hasAnc = dist !== "exponential";
   const k = hasAnc ? p + 1 : p;
 
-  // Standardize non-intercept columns internally for numerical conditioning
   const hasIntercept = p > 0 && X.every(row => row[0] === 1);
   const startCol = hasIntercept ? 1 : 0;
   const colMeans = new Array(p).fill(0);
@@ -408,7 +385,6 @@ function optimizeParametricCore(dist, data, maxIter = 80, tol = 1e-9) {
   );
   const scaledData = { ...data, X: Xsc };
 
-  // Also scale time for Gompertz so gamma*t stays O(1) during optimization
   const timeScale = dist === "gompertz"
     ? Math.max(1e-6, data.times.reduce((a, t) => Math.max(a, t), 0) / 5)
     : 1;
@@ -444,7 +420,6 @@ function optimizeParametricCore(dist, data, maxIter = 80, tol = 1e-9) {
     }
 
     if (!step) {
-      // Steepest ascent fallback
       const gNorm = Math.sqrt(dot(cur.grad, cur.grad));
       if (gNorm < 1e-8) {
         converged = true;
@@ -497,7 +472,6 @@ function optimizeParametricCore(dist, data, maxIter = 80, tol = 1e-9) {
     }
   }
 
-  // Unscale parameters back to original covariate & time scales
   const origParams = new Array(k).fill(0);
   let interceptShift = 0;
   for (let j = startCol; j < p; j++) {
@@ -507,7 +481,6 @@ function optimizeParametricCore(dist, data, maxIter = 80, tol = 1e-9) {
   if (hasIntercept) {
     origParams[0] = params[0] - interceptShift;
     if (dist === "gompertz") {
-      // h(t) = exp(eta_sc + gamma_sc * (t / timeScale)) / timeScale = exp((eta_sc - ln(timeScale)) + (gamma_sc/timeScale)*t)
       origParams[0] -= Math.log(timeScale);
     }
   }
@@ -522,14 +495,10 @@ function optimizeParametricCore(dist, data, maxIter = 80, tol = 1e-9) {
  * 4. PUBLIC FITTER, VCE, TYPE III EFFECTS & 5-DISTRIBUTION COMPARATOR
  * ========================================================================== */
 
-/**
- * Fit Parametric Survival Regression Model (AFT or PH) with exact OIM/HC0/HC1/Cluster VCE,
- * Null Model comparison, Fit Criteria, Type III Effects, and Survival/Hazard curves.
- */
 export function fitParametricSurvivalModel(dataset, options = {}) {
   const {
     distribution = "weibull",
-    vceType = "oim",           // "oim" | "hc0" | "hc1" | "cluster"
+    vceType = "oim",
     ciLevel = 0.95,
     colSubset = null,
     skipNull = false,
@@ -556,7 +525,6 @@ export function fitParametricSurvivalModel(dataset, options = {}) {
   const { inv: vceModelRaw, singular: singularInfo } = safeInvertSymmetric(finalEval.info);
   const vceModel = vceModelRaw || zeros(k, k);
 
-  // Determine effective VCE
   const effectiveVceType = vceType === "cluster" && dataset.clusterIndices
     ? "cluster"
     : (vceType === "hc0" || vceType === "hc1")
@@ -612,9 +580,8 @@ export function fitParametricSurvivalModel(dataset, options = {}) {
 
   const se = Array.from({ length: k }, (_, j) => Math.sqrt(Math.max(0, vce[j][j])));
   const beta = opt.params.slice(0, p);
-  const ancRaw = hasAnc ? opt.params[p] : null; // ln(sigma) for AFT; gamma for Gompertz
+  const ancRaw = hasAnc ? opt.params[p] : null;
 
-  // Null model (intercept-only) for LRT & Pseudo R^2
   let logLikNull = finalEval.logLik;
   let dfModel = 0;
   const hasIntercept = activeNames[0] === "(Intercept)";
@@ -630,7 +597,6 @@ export function fitParametricSurvivalModel(dataset, options = {}) {
   const lrtStat = dfModel > 0 ? Math.max(0, 2 * (finalEval.logLik - logLikNull)) : 0;
   const lrt = { stat: lrtStat, df: dfModel, p: dfModel > 0 ? chiSquarePValue(lrtStat, dfModel) : null };
 
-  // Global Wald test on non-intercept predictors
   let waldTest = { stat: 0, df: 0, p: null };
   const predStart = hasIntercept ? 1 : 0;
   if (p > predStart) {
@@ -642,21 +608,22 @@ export function fitParametricSurvivalModel(dataset, options = {}) {
     waldTest = { stat: wRes.stat, df: p - predStart, p: Number.isFinite(wRes.stat) ? chiSquarePValue(wRes.stat, p - predStart) : NaN };
   }
 
-  // Fit criteria (T-scale)
-  const nEff = dataset.nWeighted || dataset.n;
+  // Fit criteria: BIC & AICc use physical N for pweight (STATA estat ic parity) and sum(w) for fweight;
+  // Cox-Snell R² uses sum(w) so it stays invariant to pweight scaling.
+  const nWeightSum = dataset.nWeighted || dataset.n;
+  const nForIc = dataset.weightType === "fweight" ? nWeightSum : dataset.n;
   const aic = -2 * finalEval.logLik + 2 * k;
-  const aicc = nEff - k - 1 > 0 ? aic + (2 * k * (k + 1)) / (nEff - k - 1) : NaN;
-  const bic = -2 * finalEval.logLik + k * Math.log(Math.max(nEff, 1));
+  const aicc = nForIc - k - 1 > 0 ? aic + (2 * k * (k + 1)) / (nForIc - k - 1) : NaN;
+  const bic = -2 * finalEval.logLik + k * Math.log(Math.max(nForIc, 1));
   const mcfaddenR2 = dfModel > 0 && Math.abs(logLikNull) > 1e-12 ? 1 - finalEval.logLik / logLikNull : null;
-  const coxSnellR2 = dfModel > 0 ? 1 - Math.exp(-lrtStat / Math.max(nEff, 1)) : null;
+  const coxSnellR2 = dfModel > 0 ? 1 - Math.exp(-lrtStat / Math.max(nWeightSum, 1)) : null;
 
-  // Build Parameter Estimate Rows
   const zCrit = normalQuantile(1 - (1 - ciLevel) / 2);
   const sigma = dist === "exponential" ? 1 : (dist !== "gompertz" ? Math.exp(ancRaw) : null);
   const shapeP = dist === "weibull" ? 1 / sigma : null;
 
   const parameterRows = [];
-  const phParameterRows = []; // Weibull / Exponential PH conversion table
+  const phParameterRows = [];
 
   for (let j = 0; j < p; j++) {
     const b = beta[j];
@@ -678,14 +645,13 @@ export function fitParametricSurvivalModel(dataset, options = {}) {
       wald,
       df: 1,
       p: pVal,
-      ratio: expB,         // Time Ratio (AFT) or Hazard Ratio (Gompertz PH)
+      ratio: expB,
       ciLow: expLow,
       ciHigh: expHigh,
       bCiLow: b - zCrit * s,
       bCiHigh: b + zCrit * s
     });
 
-    // PH metric conversion for Weibull & Exponential
     if (dist === "weibull" && !isInt) {
       const bPh = -b * shapeP;
       const vBB = vce[j][j];
@@ -727,7 +693,6 @@ export function fitParametricSurvivalModel(dataset, options = {}) {
     }
   }
 
-  // Ancillary parameter summary
   const ancillaryRows = [];
   if (dist === "weibull") {
     const seTheta = se[p];
@@ -786,9 +751,8 @@ export function fitParametricSurvivalModel(dataset, options = {}) {
     });
   }
 
-  // Compute linear predictors, Cox-Snell residuals, and survival/hazard curve at covariate means
   const linearPredictors = new Array(dataset.n);
-  const riskScores = new Array(dataset.n); // higher = higher hazard (for Harrell's C-index)
+  const riskScores = new Array(dataset.n);
   const coxSnellResiduals = new Array(dataset.n);
   let meanEta = 0;
 
@@ -797,9 +761,8 @@ export function fitParametricSurvivalModel(dataset, options = {}) {
     for (let j = 0; j < p; j++) eta += Xsub[i][j] * beta[j];
     linearPredictors[i] = eta;
     riskScores[i] = dist === "gompertz" ? eta : -eta;
-    meanEta += (dataset.weights[i] / nEff) * eta;
+    meanEta += (dataset.weights[i] / nWeightSum) * eta;
 
-    // Cox-Snell residual: H(t_i | X_i) - H(t_{0i} | X_i)
     coxSnellResiduals[i] = computeParametricCumHazard(dist, dataset.times[i], eta, ancRaw)
       - (dataset.hasLeftTruncation && dataset.startTimes[i] > 0
         ? computeParametricCumHazard(dist, dataset.startTimes[i], eta, ancRaw)
@@ -838,6 +801,7 @@ export function fitParametricSurvivalModel(dataset, options = {}) {
     numClusters,
     p,
     k,
+    nForIc,
     colIndices: activeCols,
     colNames: activeNames,
     beta,
@@ -869,9 +833,6 @@ export function fitParametricSurvivalModel(dataset, options = {}) {
   };
 }
 
-/**
- * Evaluate cumulative hazard H(t | eta, ancRaw) for any of the 5 parametric distributions.
- */
 export function computeParametricCumHazard(dist, t, eta, ancRaw) {
   if (t <= 0) return 0;
   if (dist === "gompertz") {
@@ -884,9 +845,6 @@ export function computeParametricCumHazard(dist, t, eta, ancRaw) {
   return Math.max(0, -kr.g);
 }
 
-/**
- * Evaluate instantaneous hazard h(t | eta, ancRaw) for any of the 5 parametric distributions.
- */
 export function computeParametricHazard(dist, t, eta, ancRaw) {
   if (t <= 0) return 0;
   if (dist === "gompertz") {
@@ -908,9 +866,6 @@ export function computeParametricHazard(dist, t, eta, ancRaw) {
   return 0;
 }
 
-/**
- * Type III Model Effects (Wald & LR) for Parametric Survival Models.
- */
 export function computeParametricTypeIIIEffects(dataset, fullFit, includeLR = true) {
   const activeSet = new Set(fullFit.colIndices);
   const oldToFitIdx = new Map(fullFit.colIndices.map((c, idx) => [c, idx]));
@@ -956,9 +911,6 @@ export function computeParametricTypeIIIEffects(dataset, fullFit, includeLR = tr
   return rows;
 }
 
-/**
- * Fit and compare all 5 parametric survival distributions (ranked by AIC with Akaike weights).
- */
 export function compareAllParametricDistributions(dataset, primaryFit = null) {
   const rows = [];
   for (const dm of PARAMETRIC_DISTRIBUTIONS) {
