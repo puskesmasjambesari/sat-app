@@ -54,7 +54,7 @@ export const RIBBON_CATEGORIES = [
     requiresData: true,
     icon: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="4" width="18" height="16" rx="2"/><line x1="3" y1="10" x2="21" y2="10"/><line x1="9" y1="4" x2="9" y2="20"/></svg>`,
     modules: [
-      { id: "static-panel", name: "Panel Data Regression (CEM / FEM / REM)", engine: "js-worker", status: "planned", path: "../modules/panel/staticPanel.js" },
+      { id: "static-panel", name: "Panel Data Regression (CEM / FEM / REM)", engine: "js-worker", status: "ready", path: "../modules/panel/staticPanel.js" },
       { id: "dynamic-gmm", name: "Dynamic Panel GMM", engine: "js-worker", status: "planned", path: "../modules/panel/dynamicGmm.js" }
     ]
   },
