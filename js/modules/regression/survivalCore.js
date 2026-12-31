@@ -11,7 +11,6 @@
 
 import {
   zeros,
-  identity,
   cloneMatrix,
   transpose,
   dot,
@@ -174,7 +173,6 @@ export function safeInvertSymmetric(A) {
     if (finite) return { inv: invDirect, singular: false };
   }
 
-  // Ridge fallback
   let diagMax = 0;
   for (let i = 0; i < p; i++) diagMax = Math.max(diagMax, Math.abs(A[i][i]));
   const epsBase = Math.max(1e-10, diagMax * 1e-12);
@@ -297,7 +295,6 @@ export function buildFactorContrastMatrix(levels, scheme = "indicator", refCateg
   }
 
   if (scheme === "simple") {
-    // SPSS Simple contrast: C_design = L^+ where L compares each non-ref level to ref
     for (let c = 0; c < K - 1; c++) {
       const levIdx = nonRefIndices[c];
       for (let r = 0; r < K; r++) {
@@ -309,8 +306,6 @@ export function buildFactorContrastMatrix(levels, scheme = "indicator", refCateg
   }
 
   if (scheme === "helmert") {
-    // Compare level k with mean of subsequent levels k+1..K-1
-    // Design matrix columns correspond to generalized inverse of contrast L
     const L = zeros(K - 1, K);
     for (let r = 0; r < K - 1; r++) {
       L[r][r] = 1;
@@ -325,7 +320,6 @@ export function buildFactorContrastMatrix(levels, scheme = "indicator", refCateg
   }
 
   if (scheme === "difference") {
-    // Reverse Helmert: compare level k with mean of previous levels 0..k-1
     const L = zeros(K - 1, K);
     for (let r = 0; r < K - 1; r++) {
       const levIdx = r + 1;
@@ -340,7 +334,6 @@ export function buildFactorContrastMatrix(levels, scheme = "indicator", refCateg
   }
 
   if (scheme === "repeated") {
-    // Compare adjacent levels: level k vs level k+1
     const L = zeros(K - 1, K);
     for (let r = 0; r < K - 1; r++) {
       L[r][r] = 1;
@@ -354,7 +347,6 @@ export function buildFactorContrastMatrix(levels, scheme = "indicator", refCateg
   }
 
   if (scheme === "polynomial") {
-    // Orthogonal polynomials (Gram-Schmidt on 1, x, x^2, ... for x = 1..K)
     const x = Array.from({ length: K }, (_, i) => i + 1);
     const basis = [Array(K).fill(1 / Math.sqrt(K))];
     const polyNames = ["Linear", "Quadratic", "Cubic", "Order 4", "Order 5"];
@@ -373,7 +365,6 @@ export function buildFactorContrastMatrix(levels, scheme = "indicator", refCateg
     return { matrix: M, labels, refIndex: refIdx, refLevel: levels[refIdx] };
   }
 
-  // Fallback to indicator
   return buildFactorContrastMatrix(levels, "indicator", refCategory);
 }
 
@@ -409,7 +400,6 @@ export function detectAliasedColumns(X, weights = null, tol = 1e-9) {
       continue;
     }
 
-    // Two-pass MGS for numerical stability
     for (let pass = 0; pass < 2; pass++) {
       for (let k = 0; k < qBasis.length; k++) {
         const q = qBasis[k];
@@ -440,11 +430,6 @@ export function detectAliasedColumns(X, weights = null, tol = 1e-9) {
  * 4. UNIVERSAL SURVIVAL DATASET PREPARATION
  * ========================================================================== */
 
-/**
- * Prepare clean survival dataset with listwise deletion, event encoding,
- * optional left-truncation (startTime), factor codings, strata, weights,
- * cluster IDs, offset, model terms (main + interactions), and time-dependent covariates.
- */
 export function prepareSurvivalDataset(dataContext, spec = {}) {
   const {
     timeVar,
@@ -484,7 +469,6 @@ export function prepareSurvivalDataset(dataContext, spec = {}) {
   const factorCols = Object.fromEntries(uniqueFactors.map(v => [v, dataContext.getColumn(v)]));
   const covCols = Object.fromEntries(uniqueCovs.map(v => [v, dataContext.getColumn(v)]));
 
-  // Also ensure any variable referenced by timeDepTerms is loaded
   const tdCovVars = Array.from(new Set((timeDepTerms || []).map(td => td.varName).filter(Boolean)));
   for (const v of tdCovVars) {
     if (!covCols[v] && !factorCols[v]) {
@@ -589,7 +573,6 @@ export function prepareSurvivalDataset(dataContext, spec = {}) {
       clusterVal = String(cv);
     }
 
-    // Check factors & covariates
     let missingPred = false;
     const fVals = {};
     for (const fv of uniqueFactors) {
@@ -640,7 +623,6 @@ export function prepareSurvivalDataset(dataContext, spec = {}) {
     return { valid: false, error: "Insufficient valid observations (at least 2 valid cases are required)." };
   }
 
-  // Factor coding specs
   const factorInfo = {};
   for (const fv of uniqueFactors) {
     const levels = sortCategoryValues(rawFactors[fv]);
@@ -669,7 +651,6 @@ export function prepareSurvivalDataset(dataContext, spec = {}) {
     };
   }
 
-  // Strata grouping
   const strataLevels = strataVar ? sortCategoryValues(strataRaw) : ["__ALL__"];
   const strataDisplay = strataVar
     ? strataLevels.map(lv => dataContext.formatValueLabel(strataVar, lv))
@@ -677,7 +658,6 @@ export function prepareSurvivalDataset(dataContext, spec = {}) {
   const strataMap = new Map(strataLevels.map((lv, idx) => [lv, idx]));
   const strataIndices = strataRaw.map(v => strataMap.get(v));
 
-  // Cluster grouping
   let clusterLevels = [];
   let clusterIndices = null;
   if (clusterVar) {
@@ -686,7 +666,6 @@ export function prepareSurvivalDataset(dataContext, spec = {}) {
     clusterIndices = clusterRaw.map(v => cMap.get(v));
   }
 
-  // Build design matrix if regression terms exist or intercept requested
   const termsToBuild = Array.isArray(modelTerms) && modelTerms.length > 0
     ? modelTerms
     : [...uniqueFactors.map(v => [v]), ...uniqueCovs.map(v => [v])];
@@ -727,7 +706,7 @@ export function prepareSurvivalDataset(dataContext, spec = {}) {
     nWeighted,
     nEvents,
     nEventsUnweighted,
-    nCensored: nWeighted - nEvents,
+    nCensored: Math.max(0, nWeighted - nEvents),
     nCensoredUnweighted: n - nEventsUnweighted,
     eventDescription: matcher.description,
     validIndices,
@@ -739,6 +718,7 @@ export function prepareSurvivalDataset(dataContext, spec = {}) {
     hasWeights: Boolean(weightVar),
     weightType: weightVar ? weightType : "none",
     offsets,
+    offsetVar,
     hasOffset: Boolean(offsetVar),
     strataVar,
     strataLevels,
@@ -761,8 +741,6 @@ export function prepareSurvivalDataset(dataContext, spec = {}) {
 
 /**
  * Assemble design matrix X from main effects, interactions, and optional time-dependent terms.
- * Handles full-level encoding for non-hierarchical factor*covariate interactions automatically,
- * then removes exact redundancies via rank-revealing MGS2 QR.
  */
 export function assembleSurvivalDesignMatrix({
   n,
@@ -781,7 +759,6 @@ export function assembleSurvivalDesignMatrix({
   const rawIsTimeDep = [];
   const rawTdSpecs = [];
 
-  // Identify main-effect presence for hierarchy checks
   const mainSet = new Set(terms.filter(t => t.length === 1).map(t => t[0]));
 
   if (includeIntercept) {
@@ -798,7 +775,6 @@ export function assembleSurvivalDesignMatrix({
     const termLabel = termVars.join(" × ");
     const termId = termVars.join("*");
 
-    // Build component column arrays for each variable in this term
     const compList = [];
     let validTerm = true;
     for (const v of termVars) {
@@ -809,11 +785,9 @@ export function assembleSurvivalDesignMatrix({
           validTerm = false;
           break;
         }
-        // Check if interaction is non-hierarchical (other vars in term not all in mainSet)
         const isInteraction = termVars.length > 1;
         const missingOtherMain = isInteraction && termVars.some(other => other !== v && !mainSet.has(other));
         if (missingOtherMain) {
-          // Full-level indicator encoding for non-hierarchical interactions (SPSS/R parity)
           const subCols = [];
           for (let lvIdx = 0; lvIdx < K; lvIdx++) {
             const col = new Array(n);
@@ -845,7 +819,6 @@ export function assembleSurvivalDesignMatrix({
 
     if (!validTerm || compList.length === 0) continue;
 
-    // Tensor product across components
     let combined = compList[0];
     for (let c = 1; c < compList.length; c++) {
       const next = [];
@@ -869,7 +842,6 @@ export function assembleSurvivalDesignMatrix({
     }
   }
 
-  // Time-dependent covariate columns (base X_i stored here; multiplied by g(t) at risk-set evaluation)
   for (const td of timeDepTerms || []) {
     const v = td.varName;
     if (!v || !rawCovs[v]) continue;
@@ -885,7 +857,6 @@ export function assembleSurvivalDesignMatrix({
     rawTdSpecs.push({ varName: v, transform: tf, cutoff: cut, label });
   }
 
-  // Build row-major matrix of static columns for aliasing check (keep TD columns separate from static rank test)
   const staticRawIdx = [];
   const tdRawIdx = [];
   for (let j = 0; j < rawCols.length; j++) {
@@ -962,12 +933,12 @@ export function computeSingleGroupKM(times, events, weights, options = {}) {
   });
 
   const totalN = weights.reduce((a, w) => a + w, 0);
-  const totalEvents = events.reduce((a, e, i) => a + (e === 1 ? weights[i] : 0), 0);
-  const totalCensored = totalN - totalEvents;
+  const totalEvents = events.reduce((a, e, i) => accSum(a, e === 1 ? weights[i] : 0), 0);
+  const tolW = 1e-10 * Math.max(1, totalN);
+  const totalCensored = Math.max(0, totalN - totalEvents) <= tolW ? 0 : Math.max(0, totalN - totalEvents);
   const maxTime = nObs > 0 ? times[order[nObs - 1]] : 0;
   const maxTimeIsCensored = nObs > 0 && events[order[nObs - 1]] === 0;
 
-  // Group by unique observed times
   const timePoints = [];
   let idx = 0;
   let atRisk = totalN;
@@ -989,22 +960,51 @@ export function computeSingleGroupKM(times, events, weights, options = {}) {
     }
 
     const nRiskBefore = atRisk;
-    if (d > 0) {
-      surv *= 1 - d / nRiskBefore;
-      if (nRiskBefore > d) {
-        greenwoodSum += d / (nRiskBefore * (nRiskBefore - d));
+    const hitZero = d > 0 && (nRiskBefore - d <= tolW);
+
+    if (d > 0 && nRiskBefore > tolW) {
+      if (hitZero) {
+        surv = 0.0;
+      } else {
+        surv *= Math.max(0, 1 - d / nRiskBefore);
+        if (surv <= 1e-14) {
+          surv = 0.0;
+        } else {
+          greenwoodSum += d / (nRiskBefore * (nRiskBefore - d));
+        }
       }
       naCumHaz += d / nRiskBefore;
       naVarSum += d / (nRiskBefore * nRiskBefore);
       cumEvents += d;
     }
 
-    const se = surv > 0 ? surv * Math.sqrt(greenwoodSum) : 0;
+    // Standard error & CIs (when S(t) === 0, Greenwood SE is undefined / null)
+    let se;
+    let ciLow;
+    let ciHigh;
+    let llLow;
+    let llHigh;
 
-    // Survival CI
-    let ciLow = surv;
-    let ciHigh = surv;
-    if (surv > 0 && surv < 1 && greenwoodSum > 0) {
+    if (surv <= 1e-14) {
+      surv = 0.0;
+      se = null;
+      ciLow = 0.0;
+      ciHigh = 0.0;
+      llLow = 0.0;
+      llHigh = 0.0;
+    } else if (surv >= 1.0 - 1e-14 || greenwoodSum <= 0) {
+      surv = 1.0;
+      se = 0.0;
+      ciLow = 1.0;
+      ciHigh = 1.0;
+      llLow = 1.0;
+      llHigh = 1.0;
+    } else {
+      se = surv * Math.sqrt(greenwoodSum);
+      const sLL = Math.sqrt(greenwoodSum) / Math.abs(Math.log(surv));
+      llLow = Math.pow(surv, Math.exp(z * sLL));
+      llHigh = Math.pow(surv, Math.exp(-z * sLL));
+
       if (ciType === "plain") {
         ciLow = Math.max(0, surv - z * se);
         ciHigh = Math.min(1, surv + z * se);
@@ -1013,30 +1013,15 @@ export function computeSingleGroupKM(times, events, weights, options = {}) {
         ciLow = Math.max(0, surv * Math.exp(-z * sLog));
         ciHigh = Math.min(1, surv * Math.exp(z * sLog));
       } else {
-        // Kalbfleisch-Prentice log-log (STATA & R conf.type="log-log")
-        const logS = Math.log(surv);
-        const sLL = Math.sqrt(greenwoodSum) / Math.abs(logS);
-        ciLow = Math.pow(surv, Math.exp(z * sLL));
-        ciHigh = Math.pow(surv, Math.exp(-z * sLL));
+        ciLow = llLow;
+        ciHigh = llHigh;
       }
-    } else if (surv === 1) {
-      ciLow = 1;
-      ciHigh = 1;
-    } else if (surv === 0) {
-      ciLow = 0;
-      ciHigh = 0;
-    }
-
-    // Always also keep log-log bounds for Brookmeyer-Crowley median CI
-    let llLow = ciLow;
-    let llHigh = ciHigh;
-    if (surv > 0 && surv < 1 && greenwoodSum > 0) {
-      const sLL = Math.sqrt(greenwoodSum) / Math.abs(Math.log(surv));
-      llLow = Math.pow(surv, Math.exp(z * sLL));
-      llHigh = Math.pow(surv, Math.exp(-z * sLL));
     }
 
     const logMinusLog = surv > 0 && surv < 1 ? Math.log(-Math.log(surv)) : null;
+
+    let rem = nRiskBefore - d - c;
+    if (rem <= tolW) rem = 0;
 
     timePoints.push({
       time: t,
@@ -1044,7 +1029,7 @@ export function computeSingleGroupKM(times, events, weights, options = {}) {
       nEvents: d,
       nCensored: c,
       cumEvents,
-      nRemaining: Math.max(0, nRiskBefore - d - c),
+      nRemaining: rem,
       surv,
       se,
       ciLow,
@@ -1056,10 +1041,9 @@ export function computeSingleGroupKM(times, events, weights, options = {}) {
       logMinusLog
     });
 
-    atRisk -= d + c;
+    atRisk = rem;
   }
 
-  // Event-only points for step calculations
   const eventPoints = timePoints.filter(pt => pt.nEvents > 0);
 
   // Restricted Mean Survival Time up to tau
@@ -1070,7 +1054,6 @@ export function computeSingleGroupKM(times, events, weights, options = {}) {
     let prevT = 0;
     let prevS = 1.0;
 
-    // Areas after each event point up to horizon
     const m = pts.length;
     const areaFrom = new Array(m).fill(0);
     for (let k = 0; k < m; k++) {
@@ -1080,7 +1063,6 @@ export function computeSingleGroupKM(times, events, weights, options = {}) {
     }
     area += prevS * (horizon - prevT);
 
-    // Compute A_j = integral from t_j to horizon of S(u) du backwards
     let remArea = 0;
     let nextT = horizon;
     for (let k = m - 1; k >= 0; k--) {
@@ -1092,7 +1074,7 @@ export function computeSingleGroupKM(times, events, weights, options = {}) {
     let varSum = 0;
     for (let k = 0; k < m; k++) {
       const pt = pts[k];
-      if (pt.nRisk > pt.nEvents && pt.time < horizon) {
+      if (pt.nRisk - pt.nEvents > tolW && pt.time < horizon) {
         varSum += (pt.nEvents / (pt.nRisk * (pt.nRisk - pt.nEvents))) * areaFrom[k] * areaFrom[k];
       }
     }
@@ -1129,8 +1111,8 @@ export function computeSingleGroupKM(times, events, weights, options = {}) {
     let bcLow = null;
     let bcHigh = null;
     for (const pt of eventPoints) {
-      if (bcLow === null && pt.llLow <= qSurv + eps) bcLow = pt.time;
-      if (bcHigh === null && pt.llHigh <= qSurv + eps) bcHigh = pt.time;
+      if (bcLow === null && pt.llLow !== null && pt.llLow <= qSurv + eps) bcLow = pt.time;
+      if (bcHigh === null && pt.llHigh !== null && pt.llHigh <= qSurv + eps) bcHigh = pt.time;
     }
 
     // SPSS Greenwood density SE: f_hat = (S(u) - S(l)) / (l - u)
@@ -1155,7 +1137,7 @@ export function computeSingleGroupKM(times, events, weights, options = {}) {
     let spssSe = null;
     let spssLow = null;
     let spssHigh = null;
-    if (lTime !== null && lTime > uTime && uSurv > lSurv) {
+    if (qPt.se !== null && Number.isFinite(qPt.se) && lTime !== null && lTime > uTime && uSurv > lSurv) {
       const fHat = (uSurv - lSurv) / (lTime - uTime);
       if (fHat > 1e-12) {
         spssSe = qPt.se / fHat;
@@ -1201,6 +1183,10 @@ export function computeSingleGroupKM(times, events, weights, options = {}) {
   };
 }
 
+function accSum(a, b) {
+  return a + b;
+}
+
 /**
  * Weighted Log-Rank Family Comparison Test across G groups (optionally stratified).
  * Supports: logrank, breslow, tarone_ware, peto_peto, fleming_harrington (rho, gamma).
@@ -1244,9 +1230,10 @@ export function computeWeightedLogRankTest({
     const nRisk = new Array(numGroups).fill(0);
     for (const i of idxList) nRisk[groupIndices[i]] += weights[i];
     let Ntot = nRisk.reduce((a, b) => a + b, 0);
+    const tolStr = 1e-10 * Math.max(1, Ntot);
 
-    let pooledS = 1.0;       // S(t_{k-1}) for Fleming-Harrington
-    let petoS = 1.0;         // Prentice-Marek S_tilde(t_k)
+    let pooledS = 1.0;
+    let petoS = 1.0;
 
     let pos = 0;
     while (pos < idxList.length) {
@@ -1262,7 +1249,7 @@ export function computeWeightedLogRankTest({
       }
 
       const Dtot = dGrp.reduce((a, b) => a + b, 0);
-      if (Dtot > 0 && Ntot > 0) {
+      if (Dtot > 0 && Ntot > tolStr) {
         petoS *= (Ntot - Dtot + 1) / (Ntot + 1);
 
         let W = 1.0;
@@ -1276,7 +1263,9 @@ export function computeWeightedLogRankTest({
           W = Math.pow(Math.max(0, pooledS), fhRho) * Math.pow(Math.max(0, 1 - pooledS), fhGamma);
         }
 
-        const factorVar = Ntot > 1 ? (Dtot * (Ntot - Dtot)) / (Ntot * Ntot * (Ntot - 1)) : 0;
+        const factorVar = Ntot > 1 + 1e-12 && Ntot > Dtot + tolStr
+          ? (Dtot * (Ntot - Dtot)) / (Ntot * Ntot * (Ntot - 1))
+          : 0;
 
         for (let g = 0; g < numGroups; g++) {
           const e_g = (nRisk[g] * Dtot) / Ntot;
@@ -1294,17 +1283,17 @@ export function computeWeightedLogRankTest({
           }
         }
 
-        pooledS *= 1 - Dtot / Ntot;
+        pooledS = Ntot - Dtot <= tolStr ? 0 : pooledS * (1 - Dtot / Ntot);
       }
 
       for (let g = 0; g < numGroups; g++) {
-        nRisk[g] -= dGrp[g] + cGrp[g];
+        nRisk[g] = Math.max(0, nRisk[g] - dGrp[g] - cGrp[g]);
+        if (nRisk[g] <= tolStr) nRisk[g] = 0;
       }
       Ntot = nRisk.reduce((a, b) => a + b, 0);
     }
   }
 
-  // Drop last group (sum of U is 0, rank <= G - 1)
   const kDim = numGroups - 1;
   const Ured = U.slice(0, kDim);
   const Vred = Array.from({ length: kDim }, (_, r) => V[r].slice(0, kDim));
@@ -1312,7 +1301,6 @@ export function computeWeightedLogRankTest({
   const { stat, df } = quadFormInverse(Ured, Vred);
   const pVal = Number.isFinite(stat) && df > 0 ? chiSquarePValue(stat, df) : NaN;
 
-  // Linear trend test (df = 1)
   let trendChiSq = NaN;
   let trendP = NaN;
   if (numGroups >= 2) {
@@ -1376,7 +1364,6 @@ export function runKaplanMeierAnalysis(dataset, options = {}) {
     groupIndices = rawFactors[factorVar].map(v => fi.levelToIdx.get(v));
   }
 
-  // Compute KM curves per (Stratum x Factor Level)
   for (let s = 0; s < strataLevels.length; s++) {
     for (let g = 0; g < factorLevels.length; g++) {
       const tSub = [];
@@ -1404,7 +1391,6 @@ export function runKaplanMeierAnalysis(dataset, options = {}) {
     }
   }
 
-  // Automatic common-tau RMST comparison if requested and factor exists
   let rmstComparison = null;
   if (hasFactor && factorLevels.length >= 2) {
     const groupMaxTimes = [];
@@ -1468,7 +1454,6 @@ export function runKaplanMeierAnalysis(dataset, options = {}) {
     rmstComparison = { tau: commonTau, refGroup: factorDisplay[0], rows: rmstRows };
   }
 
-  // Overall Comparison Tests
   const comparisons = [];
   const trendTests = [];
   const pairwiseResults = [];
@@ -1590,18 +1575,14 @@ export function runKaplanMeierAnalysis(dataset, options = {}) {
  * 6. ACTUARIAL LIFE TABLES ENGINE (SPSS SURVIVAL + LEE-DESU WILCOXON-GEHAN)
  * ========================================================================== */
 
-/**
- * Compute single-group Actuarial Life Table matching IBM SPSS SURVIVAL.
- */
 export function computeSingleLifeTable(times, events, weights, boundaries) {
-  const nIntervals = boundaries.length; // intervals [b[k], b[k+1]) with last [b[M-1], Inf)
+  const nIntervals = boundaries.length;
   const dArr = new Array(nIntervals).fill(0);
   const wArr = new Array(nIntervals).fill(0);
 
   for (let i = 0; i < times.length; i++) {
     const t = times[i];
     const wt = weights[i];
-    // Find interval k such that b[k] <= t < b[k+1]
     let k = nIntervals - 1;
     for (let j = 0; j < nIntervals - 1; j++) {
       if (t >= boundaries[j] && t < boundaries[j + 1]) {
@@ -1614,6 +1595,7 @@ export function computeSingleLifeTable(times, events, weights, boundaries) {
   }
 
   const totalN = weights.reduce((a, b) => a + b, 0);
+  const tolW = 1e-10 * Math.max(1, totalN);
   let entering = totalN;
   let cumSurv = 1.0;
   let gwSum = 0.0;
@@ -1626,24 +1608,24 @@ export function computeSingleLifeTable(times, events, weights, boundaries) {
     const isLastOpen = k === nIntervals - 1;
     const width = isLastOpen ? null : boundaries[k + 1] - boundaries[k];
 
-    if (entering <= 0 && k > 0) break;
+    if (entering <= tolW && k > 0) break;
 
     const withdrawing = wArr[k];
-    const exposed = entering - 0.5 * withdrawing;
+    const exposed = Math.max(0, entering - 0.5 * withdrawing);
     const termEvents = dArr[k];
-    const propTerm = exposed > 0 ? termEvents / exposed : 0;
+    const propTerm = exposed > tolW ? Math.min(1, termEvents / exposed) : 0;
     const propSurv = Math.max(0, 1 - propTerm);
     const prevCumSurv = cumSurv;
     const prevGwSum = gwSum;
 
     cumSurv = prevCumSurv * propSurv;
-    if (exposed > 0 && propSurv > 0 && propTerm > 0) {
+    if (cumSurv <= 1e-14) cumSurv = 0;
+    if (exposed > tolW && propSurv > 1e-14 && propTerm > 0) {
       gwSum += propTerm / (exposed * propSurv);
     }
 
     const seCumSurv = cumSurv > 0 ? cumSurv * Math.sqrt(gwSum) : 0;
 
-    // Probability density & SE (undefined on open-ended last interval)
     let pdf = null;
     let sePdf = null;
     let hazard = null;
@@ -1651,7 +1633,7 @@ export function computeSingleLifeTable(times, events, weights, boundaries) {
 
     if (!isLastOpen && width > 0) {
       pdf = (prevCumSurv * propTerm) / width;
-      if (termEvents > 0 && exposed > 0) {
+      if (termEvents > 0 && exposed > tolW) {
         sePdf = pdf * Math.sqrt(prevGwSum + propSurv / (exposed * propTerm));
       } else {
         sePdf = 0;
@@ -1659,7 +1641,7 @@ export function computeSingleLifeTable(times, events, weights, boundaries) {
 
       const denomH = width * (1 + propSurv);
       hazard = denomH > 0 ? (2 * propTerm) / denomH : 0;
-      if (termEvents > 0 && exposed > 0) {
+      if (termEvents > 0 && exposed > tolW) {
         const inner = Math.max(0, 1 - Math.pow((width * hazard) / 2, 2));
         seHazard = hazard * Math.sqrt(inner / (exposed * propTerm));
       } else {
@@ -1667,7 +1649,6 @@ export function computeSingleLifeTable(times, events, weights, boundaries) {
       }
     }
 
-    // SPSS Life Table Median interpolation
     if (!medianReached && cumSurv <= 0.5 && prevCumSurv > 0.5) {
       if (!isLastOpen && width > 0 && prevCumSurv > cumSurv) {
         medianTime = start + width * ((prevCumSurv - 0.5) / (prevCumSurv - cumSurv));
@@ -1697,6 +1678,7 @@ export function computeSingleLifeTable(times, events, weights, boundaries) {
     });
 
     entering = Math.max(0, entering - withdrawing - termEvents);
+    if (entering <= tolW) entering = 0;
   }
 
   return {
@@ -1712,9 +1694,6 @@ export function computeSingleLifeTable(times, events, weights, boundaries) {
   };
 }
 
-/**
- * Exact Lee-Desu (1972) / IBM SPSS SURVIVAL Wilcoxon (Gehan) statistic across G groups.
- */
 export function computeLeeDesuTest(groupTables) {
   const G = groupTables.length;
   if (G < 2) return { valid: false, stat: NaN, df: 0, p: NaN };
@@ -1732,7 +1711,6 @@ export function computeLeeDesuTest(groupTables) {
     }
   }
 
-  // Scores U_event[k] and U_cens[k]
   const uEvent = new Array(M).fill(0);
   const uCens = new Array(M).fill(0);
   let eventsBefore = 0;
@@ -1772,9 +1750,6 @@ export function computeLeeDesuTest(groupTables) {
   return { valid: true, stat, df, p, groupScores };
 }
 
-/**
- * Full Actuarial Life Tables orchestrator.
- */
 export function runLifeTablesAnalysis(dataset, options = {}) {
   const {
     factorVar = null,
@@ -1788,7 +1763,6 @@ export function runLifeTablesAnalysis(dataset, options = {}) {
   const dataMax = Math.max(...times);
   const effectiveMax = Number.isFinite(maxTime) && maxTime > 0 ? maxTime : dataMax;
 
-  // Smart default interval width (~10 clean intervals if not specified)
   let width = Number(intervalWidth);
   if (!Number.isFinite(width) || width <= 0) {
     const rawStep = effectiveMax / 10;
@@ -1798,7 +1772,6 @@ export function runLifeTablesAnalysis(dataset, options = {}) {
     width = nice * mag;
   }
 
-  // Construct interval start boundaries [0, width, 2*width, ..., <= effectiveMax]
   const boundaries = [];
   let cur = 0;
   let guard = 0;
@@ -1884,12 +1857,6 @@ export function runLifeTablesAnalysis(dataset, options = {}) {
  * 7. COX PROPORTIONAL HAZARDS ENGINE (BRESLOW & EFRON, STRATA, T_COV_, VCE)
  * ========================================================================== */
 
-/**
- * Evaluate partial log-likelihood, score vector U, observed information I,
- * and optional per-observation score residuals & baseline hazard increments.
- * Supports Breslow & Efron ties, Stratification, Left-Truncation, Offset,
- * Frequency/Probability Weights, and Time-Dependent Covariates.
- */
 export function evaluateCoxPartialLikelihood(beta, data, options = {}) {
   const {
     ties = "breslow",
@@ -1914,9 +1881,7 @@ export function evaluateCoxPartialLikelihood(beta, data, options = {}) {
 
   const p = beta.length;
   const hasTimeDep = timeDepMeta.length > 0;
-  const tdColSet = new Map(timeDepMeta.map(td => [td.colIndex, td]));
 
-  // Group indices by stratum
   const numStrata = strataLevels.length;
   const strataBuckets = Array.from({ length: numStrata }, () => []);
   for (let i = 0; i < n; i++) strataBuckets[strataIndices[i]].push(i);
@@ -1928,7 +1893,6 @@ export function evaluateCoxPartialLikelihood(beta, data, options = {}) {
   const cumHazObs = computeResiduals ? new Array(n).fill(0) : null;
   const baselineByStratum = computeBaseline ? [] : null;
 
-  // Helper to evaluate covariate vector x_i(t)
   function getXatT(i, t) {
     if (!hasTimeDep) return X[i];
     const row = X[i].slice();
@@ -1942,7 +1906,6 @@ export function evaluateCoxPartialLikelihood(beta, data, options = {}) {
     const idxAll = strataBuckets[s];
     if (idxAll.length === 0) continue;
 
-    // Distinct ordered event times in this stratum
     const eventTimeSet = new Set();
     for (const i of idxAll) {
       if (events[i] === 1) eventTimeSet.add(times[i]);
@@ -1952,15 +1915,11 @@ export function evaluateCoxPartialLikelihood(beta, data, options = {}) {
     let cumH0 = 0;
 
     if (!hasTimeDep && !hasLeftTruncation) {
-      // ================================================================
-      // FAST O(N log N + N p^2) REVERSE CUMULATIVE SCAN (NO T_COV_, NO LT)
-      // ================================================================
       const sorted = idxAll.slice().sort((a, b) => {
-        if (times[b] !== times[a]) return times[b] - times[a]; // descending time
-        return events[a] - events[b]; // censored (0) processed before events (1) in desc order so all at t are in risk set
+        if (times[b] !== times[a]) return times[b] - times[a];
+        return events[a] - events[b];
       });
 
-      // Compute shifted linear predictors to prevent exp() overflow
       const eta = new Float64Array(n);
       let maxEta = -Infinity;
       for (const i of sorted) {
@@ -1975,8 +1934,6 @@ export function evaluateCoxPartialLikelihood(beta, data, options = {}) {
       let S0 = 0;
       const S1 = new Float64Array(p);
       const S2 = new Float64Array(p * p);
-
-      // Store per-event-time quantities for reverse-to-forward residual pass & baseline
       const evRecords = [];
 
       let pos = 0;
@@ -1984,7 +1941,6 @@ export function evaluateCoxPartialLikelihood(beta, data, options = {}) {
         const t = times[sorted[pos]];
         const tiedEvents = [];
 
-        // Add all observations with time === t to the running risk set
         while (pos < sorted.length && times[sorted[pos]] === t) {
           const i = sorted[pos];
           const wExp = weights[i] * Math.exp(Math.min(700, Math.max(-700, eta[i] - maxEta)));
@@ -2031,7 +1987,6 @@ export function evaluateCoxPartialLikelihood(beta, data, options = {}) {
 
         const isEfron = ties === "efron" && (tiedEvents.length > 1 || (weightType === "fweight" && W_D > 1));
         if (!isEfron) {
-          // BRESLOW
           logLik += sumWEta - W_D * Math.log(Math.max(S0, 1e-300));
           const xbar = new Float64Array(p);
           for (let a = 0; a < p; a++) {
@@ -2054,14 +2009,12 @@ export function evaluateCoxPartialLikelihood(beta, data, options = {}) {
               tiedEvents,
               isEfron: false,
               W_D,
-              nRisk: 0, // filled if baseline requested
               dH0,
               xbar: Array.from(xbar),
               subSteps: [{ weight: dH0, xbar: Array.from(xbar), frac: 0 }]
             });
           }
         } else {
-          // EFRON
           const dCount = weightType === "fweight" ? Math.round(W_D) : tiedEvents.length;
           const nSteps = Math.min(dCount, 200);
           const wStep = W_D / nSteps;
@@ -2110,9 +2063,8 @@ export function evaluateCoxPartialLikelihood(beta, data, options = {}) {
         }
       }
 
-      // Forward pass for exact Score Residuals, Cox-Snell H_i, & Baseline Hazard
       if (computeResiduals || computeBaseline) {
-        evRecords.reverse(); // ascending time order
+        evRecords.reverse();
 
         if (computeBaseline) {
           for (const rec of evRecords) {
@@ -2128,7 +2080,6 @@ export function evaluateCoxPartialLikelihood(beta, data, options = {}) {
         }
 
         if (computeResiduals) {
-          // Accumulate cumulative quantities along ascending event times
           let runningH = 0;
           const runningHX = new Float64Array(p);
           let evPtr = 0;
@@ -2139,7 +2090,6 @@ export function evaluateCoxPartialLikelihood(beta, data, options = {}) {
             const xi = X[i];
             const expEta = Math.exp(Math.min(700, Math.max(-700, eta[i])));
 
-            // Advance event pointer strictly before ti
             while (evPtr < evRecords.length && evRecords[evPtr].time < ti) {
               const rec = evRecords[evPtr];
               for (const st of rec.subSteps) {
@@ -2149,15 +2099,12 @@ export function evaluateCoxPartialLikelihood(beta, data, options = {}) {
               evPtr++;
             }
 
-            // Check if there is an event record at exact time ti
             const recAtT = evPtr < evRecords.length && evRecords[evPtr].time === ti ? evRecords[evPtr] : null;
-
             let H_i = runningH;
             const HX_i = Float64Array.from(runningHX);
 
             if (recAtT) {
               if (events[i] === 1 && recAtT.isEfron) {
-                // Efron event subject at ti: factor (1 - a_l) in risk contribution
                 const nSt = recAtT.subSteps.length;
                 for (const st of recAtT.subSteps) {
                   H_i += st.weight * (1 - st.frac);
@@ -2167,7 +2114,6 @@ export function evaluateCoxPartialLikelihood(beta, data, options = {}) {
                   }
                 }
               } else {
-                // Breslow (event or censored at ti) or Efron censored at ti
                 for (const st of recAtT.subSteps) {
                   H_i += st.weight;
                   for (let j = 0; j < p; j++) HX_i[j] += st.weight * st.xbar[j];
@@ -2179,7 +2125,6 @@ export function evaluateCoxPartialLikelihood(beta, data, options = {}) {
               }
             }
 
-            // Subtract risk-set integral: exp(eta_i) * (H_i * x_i - HX_i)
             for (let j = 0; j < p; j++) {
               scoreRes[i][j] -= expEta * (H_i * xi[j] - HX_i[j]);
             }
@@ -2188,9 +2133,6 @@ export function evaluateCoxPartialLikelihood(beta, data, options = {}) {
         }
       }
     } else {
-      // ================================================================
-      // GENERAL RISK-SET EVALUATION (LEFT-TRUNCATION AND/OR TIME-DEPENDENT X(t))
-      // ================================================================
       for (const tk of eventTimes) {
         const riskSet = [];
         const tiedEvents = [];
@@ -2362,17 +2304,13 @@ export function evaluateCoxPartialLikelihood(beta, data, options = {}) {
   };
 }
 
-/**
- * Fit Cox Proportional Hazards model via stabilized Newton-Raphson with
- * internal column scaling, LM damping, and step-halving line search.
- */
 export function fitCoxPhModel(dataset, options = {}) {
   const {
     ties = "breslow",
-    vceType = "oim",           // "oim" | "robust" | "cluster"
+    vceType = "oim",
     maxIter = 50,
     tol = 1e-9,
-    colSubset = null,          // optional array of column indices for reduced/stepwise fits
+    colSubset = null,
     skipDiagnostics = false
   } = options;
 
@@ -2380,7 +2318,6 @@ export function fitCoxPhModel(dataset, options = {}) {
   const activeCols = colSubset ? colSubset.slice() : Array.from({ length: fullP }, (_, j) => j);
   const p = activeCols.length;
 
-  // Slice X and timeDepMeta to activeCols
   const oldToNew = new Map(activeCols.map((oldIdx, newIdx) => [oldIdx, newIdx]));
   const Xsub = dataset.X.map(row => activeCols.map(j => row[j]));
   const tdSub = (dataset.timeDepMeta || [])
@@ -2395,7 +2332,6 @@ export function fitCoxPhModel(dataset, options = {}) {
     timeDepMeta: tdSub
   };
 
-  // Null model evaluation (beta = 0)
   const betaZero = new Array(p).fill(0);
   const nullEval = evaluateCoxPartialLikelihood(betaZero, subData, { ties });
   const logLikNull = nullEval.logLik;
@@ -2409,6 +2345,7 @@ export function fitCoxPhModel(dataset, options = {}) {
       colNames: [],
       beta: [],
       se: [],
+      seModel: [],
       vce: [],
       vceModel: [],
       logLik: logLikNull,
@@ -2421,7 +2358,6 @@ export function fitCoxPhModel(dataset, options = {}) {
     };
   }
 
-  // Global Score Test at beta = 0
   const scoreRes0 = quadFormInverse(nullEval.U, nullEval.I);
   const scoreTest = {
     stat: scoreRes0.stat,
@@ -2429,7 +2365,6 @@ export function fitCoxPhModel(dataset, options = {}) {
     p: Number.isFinite(scoreRes0.stat) ? chiSquarePValue(scoreRes0.stat, p) : NaN
   };
 
-  // Internal standardization of static columns for numerical precision (never center TD cols!)
   const tdNewSet = new Set(tdSub.map(td => td.colIndex));
   const colMeans = new Array(p).fill(0);
   const colScales = new Array(p).fill(1);
@@ -2455,7 +2390,6 @@ export function fitCoxPhModel(dataset, options = {}) {
   );
   const scaledData = { ...subData, X: Xscaled };
 
-  // Newton-Raphson + LM Damping + Step-Halving
   let betaSc = new Array(p).fill(0);
   let curEval = evaluateCoxPartialLikelihood(betaSc, scaledData, { ties });
   let converged = false;
@@ -2481,14 +2415,12 @@ export function fitCoxPhModel(dataset, options = {}) {
 
     if (!step) break;
 
-    // Limit extreme single step to avoid wild overshoot on separation
     const maxStep = Math.max(...step.map(Math.abs));
     if (maxStep > 5) {
       const shrink = 5 / maxStep;
       for (let j = 0; j < p; j++) step[j] *= shrink;
     }
 
-    // Backtracking line search (step-halving)
     let alpha = 1.0;
     let accepted = false;
     let nextBeta = betaSc;
@@ -2524,10 +2456,8 @@ export function fitCoxPhModel(dataset, options = {}) {
     }
   }
 
-  // Transform beta back to original covariate scale
   const beta = betaSc.map((b, j) => b / colScales[j]);
 
-  // Final evaluation on original scale (also retrieves exact residuals & baseline hazard if needed)
   const finalEval = evaluateCoxPartialLikelihood(beta, subData, {
     ties,
     computeResiduals: !skipDiagnostics || vceType === "robust" || vceType === "cluster" || dataset.weightType === "pweight",
@@ -2537,7 +2467,6 @@ export function fitCoxPhModel(dataset, options = {}) {
   const { inv: vceModelRaw, singular: singularInfo } = safeInvertSymmetric(finalEval.I);
   const vceModel = vceModelRaw || zeros(p, p);
 
-  // Determine effective VCE
   const effectiveVceType = vceType === "cluster" && dataset.clusterIndices
     ? "cluster"
     : (vceType === "robust" || (vceType === "oim" && dataset.weightType === "pweight"))
@@ -2572,10 +2501,8 @@ export function fitCoxPhModel(dataset, options = {}) {
         }
       }
     } else {
-      // Lin-Wei robust sandwich
       for (let i = 0; i < dataset.n; i++) {
         const wi = dataset.weights[i];
-        // fweight: w_i replicated independent obs -> weight^1; pweight: weighted score w_i*L_i -> weight^2
         const mult = dataset.weightType === "fweight" ? wi : wi * wi;
         const ri = finalEval.scoreRes[i];
         for (let a = 0; a < p; a++) {
@@ -2594,7 +2521,6 @@ export function fitCoxPhModel(dataset, options = {}) {
   const se = Array.from({ length: p }, (_, j) => Math.sqrt(Math.max(0, vce[j][j])));
   const seModel = Array.from({ length: p }, (_, j) => Math.sqrt(Math.max(0, vceModel[j][j])));
 
-  // Omnibus LRT & Wald Tests
   const lrtStat = Math.max(0, 2 * (finalEval.logLik - logLikNull));
   const lrt = { stat: lrtStat, df: p, p: chiSquarePValue(lrtStat, p) };
 
@@ -2605,7 +2531,6 @@ export function fitCoxPhModel(dataset, options = {}) {
     p: Number.isFinite(waldRes.stat) ? chiSquarePValue(waldRes.stat, p) : NaN
   };
 
-  // Detect monotone likelihood (quasi-complete separation in survival data)
   let monotoneWarning = false;
   for (let j = 0; j < p; j++) {
     if (Math.abs(betaSc[j]) > 12 || (se[j] > 100 && Math.abs(beta[j]) > 5)) {
@@ -2614,7 +2539,6 @@ export function fitCoxPhModel(dataset, options = {}) {
     }
   }
 
-  // Linear predictors & covariate means (for SPSS-style baseline survival at covariate means)
   const linearPredictors = new Array(dataset.n);
   let meanEta = 0;
   for (let j = 0; j < p; j++) {
@@ -2628,7 +2552,6 @@ export function fitCoxPhModel(dataset, options = {}) {
     linearPredictors[i] = e;
   }
 
-  // Enrich baseline rows with survival at covariate means (SPSS COXREG default)
   if (finalEval.baselineByStratum) {
     for (const st of finalEval.baselineByStratum) {
       for (const r of st.rows) {
@@ -2679,9 +2602,6 @@ export function fitCoxPhModel(dataset, options = {}) {
   };
 }
 
-/**
- * Build APA-ready Parameter Estimates rows (B, SE, Wald/z, df, p, Exp(B)/HR, 95% CI).
- */
 export function buildCoxParameterRows(fit, ciLevel = 0.95) {
   const zCrit = normalQuantile(1 - (1 - ciLevel) / 2);
   const rows = [];
@@ -2711,9 +2631,6 @@ export function buildCoxParameterRows(fit, ciLevel = 0.95) {
   return rows;
 }
 
-/**
- * Compute Type III Model Effects (Omnibus Wald & Likelihood Ratio) per term.
- */
 export function computeCoxTypeIIIEffects(dataset, fullFit, options = {}) {
   const { includeLR = true } = options;
   const activeSet = new Set(fullFit.colIndices);
@@ -2759,10 +2676,6 @@ export function computeCoxTypeIIIEffects(dataset, fullFit, options = {}) {
   return rows;
 }
 
-/**
- * Compute Generalized VIF (Fox & Monette 1992) from Cox Fisher Information Matrix.
- * Parity with R car::vif(coxph).
- */
 export function computeCoxGvif(dataset, fit) {
   if (fit.p < 2) return [];
   const vMat = fit.vceModel;
@@ -2781,7 +2694,6 @@ export function computeCoxGvif(dataset, fit) {
   const detSym = (M) => {
     const m = M.length;
     if (m === 1) return M[0][0];
-    // Cholesky determinant for symmetric PD matrix
     const L = zeros(m, m);
     let prod = 1;
     for (let i = 0; i < m; i++) {
@@ -2834,10 +2746,6 @@ export function computeCoxGvif(dataset, fit) {
   return rows;
 }
 
-/**
- * 1-Block Stepwise Selection for Cox PH matching SPSS COXREG:
- * Methods: "enter" | "forward_lr" | "forward_wald" | "backward_lr" | "backward_wald"
- */
 export function runCoxStepwiseSelection(dataset, options = {}) {
   const {
     method = "enter",
@@ -2890,7 +2798,6 @@ export function runCoxStepwiseSelection(dataset, options = {}) {
     let changed = false;
 
     if (isForward) {
-      // 1. Try entering best excluded term
       let bestAdd = null;
       for (const tm of candidateTerms) {
         if (activeTermIds.has(tm.id)) continue;
@@ -2931,7 +2838,6 @@ export function runCoxStepwiseSelection(dataset, options = {}) {
         });
       }
 
-      // 2. Check backward elimination of previously entered terms
       if (changed && activeTermIds.size > 1) {
         let worstDrop = null;
         for (const tm of candidateTerms) {
@@ -2972,7 +2878,6 @@ export function runCoxStepwiseSelection(dataset, options = {}) {
         }
       }
     } else {
-      // Backward elimination
       if (activeTermIds.size === 0) break;
       let worstDrop = null;
       for (const tm of candidateTerms) {
@@ -3018,7 +2923,6 @@ export function runCoxStepwiseSelection(dataset, options = {}) {
     if (!changed) break;
   }
 
-  // Final full fit with requested VCE and diagnostics on selected columns
   const finalCols = getColsForActive(activeTermIds);
   const finalFit = fitCoxPhModel(dataset, { ties, vceType, colSubset: finalCols, skipDiagnostics: false });
 
