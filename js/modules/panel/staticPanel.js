@@ -147,21 +147,17 @@ function ensureCustomDefaults(custom) {
     maxLag: c.maxLag !== undefined ? c.maxLag : "",
     inferenceMode: c.inferenceMode || "auto",
 
-    // FD options
     fdIncludeIntercept: Boolean(c.fdIncludeIntercept),
     fdAllowGaps: Boolean(c.fdAllowGaps),
 
-    // FGLS options
     fglsPanels: c.fglsPanels || "heteroskedastic",
     fglsCorr: c.fglsCorr || "independent",
     fglsIterative: Boolean(c.fglsIterative),
 
-    // PCSE options
     pcseCorr: c.pcseCorr || "independent",
     pcseSigmaMode: c.pcseSigmaMode || "pairwise",
     pcseNmk: Boolean(c.pcseNmk),
 
-    // Fama-MacBeth options
     fmUseNeweyWest: Boolean(c.fmUseNeweyWest),
     fmLag: c.fmLag !== undefined ? c.fmLag : ""
   };
@@ -240,7 +236,6 @@ function formatNumPlain(val, dec = 3) {
 function resolveSmallSample(estimator, inferenceMode) {
   if (inferenceMode === "small") return true;
   if (inferenceMode === "asymptotic") return false;
-  // Estimator standard (STATA/R/EViews parity)
   return ["pooled", "fe", "be", "fd", "fmb"].includes(estimator);
 }
 
@@ -249,14 +244,33 @@ function buildStructureTableBlock(panel) {
   const rows = [
     { metric: "Entity Identifier (Cross-Section)", value: panel.entityVar },
     { metric: "Time Identifier (Period)", value: panel.timeVar },
-    { metric: "Panel Balance", value: s.isStronglyBalanced ? "Strongly Balanced" : s.isBalanced ? "Balanced (with time gaps)" : "Unbalanced" },
-    { metric: "Observations Used (N)", value: `${s.N}${s.nExcluded > 0 ? ` (${s.nExcluded} excluded)` : ""}` },
+    {
+      metric: "Panel Balance",
+      value: s.isStronglyBalanced
+        ? "Strongly Balanced"
+        : s.isBalanced
+        ? "Balanced (with time gaps)"
+        : "Unbalanced"
+    },
+    {
+      metric: "Observations Used (N)",
+      value: `${s.N}${s.nExcluded > 0 ? ` (${s.nExcluded} excluded)` : ""}`
+    },
     { metric: "Entities (n / G)", value: String(s.nEntities) },
     { metric: "Time Periods (T)", value: String(s.nTimes) },
-    { metric: "Periods per Entity (Min / Avg / Median / Max)", value: `${s.TMin} / ${s.TAvg.toFixed(2)} / ${s.TMedian.toFixed(1)} / ${s.TMax}` },
-    { metric: "Entities per Period (Min / Avg / Max)", value: `${s.NMin} / ${s.NAvg.toFixed(2)} / ${s.NMax}` },
+    {
+      metric: "Periods per Entity (Min / Avg / Median / Max)",
+      value: `${s.TMin} / ${s.TAvg.toFixed(2)} / ${s.TMedian.toFixed(1)} / ${s.TMax}`
+    },
+    {
+      metric: "Entities per Period (Min / Avg / Max)",
+      value: `${s.NMin} / ${s.NAvg.toFixed(2)} / ${s.NMax}`
+    },
     { metric: "Singleton Entities (T_i = 1)", value: String(s.nSingletons) },
-    { metric: "Detected Time Gaps", value: s.totalGaps > 0 ? `${s.totalGaps} gap(s) across ${s.entitiesWithGaps} entity(ies)` : "None" }
+    {
+      metric: "Detected Time Gaps",
+      value: s.totalGaps > 0 ? `${s.totalGaps} gap(s) across ${s.entitiesWithGaps} entity(ies)` : "None"
+    }
   ];
   if (s.nConnectedComponents > 1) {
     rows.push({
@@ -366,6 +380,9 @@ function buildModelFitBlock(model, showInfoCriteria) {
   if (Number.isFinite(f.r2Within)) {
     rows.push({ metric: "R-Squared (Within)", value: formatNumPlain(f.r2Within, 4) });
   }
+  if (model.estimator === "fe" && Number.isFinite(f.adjR2Within)) {
+    rows.push({ metric: "Adjusted R-Squared (Within)", value: formatNumPlain(f.adjR2Within, 4) });
+  }
   if (Number.isFinite(f.r2Between)) {
     rows.push({ metric: "R-Squared (Between)", value: formatNumPlain(f.r2Between, 4) });
   }
@@ -377,15 +394,39 @@ function buildModelFitBlock(model, showInfoCriteria) {
     rows.push({ metric: "Adjusted LSDV R-Squared", value: formatNumPlain(f.adjR2Lsdv, 4) });
   } else if (model.estimator === "re" || model.estimator === "cre") {
     rows.push({ metric: "GLS R-Squared (Quasi-Demeaned)", value: formatNumPlain(f.r2, 4) });
+    if (Number.isFinite(f.adjR2)) {
+      rows.push({ metric: "Adjusted GLS R-Squared", value: formatNumPlain(f.adjR2, 4) });
+    }
   } else if (model.estimator === "fmb") {
     rows.push({ metric: "Average Cross-Sectional R-Squared", value: formatNumPlain(f.r2, 4) });
+  } else if (model.estimator === "pcse" && model.pcseCorr !== "independent") {
+    rows.push({ metric: "Prais-Winsten R-Squared", value: formatNumPlain(f.r2, 4) });
+    if (Number.isFinite(f.adjR2)) {
+      rows.push({ metric: "Adjusted Prais-Winsten R-Squared", value: formatNumPlain(f.adjR2, 4) });
+    }
   } else if (Number.isFinite(f.adjR2)) {
     rows.push({ metric: "Adjusted R-Squared", value: formatNumPlain(f.adjR2, 4) });
   }
 
-  if (Number.isFinite(f.rmse)) {
+  // Distinct, unambiguous RMSE / sigma_e labels per estimator family
+  if (model.estimator === "re" || model.estimator === "cre") {
+    if (Number.isFinite(f.rmse)) {
+      rows.push({ metric: "GLS Root MSE", value: formatNumPlain(f.rmse, 4) });
+    }
+    if (Number.isFinite(f.sigmaE)) {
+      rows.push({ metric: "Idiosyncratic SD (sigma_e)", value: formatNumPlain(f.sigmaE, 4) });
+    }
+  } else if (model.estimator === "pcse" && model.pcseCorr !== "independent") {
+    if (Number.isFinite(f.rmse)) {
+      rows.push({ metric: "Transformed Root MSE", value: formatNumPlain(f.rmse, 4) });
+    }
+    if (Number.isFinite(f.sigmaE)) {
+      rows.push({ metric: "Raw-Level Root MSE (sigma_e)", value: formatNumPlain(f.sigmaE, 4) });
+    }
+  } else if (Number.isFinite(f.rmse)) {
     rows.push({ metric: "Root MSE (sigma_e)", value: formatNumPlain(f.rmse, 4) });
   }
+
   if (model.estimator === "fe") {
     if (Number.isFinite(f.sigmaU)) {
       rows.push({ metric: "SD of Fixed Effects (sigma_u)", value: formatNumPlain(f.sigmaU, 4) });
@@ -401,7 +442,7 @@ function buildModelFitBlock(model, showInfoCriteria) {
     rows.push({
       metric:
         model.fglsCorr === "psar1" || model.pcseCorr === "psar1"
-          ? "Estimated AR(1) Rho (Common Benchmark)"
+          ? "Estimated AR(1) Rho (Mean Across Entities)"
           : "Estimated Common AR(1) Rho",
       value: formatNumPlain(model.rhoCommon, 4)
     });
@@ -556,7 +597,10 @@ function buildVarianceComponentsBlock(model) {
   if (vc.theta) {
     if (model.effect === "twoways") {
       footnotes.push(
-        `Note. Quasi-demeaning theta ranges — Entity: [${vc.theta.entityMin.toFixed(4)}, ${vc.theta.entityMax.toFixed(4)}]; Period: [${vc.theta.timeMin.toFixed(4)}, ${vc.theta.timeMax.toFixed(4)}].`
+        `Note. Quasi-demeaning theta ranges — Entity: [${vc.theta.entityMin.toFixed(4)}, ${vc.theta.entityMax.toFixed(4)}]; Period: [${vc.theta.timeMin.toFixed(4)}, ${vc.theta.timeMax.toFixed(4)}]` +
+          (Number.isFinite(vc.theta.globalMin)
+            ? `; Total: [${vc.theta.globalMin.toFixed(4)}, ${vc.theta.globalMax.toFixed(4)}].`
+            : ".")
       );
     } else {
       footnotes.push(
@@ -703,7 +747,7 @@ function buildComparisonTableBlock(suite) {
     metricRow("R-Squared (Within)", (m) => formatNumPlain(m.fit?.r2Within, 4)),
     metricRow("R-Squared (Between)", (m) => formatNumPlain(m.fit?.r2Between, 4)),
     metricRow("R-Squared (Overall)", (m) => formatNumPlain(m.fit?.r2Overall, 4)),
-    metricRow("Root MSE (sigma_e)", (m) => formatNumPlain(m.fit?.sigmaE, 4)),
+    metricRow("Idiosyncratic SD (sigma_e)", (m) => formatNumPlain(m.fit?.sigmaE, 4)),
     metricRow("Observations (N)", (m) => String(m.N))
   );
 
@@ -855,7 +899,6 @@ export default {
         .map((p) => p.trim())
         .every((v) => predSet.has(v))
     );
-    // Clean transient selection
     for (const v of Array.from(uiState.selectedAvail)) {
       if (!validNames.has(v)) uiState.selectedAvail.delete(v);
     }
@@ -1010,7 +1053,9 @@ export default {
       const arr = Array.isArray(values) ? values : values ? [values] : [];
       if (arr.length === 0) {
         const ph = document.createElement("span");
-        ph.textContent = multiple ? "Check variables above and click + Add" : "Check 1 variable above and click + Add";
+        ph.textContent = multiple
+          ? "Check variables above and click + Add"
+          : "Check 1 variable above and click + Add";
         ph.style.cssText = "font-size:11px;color:#94a3b8;font-style:italic;";
         chipBox.appendChild(ph);
       } else {
@@ -1120,7 +1165,6 @@ export default {
       })
     );
 
-    // Optional Interaction Builder (only shown when >= 2 predictors exist)
     const allPredictors = [...c.covariates, ...c.factors];
     if (allPredictors.length >= 2) {
       const interCard = document.createElement("div");
@@ -1234,7 +1278,6 @@ export default {
       })
     );
 
-    // Context-aware panel effect selector (FE, RE, BE)
     if (c.estimator === "fe" || c.estimator === "re") {
       modelCard.appendChild(
         makeSelectControl("Panel Effect Dimension", PANEL_EFFECT_CHOICES, c.effect, (val) => {
@@ -1256,7 +1299,6 @@ export default {
       );
     }
 
-    // Context-aware REM variance component estimator (RE / CRE)
     if (c.estimator === "re" || c.estimator === "cre") {
       const remChoices =
         c.estimator === "cre"
@@ -1272,7 +1314,6 @@ export default {
       );
     }
 
-    // Context-aware First-Differences options
     if (c.estimator === "fd") {
       modelCard.appendChild(
         makeCheckboxControl("Include intercept (linear time drift)", c.fdIncludeIntercept, (chk) => {
@@ -1288,7 +1329,6 @@ export default {
       );
     }
 
-    // Context-aware FGLS options
     if (c.estimator === "fgls") {
       modelCard.appendChild(
         makeSelectControl(
@@ -1328,7 +1368,6 @@ export default {
       );
     }
 
-    // Context-aware PCSE options
     if (c.estimator === "pcse") {
       modelCard.appendChild(
         makeSelectControl(
@@ -1368,7 +1407,6 @@ export default {
       );
     }
 
-    // Context-aware Fama-MacBeth options
     if (c.estimator === "fmb") {
       modelCard.appendChild(
         makeCheckboxControl("Newey-West HAC standard errors across time", c.fmUseNeweyWest, (chk) => {
@@ -1386,7 +1424,6 @@ export default {
       }
     }
 
-    // Intercept checkbox for Pooled / FGLS / PCSE / FMB
     if (["pooled", "fgls", "pcse", "fmb"].includes(c.estimator)) {
       modelCard.appendChild(
         makeCheckboxControl("Include intercept (constant)", c.includeIntercept, (chk) => {
@@ -1396,7 +1433,6 @@ export default {
       );
     }
 
-    // Factor contrast scheme (only shown if Factors are present)
     if (c.factors.length > 0) {
       modelCard.appendChild(
         makeSelectControl("Factor Contrast Coding (SPSS)", PANEL_CONTRAST_SCHEMES, c.factorContrast, (val) => {
@@ -1406,7 +1442,6 @@ export default {
       );
     }
 
-    // VCE Selector (for estimators supporting plug-in VCE)
     if (!["fgls", "pcse", "fmb"].includes(c.estimator)) {
       const vceChoices =
         c.estimator === "be"
@@ -1445,7 +1480,6 @@ export default {
     mountEl.innerHTML = "";
     mountEl.appendChild(root);
 
-    // Restore Available Variables scroll position
     availList.scrollTop = uiState.availScrollTop;
   },
 
@@ -1465,7 +1499,6 @@ export default {
       errors.push("Please assign at least one predictor (Covariate or Factor).");
     }
 
-    // Check variable overlaps
     const roleMap = new Map();
     const registerRole = (varName, roleName) => {
       if (!varName) return;
@@ -1482,7 +1515,6 @@ export default {
     for (const v of c.covariates) registerRole(v, "Covariates");
     for (const v of c.factors) registerRole(v, "Factors");
 
-    // Check numeric data types
     const checkNumeric = (varName, roleName) => {
       if (!varName) return;
       const meta = dataContext.getVariableMeta(varName);
@@ -1494,7 +1526,6 @@ export default {
     checkNumeric(c.weightVar, "Weight Variable");
     for (const v of c.covariates) checkNumeric(v, "Covariate");
 
-    // Informative warnings
     if (c.weightVar && ["re", "cre", "fgls", "pcse", "fmb"].includes(c.estimator)) {
       warnings.push(
         `Analytical weights ("${c.weightVar}") are ignored by ${c.estimator.toUpperCase()} estimation.`
@@ -1651,7 +1682,6 @@ export default {
       };
     }
 
-    // Emit model technical warnings (if any)
     for (let i = 0; i < (activeModel.warnings || []).length; i++) {
       blocks.push({
         id: `notice_model_warn_${i}`,
@@ -1678,14 +1708,12 @@ export default {
       if (vcBlock) blocks.push(vcBlock);
     }
 
-    // Type III Tests (automatic if Factors or Interactions exist and checkbox is checked)
     const hasCategoricalOrInter = c.factors.length > 0 || c.interactions.length > 0;
     if (opts.showTypeIII !== false && hasCategoricalOrInter) {
       const t3Block = buildTypeIIIBlock(activeModel);
       if (t3Block) blocks.push(t3Block);
     }
 
-    // Fixed Effects estimates table
     if (opts.showFixedEffects && activeModel.estimator === "fe") {
       blocks.push(...buildFixedEffectsTables(activeModel, panel));
     }
@@ -2179,6 +2207,15 @@ export default {
         : 3.0;
       const out = computePanelCasewiseOutliers(panel, activeModel, thresh);
       if (out.rows.length > 0) {
+        const outNotes = [
+          `Note. Detected ${out.count} observation(s) with |Z| > ${thresh.toFixed(1)} out of ${out.totalEvaluated} evaluated.` +
+            (out.truncated ? " Table displays top 50 by |Z|." : "")
+        ];
+        if (out.residualScale === "level") {
+          outNotes.push(
+            "Note. Evaluated on level composite residuals (Observed - Fitted) for scale consistency."
+          );
+        }
         blocks.push({
           id: "tbl_diag_outliers",
           type: "table",
@@ -2192,10 +2229,7 @@ export default {
             { key: "stdResidual", label: "Std. Residual (Z)", align: "right", format: "number", decimals: 3 }
           ],
           rows: out.rows,
-          footnotes: [
-            `Note. Detected ${out.count} observation(s) with |Z| > ${thresh.toFixed(1)} out of ${out.totalEvaluated} evaluated.` +
-              (out.truncated ? " Table displays top 50 by |Z|." : "")
-          ]
+          footnotes: outNotes
         });
       } else {
         blocks.push({
