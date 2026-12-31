@@ -3,12 +3,12 @@
  * Core Static Panel Data Estimators for SAT (Statistikian Analytic Tools)
  *
  * Estimators:
- *  - fitPooledOls          : Pooled OLS (Common Effect Model / CEM)
- *  - fitFixedEffects       : Within Fixed Effects (1-Way Entity, 1-Way Time, 2-Way Exact)
- *  - fitRandomEffects      : GLS Random Effects (Swamy-Arora, Wallace-Hussain, Amemiya/WK, Nerlove, 1D Profile MLE)
- *  - fitBetweenEffects     : Between Effects (Entity or Time Means)
- *  - fitFirstDifferences   : Gap-Aware First Differences (with optional drift)
- *  - fitCreMundlak         : Correlated Random Effects (Mundlak-Allison Hybrid + Robust Mundlak Test)
+ *  - fitPooledOls            : Pooled OLS (Common Effect Model / CEM)
+ *  - fitFixedEffects         : Within Fixed Effects (1-Way Entity, 1-Way Time, 2-Way Exact)
+ *  - fitRandomEffects        : GLS Random Effects (Swamy-Arora, Wallace-Hussain, Amemiya/WK, Nerlove, 1D Profile MLE)
+ *  - fitBetweenEffects       : Between Effects (Entity or Time Means)
+ *  - fitFirstDifferences     : Gap-Aware First Differences (with optional drift)
+ *  - fitCreMundlak           : Correlated Random Effects (Mundlak-Allison Hybrid + Robust Mundlak Test)
  *  - fitPanelComparisonSuite : Side-by-Side CEM / FEM / REM Suite
  */
 
@@ -36,9 +36,6 @@ import { chiSquarePValue } from "../../core/math/distributions.js";
  * 1. SHARED PANEL METRICS, R-SQUARED DECOMPOSITION & PARAMETER BUILDERS
  * ========================================================================== */
 
-/**
- * Weighted or unweighted squared Pearson correlation between two vectors.
- */
 function squaredCorr(a, b, weights = null) {
   const n = a.length;
   if (n < 2) return NaN;
@@ -71,14 +68,6 @@ function squaredCorr(a, b, weights = null) {
   return Math.max(0, Math.min(1, r * r));
 }
 
-/**
- * Computes R^2 Within, Between, and Overall (STATA `xtreg` / `linearmodels` parity).
- * @param {Float64Array} y - raw N dependent vector
- * @param {Float64Array} xBeta - linear predictor X_kept * beta_slopes (without FE/intercept shift)
- * @param {object} panel
- * @param {string} [effect="individual"]
- * @param {Float64Array|null} [weights=null]
- */
 export function computePanelR2Decomposition(
   y,
   xBeta,
@@ -115,10 +104,6 @@ export function computePanelR2Decomposition(
   return { r2Within, r2Between, r2Overall };
 }
 
-/**
- * Computes Gaussian log-likelihood, AIC, and BIC.
- * Uses standard R/SPSS/EViews parameter count k_ic = nMeanParams + 1 (includes sigma^2).
- */
 export function computeGaussianInfoCriteria(rss, N, nMeanParams) {
   if (!(rss > 0) || !(N > 0)) {
     return { logLik: NaN, aic: NaN, bic: NaN, nParamsIC: nMeanParams + 1 };
@@ -131,9 +116,6 @@ export function computeGaussianInfoCriteria(rss, N, nMeanParams) {
   return { logLik, aic, bic, nParamsIC: kIC };
 }
 
-/**
- * Computes weighted or unweighted standard deviation of a vector.
- */
 function vectorSD(arr, weights = null) {
   const n = arr.length;
   if (n < 2) return 0;
@@ -154,9 +136,6 @@ function vectorSD(arr, weights = null) {
   return Math.sqrt(ss / Math.max(1, sumW - 1));
 }
 
-/**
- * Extracts only the kept columns of an N x P matrix into a compact N x r matrix.
- */
 function sliceColumns(X, keptCols) {
   const N = X.length;
   const r = keptCols.length;
@@ -170,9 +149,6 @@ function sliceColumns(X, keptCols) {
   return out;
 }
 
-/**
- * Computes X_kept * beta_slopes on raw panel.X for given kept original column indices.
- */
 function computeLinearPredictorRaw(X, slopeOrigIndices, slopeBeta) {
   const N = X.length;
   const r = slopeOrigIndices.length;
@@ -186,9 +162,6 @@ function computeLinearPredictorRaw(X, slopeOrigIndices, slopeBeta) {
   return xb;
 }
 
-/**
- * Computes Type III joint Wald tests per model term (factors, interactions, covariates).
- */
 export function computePanelTypeIIITests(
   beta,
   cov,
@@ -240,9 +213,6 @@ export function computePanelTypeIIITests(
   return rows;
 }
 
-/**
- * Builds standardized APA parameter rows, appending omitted collinear variables transparently.
- */
 function buildParameterList(
   allColMeta,
   keptColIndices,
@@ -302,9 +272,6 @@ function buildParameterList(
   return rows;
 }
 
-/**
- * Helper: trace(A * B) for symmetric r x r matrices.
- */
 function traceProduct(A, B) {
   const r = A.length;
   let tr = 0;
@@ -316,9 +283,6 @@ function traceProduct(A, B) {
   return tr;
 }
 
-/**
- * Helper: matrix multiplication A * B for r x r matrices.
- */
 function matMulSquare(A, B) {
   const r = A.length;
   const C = Array.from({ length: r }, () => new Float64Array(r));
@@ -335,9 +299,6 @@ function matMulSquare(A, B) {
   return C;
 }
 
-/**
- * Computes weighted cross-product X' diag(w) X for N x r matrix X.
- */
 function crossProdWeighted(X, weights = null) {
   const N = X.length;
   const r = N > 0 ? X[0].length : 0;
@@ -391,7 +352,11 @@ export function fitPooledOls(panel, options = {}) {
   }
 
   const computeHat = vceType === "hc2" || vceType === "hc3";
-  const qr = qrSolveRankRevealing(XDesign, y, weights, { relTol: 1e-7, computeHat });
+  const qr = qrSolveRankRevealing(XDesign, y, weights, {
+    relTol: 1e-7,
+    computeHat,
+    lockFirstCol: includeIntercept
+  });
   const r = qr.rank;
   const dfResid = Math.max(1, N - r);
 
@@ -418,7 +383,6 @@ export function fitPooledOls(panel, options = {}) {
     ciLevel
   });
 
-  // Identify slope indices in kept vector
   const keptMeta = qr.keptCols.map((c) => allMeta[c]);
   const slopeParamIdx = [];
   const slopeOrigCols = [];
@@ -431,7 +395,6 @@ export function fitPooledOls(panel, options = {}) {
     }
   }
 
-  // Standardized betas
   const sdY = vectorSD(y, weights);
   const stdBetas = new Float64Array(r).fill(NaN);
   for (let p = 0; p < r; p++) {
@@ -441,7 +404,6 @@ export function fitPooledOls(panel, options = {}) {
     }
   }
 
-  // Fit statistics & R^2 decomposition
   let sumW = 0;
   let meanY = 0;
   for (let i = 0; i < N; i++) {
@@ -523,7 +485,7 @@ export function fitPooledOls(panel, options = {}) {
  * ========================================================================== */
 
 export function fitFixedEffects(panel, options = {}) {
-  const effect = options.effect || "individual"; // "individual" | "time" | "twoways"
+  const effect = options.effect || "individual";
   const vceType = options.vceType || "conventional";
   const smallSample = options.smallSample !== undefined ? Boolean(options.smallSample) : true;
   const ciLevel = options.ciLevel !== undefined ? Number(options.ciLevel) : 95;
@@ -562,7 +524,6 @@ export function fitFixedEffects(panel, options = {}) {
   const XKeptTilde = sliceColumns(XTilde, qr.keptCols);
   const keptSlopeMeta = qr.keptCols.map((c) => allSlopeMeta[c]);
 
-  // Compute slope VCE on transformed within equations
   const vce = computePanelVce({
     X: XKeptTilde,
     residuals: qr.residuals,
@@ -579,9 +540,8 @@ export function fitFixedEffects(panel, options = {}) {
     maxLag
   });
 
-  // Grand intercept & Fixed Effects extraction (exact STATA xtreg, fe / R fixef parity)
   const xBeta = computeLinearPredictorRaw(X, qr.keptCols, qr.beta);
-  const composite = new Float64Array(N); // v_it = y_it - X_it * beta_FE
+  const composite = new Float64Array(N);
   for (let i = 0; i < N; i++) composite[i] = y[i] - xBeta[i];
 
   let sumW = 0;
@@ -603,7 +563,6 @@ export function fitFixedEffects(panel, options = {}) {
   const sigmaE2 = qr.rss / dfResid;
   const sigmaE = Math.sqrt(sigmaE2);
 
-  // Extract entity and/or time fixed effects (zero-mean deviations + levels)
   let entityEffects = null;
   let timeEffects = null;
   const absorbedByRow = new Float64Array(N);
@@ -643,7 +602,6 @@ export function fitFixedEffects(panel, options = {}) {
     });
     for (let i = 0; i < N; i++) absorbedByRow[i] = dComp.means[timeOfRow[i]] - grandIntercept;
   } else {
-    // Two-Way exact decomposition via projector
     const proj = tr.projector || createTwoWayProjector(panel, weights);
     const pRes = proj.projectVector(composite);
     grandIntercept = pRes.grandMean;
@@ -677,10 +635,6 @@ export function fitFixedEffects(panel, options = {}) {
     }
   }
 
-  // Grand intercept SE:
-  // Var(alpha_0) = xbar' * Cov(beta) * xbar + Var(mean(e_within))
-  // Under conventional VCE: Var(alpha_0) = sigma_e^2 / N + xbar' * Cov(beta) * xbar (STATA xtreg, fe exact)
-  // Under HC/Cluster/DK: exact augmented sandwich on [1, XTilde + 1*xbar'] with within residuals
   let interceptVar = 0;
   for (let a = 0; a < r; a++) {
     for (let b = 0; b < r; b++) {
@@ -699,7 +653,6 @@ export function fitFixedEffects(panel, options = {}) {
     const hcScale = vceType === "hc1" ? N / dfResid : 1;
     interceptVar += (hcScale * sumSqE) / (sumW * sumW);
   }
-  // Note: for cluster_entity on individual FE, sum_{t in i} e_it = 0 identically, so only xbar' V xbar survives (STATA parity)
 
   const interceptCovVec = new Float64Array(r);
   for (let a = 0; a < r; a++) {
@@ -708,7 +661,6 @@ export function fitFixedEffects(panel, options = {}) {
     interceptCovVec[a] = s;
   }
 
-  // Assemble full [Intercept, Slopes] beta and cov for unified reporting
   const betaWithInt = new Float64Array(r + 1);
   betaWithInt[0] = grandIntercept;
   for (let j = 0; j < r; j++) betaWithInt[j + 1] = qr.beta[j];
@@ -727,7 +679,6 @@ export function fitFixedEffects(panel, options = {}) {
     ciLevel
   });
 
-  // Standardized betas (on within-transformed scale for slopes)
   const sdYTilde = vectorSD(yTilde, weights);
   const stdBetas = new Float64Array(r + 1).fill(NaN);
   for (let j = 0; j < r; j++) {
@@ -739,7 +690,6 @@ export function fitFixedEffects(panel, options = {}) {
     }
   }
 
-  // Build allMeta with Intercept first + all slope specs
   const allMetaWithInt = [
     {
       name: "(Intercept)",
@@ -770,7 +720,6 @@ export function fitFixedEffects(panel, options = {}) {
     }
   );
 
-  // Fit statistics: R^2 Within, Between, Overall, LSDV, sigma_u, sigma_e, rho, corr(u_i, Xb)
   let tssWithin = 0;
   let tssOverall = 0;
   for (let i = 0; i < N; i++) {
@@ -780,15 +729,15 @@ export function fitFixedEffects(panel, options = {}) {
     tssOverall += wi * dy * dy;
   }
   const r2Within = tssWithin > 0 ? Math.max(0, 1 - qr.rss / tssWithin) : 0;
+  // Exact R `plm` Adjusted R-Squared Within: 1 - (1 - R2_within) * ((N - 1) / dfResid)
   const adjR2Within =
-    tssWithin > 0 ? 1 - (1 - r2Within) * (Math.max(1, N - dfAbsorbed) / dfResid) : 0;
+    tssWithin > 0 ? 1 - (1 - r2Within) * (Math.max(1, N - 1) / dfResid) : 0;
   const r2Lsdv = tssOverall > 0 ? Math.max(0, 1 - qr.rss / tssOverall) : 0;
   const adjR2Lsdv =
     tssOverall > 0 ? 1 - (1 - r2Lsdv) * (Math.max(1, N - 1) / dfResid) : 0;
 
   const r2Decomp = computePanelR2Decomposition(y, xBeta, panel, effect, weights);
 
-  // sigma_u (SD of estimated fixed effects) & rho = sigma_u^2 / (sigma_u^2 + sigma_e^2)
   const primaryEffArr =
     effect === "time"
       ? timeEffects.map((e) => e.effect)
@@ -803,11 +752,9 @@ export function fitFixedEffects(panel, options = {}) {
       ? (sigmaU * sigmaU) / (sigmaU * sigmaU + sigmaE2)
       : 0;
 
-  // corr(u_i, Xb) across N observations (STATA xtreg, fe parity)
   let corrUXb = NaN;
   const r2UXb = squaredCorr(absorbedByRow, xBeta, weights);
   if (Number.isFinite(r2UXb)) {
-    // Recover sign
     let mU = 0;
     let mX = 0;
     for (let i = 0; i < N; i++) {
@@ -825,7 +772,6 @@ export function fitFixedEffects(panel, options = {}) {
     corrUXb = (covUX < 0 ? -1 : 1) * Math.sqrt(r2UXb);
   }
 
-  // Fitted values (full LSDV fitted = grandIntercept + Xb + absorbed FE)
   const fittedFull = new Float64Array(N);
   for (let i = 0; i < N; i++) {
     fittedFull[i] = grandIntercept + xBeta[i] + absorbedByRow[i];
@@ -833,7 +779,6 @@ export function fitFixedEffects(panel, options = {}) {
 
   const ic = computeGaussianInfoCriteria(qr.rss, N, r + dfAbsorbed);
 
-  // Joint Wald/F test of all slopes
   const slopeIndicesAll = Array.from({ length: r }, (_, i) => i);
   const jointTest = computeJointWaldTest(qr.beta, vce.cov, slopeIndicesAll, {
     dfDenom: vce.dfInference,
@@ -903,8 +848,8 @@ export function fitFixedEffects(panel, options = {}) {
     typeIII,
     fitted: fittedFull,
     xBeta,
-    residuals: qr.residuals, // within idiosyncratic residuals e_it
-    rawResiduals: composite, // composite u_i + e_it + alpha_0
+    residuals: qr.residuals,
+    rawResiduals: composite,
     yTilde,
     XKeptTilde,
     warnings: [...vce.warnings]
@@ -955,12 +900,19 @@ export function fitBetweenEffects(panel, options = {}) {
       label: cs.label,
       termName: cs.termName,
       origColIdx: idx,
-      isIntercept: false
+      isIntercept: false,
+      isEntityInvariant: cs.isEntityInvariant,
+      isTimeInvariant: cs.isTimeInvariant
     }))
   ];
 
   const computeHat = vceType === "hc2" || vceType === "hc3";
-  const qr = qrSolveRankRevealing(XDesign, yBar, groupWeights, { relTol: 1e-7, computeHat });
+  // lockFirstCol ensures (Intercept) is retained and entity-invariant/constant predictors are cleanly omitted
+  const qr = qrSolveRankRevealing(XDesign, yBar, groupWeights, {
+    relTol: 1e-7,
+    computeHat,
+    lockFirstCol: true
+  });
   const r = qr.rank;
 
   if (M <= r) {
@@ -1007,7 +959,6 @@ export function fitBetweenEffects(panel, options = {}) {
     }
   }
 
-  // Standardized betas on group means
   const sdYBar = vectorSD(yBar, groupWeights);
   const stdBetas = new Float64Array(r).fill(NaN);
   for (let p = 0; p < r; p++) {
@@ -1018,7 +969,6 @@ export function fitBetweenEffects(panel, options = {}) {
     }
   }
 
-  // Between TSS & R^2
   let sumW = 0;
   let meanYB = 0;
   for (let g = 0; g < M; g++) {
@@ -1049,9 +999,18 @@ export function fitBetweenEffects(panel, options = {}) {
     useF: vce.useT
   });
 
-  const parameters = buildParameterList(allMeta, qr.keptCols, qr.beta, inf, stdBetas);
+  const parameters = buildParameterList(
+    allMeta,
+    qr.keptCols,
+    qr.beta,
+    inf,
+    stdBetas,
+    (meta) =>
+      meta.isEntityInvariant && effect === "individual"
+        ? "No between-entity variation (omitted)"
+        : "Collinear (omitted)"
+  );
 
-  // Also compute panel-level residuals for diagnostic compatibility
   const interceptVal = keptMeta[0] && keptMeta[0].isIntercept ? qr.beta[0] : 0;
   const fullFitted = new Float64Array(N);
   const fullResid = new Float64Array(N);
@@ -1114,7 +1073,7 @@ export function fitFirstDifferences(panel, options = {}) {
   const smallSample = options.smallSample !== undefined ? Boolean(options.smallSample) : true;
   const ciLevel = options.ciLevel !== undefined ? Number(options.ciLevel) : 95;
   const maxLag = options.maxLag !== undefined ? options.maxLag : null;
-  const { N, G, T, y, X, colSpecs, termSpecs } = panel;
+  const { N, y, X, colSpecs, termSpecs } = panel;
 
   const fd = transformFirstDifference(y, X, panel, { allowGaps });
   const { yDiff, XDiff, nDiff, obsIndices, entityOfDiff, timeOfDiff, nDroppedGaps } = fd;
@@ -1128,7 +1087,6 @@ export function fitFirstDifferences(panel, options = {}) {
     };
   }
 
-  // Observation weights mapped to differenced rows if dataset is weighted
   let diffWeights = null;
   if (panel.normWeights) {
     diffWeights = new Float64Array(nDiff);
@@ -1165,7 +1123,11 @@ export function fitFirstDifferences(panel, options = {}) {
   }
 
   const computeHat = vceType === "hc2" || vceType === "hc3";
-  const qr = qrSolveRankRevealing(XDesign, yDiff, diffWeights, { relTol: 1e-7, computeHat });
+  const qr = qrSolveRankRevealing(XDesign, yDiff, diffWeights, {
+    relTol: 1e-7,
+    computeHat,
+    lockFirstCol: includeIntercept
+  });
   const r = qr.rank;
   if (r === 0 || nDiff <= r) {
     return {
@@ -1214,7 +1176,6 @@ export function fitFirstDifferences(panel, options = {}) {
     }
   }
 
-  // Standardized betas on differenced scale
   const sdYDiff = vectorSD(yDiff, diffWeights);
   const stdBetas = new Float64Array(r).fill(NaN);
   for (let p = 0; p < r; p++) {
@@ -1324,13 +1285,19 @@ export function fitFirstDifferences(panel, options = {}) {
 /**
  * Estimates one-way variance components (sigma_e^2, sigma_group^2) via Swamy-Arora,
  * Wallace-Hussain, Amemiya/Wansbeek-Kapteyn, or Nerlove.
- * Supports arbitrary design matrix X (needed for both standard REM and CRE/Mundlak).
+ * Accepts optional `sigmaE2Override` (used for exact Two-Way Swamy-Arora / Amemiya parity with R `plm`).
  */
-function estimateOneWayVarianceComponents(y, X, panel, effect, method) {
-  const { N, G, T, entities, times, entityOfRow, timeOfRow } = panel;
+function estimateOneWayVarianceComponents(
+  y,
+  X,
+  panel,
+  effect,
+  method,
+  sigmaE2Override = null
+) {
+  const { N, G, T, entities, times } = panel;
   const isTime = effect === "time";
   const M = isTime ? T : G;
-  const groupOfRow = isTime ? timeOfRow : entityOfRow;
   const groupSizes = isTime
     ? times.map((t) => t.N_t)
     : entities.map((e) => e.T_i);
@@ -1342,11 +1309,16 @@ function estimateOneWayVarianceComponents(y, X, panel, effect, method) {
   const wQr = qrSolveRankRevealing(wTr.XTilde, wTr.yTilde, null, { relTol: 1e-7 });
   const kWithin = wQr.rank;
   const dfWithin = Math.max(1, N - M - kWithin);
-  const sigmaE2Within = wQr.rss / dfWithin;
+  const sigmaE2Within =
+    sigmaE2Override !== null && Number.isFinite(sigmaE2Override)
+      ? sigmaE2Override
+      : wQr.rss / dfWithin;
 
   if (method === "nerlove") {
-    // Nerlove (1971): sigma_e^2 = RSS_w / N, sigma_u^2 = sample variance of FE intercepts
-    const sigmaE2 = wQr.rss / N;
+    const sigmaE2 =
+      sigmaE2Override !== null && Number.isFinite(sigmaE2Override)
+        ? sigmaE2Override
+        : wQr.rss / N;
     const comp = new Float64Array(N);
     for (let i = 0; i < N; i++) {
       let xb = 0;
@@ -1358,13 +1330,17 @@ function estimateOneWayVarianceComponents(y, X, panel, effect, method) {
       : demeanByEntity(comp, panel, null).means;
     const sdG = vectorSD(gMeans, null);
     const sigmaU2 = sdG * sdG;
-    return { sigmaE2: Math.max(1e-18, sigmaE2), sigmaU2: Math.max(0, sigmaU2), methodUsed: "nerlove", warnings };
+    return {
+      sigmaE2: Math.max(1e-18, sigmaE2),
+      sigmaU2: Math.max(0, sigmaU2),
+      methodUsed: "nerlove",
+      warnings
+    };
   }
 
   if (method === "walhus") {
-    // Exact Wallace-Hussain (1969) / Baltagi-Chang (1994) on Pooled OLS residuals
     const XInt = prependIntercept(X);
-    const ols = qrSolveRankRevealing(XInt, y, null, { relTol: 1e-7 });
+    const ols = qrSolveRankRevealing(XInt, y, null, { relTol: 1e-7, lockFirstCol: true });
     const eOls = ols.residuals;
     const XKept = sliceColumns(XInt, ols.keptCols);
     const p = ols.rank;
@@ -1377,8 +1353,6 @@ function estimateOneWayVarianceComponents(y, X, panel, effect, method) {
     let qB = 0;
     for (let g = 0; g < M; g++) qB += groupSizes[g] * eDem.means[g] * eDem.means[g];
 
-    // Exact trace expectations:
-    // X' Q X, X' P X, X' Z Z' X
     const xDem = isTime
       ? demeanByTime(XKept, panel, null)
       : demeanByEntity(XKept, panel, null);
@@ -1415,21 +1389,25 @@ function estimateOneWayVarianceComponents(y, X, panel, effect, method) {
     const trBQBZZ = traceProduct(B_XtQX, B_XtZZX);
     const trBPBZZ = traceProduct(B_XtPX, B_XtZZX);
 
-    // 2x2 system:
-    // a11 * sigma_e^2 + a12 * sigma_u^2 = qW
-    // a21 * sigma_e^2 + a22 * sigma_u^2 = qB
     const a11 = Math.max(1e-8, N - M - trBQ);
     const a12 = Math.max(0, trBQBZZ);
     const a21 = Math.max(1e-8, M - trBP);
     const a22 = Math.max(1e-8, N - 2 * trBZZ + trBPBZZ);
 
-    const det = a11 * a22 - a12 * a21;
     let sigmaE2 = sigmaE2Within;
     let sigmaU2 = 0;
-    if (Math.abs(det) > 1e-12) {
-      sigmaE2 = (a22 * qW - a12 * qB) / det;
-      sigmaU2 = (-a21 * qW + a11 * qB) / det;
+
+    if (sigmaE2Override !== null && Number.isFinite(sigmaE2Override)) {
+      sigmaE2 = sigmaE2Override;
+      sigmaU2 = (qB - a21 * sigmaE2) / a22;
+    } else {
+      const det = a11 * a22 - a12 * a21;
+      if (Math.abs(det) > 1e-12) {
+        sigmaE2 = (a22 * qW - a12 * qB) / det;
+        sigmaU2 = (-a21 * qW + a11 * qB) / det;
+      }
     }
+
     if (!(sigmaE2 > 0)) {
       sigmaE2 = sigmaE2Within;
       warnings.push("Wallace-Hussain idiosyncratic variance was non-positive; Within MSE was substituted.");
@@ -1442,7 +1420,6 @@ function estimateOneWayVarianceComponents(y, X, panel, effect, method) {
   }
 
   if (method === "amemiya") {
-    // Exact Amemiya (1971) / Wansbeek-Kapteyn (1989) unbiased unbalanced formula
     const comp = new Float64Array(N);
     for (let i = 0; i < N; i++) {
       let xb = 0;
@@ -1465,7 +1442,6 @@ function estimateOneWayVarianceComponents(y, X, panel, effect, method) {
       sumT2 += Tg * Tg;
     }
 
-    // Compute tr((X_tilde' X_tilde)^-1 * (X' P_0 X)) on kept within columns
     let trTerm = 0;
     if (kWithin > 0) {
       const XKeptRaw = sliceColumns(X, wQr.keptCols);
@@ -1505,24 +1481,21 @@ function estimateOneWayVarianceComponents(y, X, panel, effect, method) {
   }
 
   // Default: Swamy-Arora (1972) / Baltagi-Chang (1994) exact unbalanced trace formula
-  // Matches STATA `xtreg, re sa`, R `plm(..., random.method="swar")`, and SAS `RANONE`
   const bt = transformBetween(y, X, panel, effect, null);
   const XBInt = prependIntercept(bt.XBar);
   const wB = Float64Array.from(groupSizes);
-  const bQr = qrSolveRankRevealing(XBInt, bt.yBar, wB, { relTol: 1e-7 });
+  const bQr = qrSolveRankRevealing(XBInt, bt.yBar, wB, { relTol: 1e-7, lockFirstCol: true });
   const dfBetween = M - bQr.rank;
 
   if (dfBetween <= 0) {
     warnings.push(
       `Swamy-Arora requires more groups (M = ${M}) than Between parameters (${bQr.rank}); switched to Amemiya estimator.`
     );
-    const fb = estimateOneWayVarianceComponents(y, X, panel, effect, "amemiya");
+    const fb = estimateOneWayVarianceComponents(y, X, panel, effect, "amemiya", sigmaE2Override);
     return { ...fb, warnings: [...warnings, ...fb.warnings] };
   }
 
-  // Compute tr((XB' WB XB)^-1 * (XB' WB^2 XB))
   const XBKept = sliceColumns(XBInt, bQr.keptCols);
-  const pB = bQr.rank;
   const wB2 = new Float64Array(M);
   for (let g = 0; g < M; g++) wB2[g] = groupSizes[g] * groupSizes[g];
   const XBW2X = crossProdWeighted(XBKept, wB2);
@@ -1543,10 +1516,6 @@ function estimateOneWayVarianceComponents(y, X, panel, effect, method) {
   };
 }
 
-/**
- * Exact 1D Concentrated (Profile) Gaussian MLE for One-Way Random Effects
- * (matches STATA `xtreg, mle` & SPSS/JASP Linear Mixed Models ML).
- */
 function estimateOneWayRandomEffectsMLE(y, XInt, panel, effect) {
   const { N, G, T, entities, times } = panel;
   const isTime = effect === "time";
@@ -1557,7 +1526,7 @@ function estimateOneWayRandomEffectsMLE(y, XInt, panel, effect) {
 
   function evalProfileLL(rho) {
     const safeRho = Math.max(0, Math.min(0.999999, rho));
-    const gamma = safeRho / (1 - safeRho); // sigma_u^2 / sigma_e^2
+    const gamma = safeRho / (1 - safeRho);
     const thetaVec = new Float64Array(M);
     let logDet = 0;
     for (let g = 0; g < M; g++) {
@@ -1573,7 +1542,10 @@ function estimateOneWayRandomEffectsMLE(y, XInt, panel, effect) {
       thetaGlobal: 0
     });
 
-    const qr = qrSolveRankRevealing(qd.XStar, qd.yStar, null, { relTol: 1e-7 });
+    const qr = qrSolveRankRevealing(qd.XStar, qd.yStar, null, {
+      relTol: 1e-7,
+      lockFirstCol: true
+    });
     const sigmaE2 = Math.max(1e-24, qr.rss / N);
     const ll = -0.5 * N * (Math.log(2 * Math.PI) + 1 + Math.log(sigmaE2)) - 0.5 * logDet;
     return {
@@ -1588,29 +1560,23 @@ function estimateOneWayRandomEffectsMLE(y, XInt, panel, effect) {
     };
   }
 
-  // Evaluate Pooled OLS boundary (rho = 0)
   const boundary = evalProfileLL(0);
 
-  // Coarse grid scan over rho in [0, 0.995] to avoid local optima
   const gridPoints = [
     0, 0.005, 0.02, 0.05, 0.1, 0.18, 0.28, 0.4, 0.52, 0.64,
     0.75, 0.84, 0.91, 0.95, 0.975, 0.99, 0.996
   ];
   let bestIdx = 0;
   let bestRes = boundary;
-  const gridLL = new Array(gridPoints.length);
-  gridLL[0] = boundary.ll;
 
   for (let i = 1; i < gridPoints.length; i++) {
     const res = evalProfileLL(gridPoints[i]);
-    gridLL[i] = res.ll;
     if (res.ll > bestRes.ll) {
       bestRes = res;
       bestIdx = i;
     }
   }
 
-  // Golden-section refinement around best grid point
   let lo = bestIdx > 0 ? gridPoints[bestIdx - 1] : 0;
   let hi = bestIdx < gridPoints.length - 1 ? gridPoints[bestIdx + 1] : 0.9999;
   const phi = (Math.sqrt(5) - 1) / 2;
@@ -1640,7 +1606,6 @@ function estimateOneWayRandomEffectsMLE(y, XInt, panel, effect) {
   let opt = fc.ll >= fd.ll ? fc : fd;
   if (boundary.ll >= opt.ll) opt = boundary;
 
-  // Boundary LR test H0: sigma_u = 0 (mixture 0.5 chi2(0) + 0.5 chi2(1) — STATA chibar2(01))
   const lrStat = Math.max(0, 2 * (opt.ll - boundary.ll));
   const lrPValue = lrStat > 1e-12 ? 0.5 * chiSquarePValue(lrStat, 1) : 1.0;
 
@@ -1663,8 +1628,8 @@ function estimateOneWayRandomEffectsMLE(y, XInt, panel, effect) {
  * ========================================================================== */
 
 export function fitRandomEffects(panel, options = {}) {
-  const effect = options.effect || "individual"; // "individual" | "time" | "twoways"
-  const remMethod = options.remMethod || "swar"; // "swar" | "walhus" | "amemiya" | "nerlove" | "mle"
+  const effect = options.effect || "individual";
+  const remMethod = options.remMethod || "swar";
   const vceType = options.vceType || "conventional";
   const smallSample = options.smallSample !== undefined ? Boolean(options.smallSample) : false;
   const ciLevel = options.ciLevel !== undefined ? Number(options.ciLevel) : 95;
@@ -1754,7 +1719,7 @@ export function fitRandomEffects(panel, options = {}) {
     };
     thetaSummary = { min: thMin, median: thMed, max: thMax };
   } else {
-    // Two-Way Random Effects (Fuller-Battese quasi-demeaning)
+    // Two-Way Random Effects (Exact Two-Way sigma_e^2 parity with R `plm`)
     let effMethod = remMethod;
     if (remMethod === "mle") {
       warnings.push(
@@ -1768,22 +1733,31 @@ export function fitRandomEffects(panel, options = {}) {
       );
     }
 
-    // Two-way idiosyncratic variance from Two-Way Within FE
-    const twTr = transformWithin(y, X, panel, "twoways", null);
-    const twQr = qrSolveRankRevealing(twTr.XTilde, twTr.yTilde, null, { relTol: 1e-7 });
-    const dfTw = Math.max(1, N - twTr.dfAbsorbed - twQr.rank);
-    const sigmaE2Tw = Math.max(1e-18, twQr.rss / dfTw);
+    let sigmaE2Tw;
+    if (effMethod === "walhus") {
+      // Exact Two-Way Wallace-Hussain idiosyncratic variance from Two-Way projected Pooled OLS residuals
+      const olsTw = qrSolveRankRevealing(XInt, y, null, { relTol: 1e-7, lockFirstCol: true });
+      const proj = createTwoWayProjector(panel, null);
+      const eTw = proj.projectVector(olsTw.residuals).residual;
+      let qTw = 0;
+      for (let i = 0; i < N; i++) qTw += eTw[i] * eTw[i];
+      sigmaE2Tw = Math.max(1e-18, qTw / Math.max(1, N - proj.dfAbsorbed));
+    } else {
+      const twTr = transformWithin(y, X, panel, "twoways", null);
+      const twQr = qrSolveRankRevealing(twTr.XTilde, twTr.yTilde, null, { relTol: 1e-7 });
+      const dfTw = Math.max(1, N - twTr.dfAbsorbed - twQr.rank);
+      sigmaE2Tw = Math.max(1e-18, effMethod === "nerlove" ? twQr.rss / N : twQr.rss / dfTw);
+    }
 
-    // Individual & Time components
-    const vcE = estimateOneWayVarianceComponents(y, X, panel, "individual", effMethod);
-    const vcT = estimateOneWayVarianceComponents(y, X, panel, "time", effMethod);
-    sigmaE2 = effMethod === "nerlove" ? twQr.rss / N : sigmaE2Tw;
+    // Pass exact Two-Way sigmaE2Tw into both Entity and Time component estimators
+    const vcE = estimateOneWayVarianceComponents(y, X, panel, "individual", effMethod, sigmaE2Tw);
+    const vcT = estimateOneWayVarianceComponents(y, X, panel, "time", effMethod, sigmaE2Tw);
+    sigmaE2 = sigmaE2Tw;
     sigmaU2 = Math.max(0, vcE.sigmaU2);
     sigmaTime2 = Math.max(0, vcT.sigmaU2);
     methodUsed = effMethod;
     warnings.push(...vcE.warnings, ...vcT.warnings);
 
-    // Fuller-Battese two-way theta vectors
     const thetaE = new Float64Array(G);
     for (let g = 0; g < G; g++) {
       const Tg = entities[g].T_i;
@@ -1819,19 +1793,34 @@ export function fitRandomEffects(panel, options = {}) {
       entityMax: Math.max(...thetaE),
       timeMin: Math.min(...thetaT),
       timeMax: Math.max(...thetaT),
+      globalMin: Math.min(...thetaG),
+      globalMax: Math.max(...thetaG),
       min: thMin,
       median: 0.5 * (thMin + thMax),
       max: thMax
     };
   }
 
-  // Quasi-demeaned GLS regression
   const { yStar, XStar } = transformQuasiDemean(y, XInt, panel, thetaCfg);
   const computeHat = vceType === "hc2" || vceType === "hc3";
-  const qr = qrSolveRankRevealing(XStar, yStar, null, { relTol: 1e-7, computeHat });
+  const qr = qrSolveRankRevealing(XStar, yStar, null, {
+    relTol: 1e-7,
+    computeHat,
+    lockFirstCol: true
+  });
   const r = qr.rank;
   const dfResid = Math.max(1, N - r);
   const XKeptStar = sliceColumns(XStar, qr.keptCols);
+
+  // STATA `xtreg, re sa` & R `plm` parity:
+  // GLS conventional VCE uses rss / dfResid (even when z-distribution is used);
+  // Profile MLE conventional VCE uses rss / N (Gaussian ML information matrix).
+  const convSigma2 =
+    vceType === "conventional"
+      ? methodUsed === "mle"
+        ? qr.rss / N
+        : qr.rss / dfResid
+      : null;
 
   const vce = computePanelVce({
     X: XKeptStar,
@@ -1847,7 +1836,7 @@ export function fitRandomEffects(panel, options = {}) {
     absorbedEffect: "none",
     hasIntercept: true,
     maxLag,
-    sigma2Override: methodUsed === "mle" && vceType === "conventional" ? qr.rss / N : null
+    sigma2Override: convSigma2
   });
 
   const inf = computeCoefficientInference(qr.beta, vce.cov, {
@@ -1868,7 +1857,6 @@ export function fitRandomEffects(panel, options = {}) {
     }
   }
 
-  // Standardized betas (on overall raw scale)
   const sdY = vectorSD(y, null);
   const stdBetas = new Float64Array(r).fill(NaN);
   for (let p = 0; p < r; p++) {
@@ -1877,7 +1865,6 @@ export function fitRandomEffects(panel, options = {}) {
     }
   }
 
-  // Raw-level linear predictor, composite residuals, and R^2 decomposition
   const interceptVal = keptMeta[0] && keptMeta[0].isIntercept ? qr.beta[0] : 0;
   const xBeta = computeLinearPredictorRaw(X, slopeOrigCols, slopeBetas);
   const fittedRaw = new Float64Array(N);
@@ -1887,7 +1874,6 @@ export function fitRandomEffects(panel, options = {}) {
     rawResiduals[i] = y[i] - fittedRaw[i];
   }
 
-  // GLS R^2 on quasi-demeaned equation (R `plm` parity)
   let meanYS = 0;
   for (let i = 0; i < N; i++) meanYS += yStar[i];
   meanYS /= N;
@@ -1906,10 +1892,9 @@ export function fitRandomEffects(panel, options = {}) {
   const rhoTime = totalVar > 0 ? sigmaTime2 / totalVar : 0;
   const rhoIdios = totalVar > 0 ? sigmaE2 / totalVar : 1;
 
-  // Information Criteria
   let ic;
   if (mleInfo) {
-    const kIC = r + 2; // mean params + sigma_e + sigma_u
+    const kIC = r + 2;
     ic = {
       logLik: mleInfo.logLik,
       aic: -2 * mleInfo.logLik + 2 * kIC,
@@ -1992,8 +1977,8 @@ export function fitRandomEffects(panel, options = {}) {
     fitted: fittedRaw,
     fittedStar: qr.fitted,
     xBeta,
-    residuals: qr.residuals, // quasi-demeaned GLS residuals
-    rawResiduals,            // level composite residuals y - (alpha + Xb)
+    residuals: qr.residuals,
+    rawResiduals,
     warnings: [...warnings, ...vce.warnings]
   };
 }
@@ -2012,7 +1997,6 @@ export function fitCreMundlak(panel, options = {}) {
   const { N, G, T, y, X, colSpecs, termSpecs, entityOfRow, entities } = panel;
   const warnings = [];
 
-  // Identify time-varying columns to augment with entity means
   const tvIndices = [];
   for (let j = 0; j < colSpecs.length; j++) {
     if (!colSpecs[j].isTimeInvariant && !colSpecs[j].isConstant) {
@@ -2033,7 +2017,6 @@ export function fitCreMundlak(panel, options = {}) {
   const K = colSpecs.length;
   const KCre = K + tvIndices.length;
 
-  // Augmented matrix X_cre = [X, Xbar_tv]
   const XCre = new Array(N);
   for (let i = 0; i < N; i++) {
     const g = entityOfRow[i];
@@ -2072,7 +2055,6 @@ export function fitCreMundlak(panel, options = {}) {
     }))
   ];
 
-  // Variance components on augmented design
   const vc = estimateOneWayVarianceComponents(y, XCre, panel, "individual", remMethod);
   const sigmaE2 = vc.sigmaE2;
   const sigmaU2 = vc.sigmaU2;
@@ -2100,7 +2082,11 @@ export function fitCreMundlak(panel, options = {}) {
   });
 
   const computeHat = vceType === "hc2" || vceType === "hc3";
-  const qr = qrSolveRankRevealing(XStar, yStar, null, { relTol: 1e-7, computeHat });
+  const qr = qrSolveRankRevealing(XStar, yStar, null, {
+    relTol: 1e-7,
+    computeHat,
+    lockFirstCol: true
+  });
   const r = qr.rank;
   const dfResid = Math.max(1, N - r);
   const XKeptStar = sliceColumns(XStar, qr.keptCols);
@@ -2118,7 +2104,8 @@ export function fitCreMundlak(panel, options = {}) {
     smallSample,
     absorbedEffect: "none",
     hasIntercept: true,
-    maxLag
+    maxLag,
+    sigma2Override: vceType === "conventional" ? qr.rss / dfResid : null
   });
 
   const inf = computeCoefficientInference(qr.beta, vce.cov, {
@@ -2135,7 +2122,6 @@ export function fitCreMundlak(panel, options = {}) {
     if (keptMeta[p].isMundlakMean) mundlakParamIdx.push(p);
   }
 
-  // Mundlak Joint Wald test H0: all entity-mean coefficients = 0 (Robust Hausman equivalent)
   const mundlakTest = computeJointWaldTest(qr.beta, vce.cov, mundlakParamIdx, {
     dfDenom: vce.dfInference,
     useF: vce.useT
@@ -2151,7 +2137,6 @@ export function fitCreMundlak(panel, options = {}) {
     useF: vce.useT
   });
 
-  // Fitted values & R^2
   const fittedRaw = new Float64Array(N);
   const xBeta = new Float64Array(N);
   const rawResiduals = new Float64Array(N);
@@ -2246,10 +2231,6 @@ export function fitCreMundlak(panel, options = {}) {
  * 9. SIDE-BY-SIDE COMPARISON SUITE (CEM vs FEM vs REM)
  * ========================================================================== */
 
-/**
- * Fits Pooled OLS (CEM), Fixed Effects (FEM), and Random Effects (REM) side-by-side
- * for clean APA comparative reporting and multi-model Forest Plots.
- */
 export function fitPanelComparisonSuite(panel, options = {}) {
   const effect = options.effect || "individual";
   const remMethod = options.remMethod || "swar";
@@ -2283,7 +2264,6 @@ export function fitPanelComparisonSuite(panel, options = {}) {
     maxLag
   });
 
-  // Align rows across all 3 models by parameter label
   const paramNames = ["(Intercept)", ...panel.colSpecs.map((c) => c.label)];
   const mapByLabel = (model) => {
     const m = new Map();
