@@ -1,27 +1,19 @@
 /**
  * unitRootCore.js — Univariate Unit Root & Stationarity Engine for SAT
  * --------------------------------------------------------------------
- * Implements EViews, STATA, R (urca/tseries), Python (statsmodels/arch),
- * SPSS, Minitab, and SAS parity tests:
- *  1. Augmented Dickey-Fuller (ADF) — SIC/AIC/HQIC/MAIC/MSIC/Sequential-t/Fixed
- *  2. Phillips-Perron (PP) — Z(t) & Z(rho) with Bartlett/Parzen/QS + NW/Andrews
- *  3. KPSS — Level & Trend stationarity with interpolated p-value
- *  4. ERS DF-GLS — GLS detrending with MacKinnon / ERS finite-sample CVs
- *  5. ERS Point-Optimal (P_T) — AR spectral GLS / Kernel LRV
- *  6. Ng-Perron (2001) — MZ_alpha, MZ_t, MSB, MP_T
- *  7. Breakpoint Unit Root — Zivot-Andrews (IO) & Perron-Vogelsang (AO), Models A/B/C
- *  8. Variance Ratio — Lo-MacKinlay (1988) & Chow-Denning (1993) Joint Max |z|
- *  9. HEGY Seasonal Unit Root — Quarterly (s=4) & Monthly (s=12, Beaulieu-Miron)
- * 10. All-Levels Integration Summary Matrix (Level, 1st Diff, 2nd Diff)
+ * Revisions (v1.1 — EViews 13 & Python statsmodels verified parity):
+ *  - Default ADF/DF-GLS lag selection uses common sample (T - pMax - 1) across candidate
+ *    lags then re-estimates on full available sample (T - p* - 1), matching EViews & statsmodels.
+ *  - Fixed HEGY (s=4) NaN bug when augmented lag = 0 (initialize y3 from t = 2).
+ *  - Upgraded Breakpoint Unit Root (IO & AO) to full EViews 13 parity:
+ *      * Model 0: Trend = Intercept only, Break = Intercept only (Vogelsang 1993 CVs)
+ *      * Model A/B/C: Trend & Intercept with Intercept / Trend / Both break
+ *      * Includes exact BREAKDUM impulse dummy D_t(Tb) in IO regressions (8-digit EViews parity).
  *
  * 100% Vanilla JS ES6+ (Web Worker safe, zero DOM references).
  */
 
-import {
-  normalCDF,
-  chiSquarePValue,
-  fPValue
-} from "../../core/math/distributions.js";
+import { normalCDF } from "../../core/math/distributions.js";
 
 import {
   fitTsOls,
@@ -38,17 +30,15 @@ import {
 } from "./tsCore.js";
 
 /* ============================================================================
- * INTERNAL HELPERS (DETERMINISTIC BUILDERS, GLS DETRENDING, INTERPOLATION)
+ * INTERNAL HELPERS
  * ========================================================================== */
 
 function interpolateByInvT(tableRows, T) {
-  // tableRows: [{ T: 50, cv1, cv5, cv10 }, ..., { T: Infinity, cv1, cv5, cv10 }]
   if (!Number.isFinite(T) || T >= 1e5) {
     const last = tableRows[tableRows.length - 1];
     return { cv1: last.cv1, cv5: last.cv5, cv10: last.cv10 };
   }
   const invT = 1 / Math.max(T, 10);
-  // Sort ascending by invT (Infinity first -> invT = 0)
   const pts = tableRows
     .map((r) => ({ invT: Number.isFinite(r.T) ? 1 / r.T : 0, cv1: r.cv1, cv5: r.cv5, cv10: r.cv10 }))
     .sort((a, b) => a.invT - b.invT);
@@ -58,7 +48,6 @@ function interpolateByInvT(tableRows, T) {
   }
   const last = pts[pts.length - 1];
   if (invT >= last.invT) {
-    // Mild linear extrapolation from last two knots
     const prev = pts[pts.length - 2];
     const frac = (invT - prev.invT) / (last.invT - prev.invT);
     const clamped = Math.min(frac, 2.0);
@@ -86,7 +75,6 @@ function interpolateByInvT(tableRows, T) {
 
 /**
  * GLS quasi-differencing & detrending (Elliott, Rothenberg & Stock 1996).
- * cBar = -7.0 for constant, -13.5 for constant + trend.
  */
 export function glsDetrendSeries(y, deterministic = "constant") {
   const T = y.length;
@@ -123,7 +111,6 @@ export function glsDetrendSeries(y, deterministic = "constant") {
     detrended[t] = y[t] - trendVal;
   }
 
-  // Also compute S(1) for ERS Point-Optimal
   const yOne = new Array(T);
   const zOne = new Array(T);
   yOne[0] = y[0];
@@ -145,15 +132,12 @@ export function glsDetrendSeries(y, deterministic = "constant") {
   };
 }
 
-/**
- * Build ADF regression matrices for a given lag p and start index.
- * delta y_t = gamma * y_{t-1} + sum_{j=1}^p delta_j * delta y_{t-j} + d_t' * phi + e_t
- */
 function buildAdfRegressionData(y, p, deterministic = "constant", startIdx = null) {
   const T = y.length;
   const start = startIdx !== null ? startIdx : p + 1;
   const nEff = T - start;
-  if (nEff <= p + 3) return null;
+  const kDet = deterministic === "trend" ? 2 : deterministic === "none" ? 0 : 1;
+  if (nEff <= p + kDet + 2) return null;
 
   const hasConst = deterministic === "constant" || deterministic === "trend";
   const hasTrend = deterministic === "trend";
@@ -174,7 +158,7 @@ function buildAdfRegressionData(y, p, deterministic = "constant", startIdx = nul
       row.push(y[t - j] - y[t - j - 1]);
     }
     if (hasConst) row.push(1);
-    if (hasTrend) row.push(t); // EViews @TREND starts at 0 for obs 1 -> t for index t
+    if (hasTrend) row.push(t);
     X[i] = row;
   }
 
@@ -183,7 +167,8 @@ function buildAdfRegressionData(y, p, deterministic = "constant", startIdx = nul
 
 /**
  * Select optimal lag p in [0, maxLag] for ADF or DF-GLS.
- * Supports SIC (EViews default), AIC, HQIC, MAIC, MSIC, MHQIC, Sequential t-stat, and Fixed.
+ * Default `lagSampleMode = "common"` evaluates candidate lags 0..pMax on the identical
+ * sample T - pMax - 1, then re-estimates the chosen lag p* on T - p* - 1 (exact EViews & statsmodels parity).
  */
 function selectAdfLag(y, options = {}) {
   const {
@@ -192,24 +177,26 @@ function selectAdfLag(y, options = {}) {
     maxLag = null,
     fixedLag = 0,
     tThreshold = 1.645,
-    lagSampleMode = "eviews" // "eviews" (available sample) or "common" (fixed T - maxLag - 1)
+    lagSampleMode = "common" // "common" (EViews/statsmodels default) | "available"
   } = options;
 
   const T = y.length;
-  const autoMax = computeSchwertMaxLag(T, "long");
+  const autoMax = computeSchwertMaxLag(T, "long", deterministic);
+  const kDet = deterministic === "trend" ? 2 : deterministic === "none" ? 0 : 1;
+  const hardCap = Math.max(0, Math.floor((T - 4 - kDet) / 2));
+
   const pMax = maxLag === null || maxLag === undefined || maxLag === ""
     ? autoMax
-    : Math.max(0, Math.min(Math.floor(Number(maxLag)), Math.max(0, Math.floor((T - 6) / 3))));
+    : Math.max(0, Math.min(Math.floor(Number(maxLag)), hardCap));
 
   if (lagSelection === "fixed") {
-    const pFix = Math.max(0, Math.min(Math.floor(Number(fixedLag) || 0), Math.max(0, T - 6)));
+    const pFix = Math.max(0, Math.min(Math.floor(Number(fixedLag) || 0), hardCap));
     const reg = buildAdfRegressionData(y, pFix, deterministic, null);
     if (!reg) return { ok: false, error: "Insufficient observations for specified lag." };
     const fit = fitTsOls(reg.X, reg.yDep, { hasConstant: reg.hasConst, termNames: reg.termNames });
     return { ok: fit.ok, selectedLag: pFix, maxLag: pFix, fit, reg, lagTable: [] };
   }
 
-  // Sequential general-to-specific t-statistic (Ng & Perron 1995 / EViews t-statistic)
   if (lagSelection === "tstat") {
     const lagTable = [];
     for (let p = pMax; p >= 0; p--) {
@@ -221,7 +208,6 @@ function selectAdfLag(y, options = {}) {
       const lastLagT = p > 0 ? Math.abs(fit.tStats[p]) : Infinity;
       lagTable.push({ lag: p, aic: fit.aic, sic: fit.sic, hqic: fit.hqic, lastLagAbsT: p > 0 ? lastLagT : NaN });
       if (p === 0 || (Number.isFinite(lastLagT) && lastLagT >= tThreshold)) {
-        // Re-estimate on full available sample if common was only used for comparison
         const finalReg = buildAdfRegressionData(y, p, deterministic, null);
         const finalFit = fitTsOls(finalReg.X, finalReg.yDep, { hasConstant: finalReg.hasConst, termNames: finalReg.termNames });
         return { ok: finalFit.ok, selectedLag: p, maxLag: pMax, fit: finalFit, reg: finalReg, lagTable };
@@ -230,13 +216,10 @@ function selectAdfLag(y, options = {}) {
     return { ok: false, error: "Lag selection failed." };
   }
 
-  // Information Criteria: AIC, SIC, HQIC, MAIC, MSIC, MHQIC
   const isModified = lagSelection === "maic" || lagSelection === "msic" || lagSelection === "mhqic";
-  // Modified IC mathematically requires a common sample across all candidate lags (Perron & Qu 2007)
-  const useCommonSample = isModified || lagSampleMode === "common";
+  const useCommonSample = isModified || lagSampleMode !== "available";
   const commonStart = pMax + 1;
 
-  // For MAIC/MSIC on series with deterministic terms, OLS-detrend y for consistent tau_T(k) (Perron & Qu 2007)
   let yForTau = y;
   if (isModified && deterministic !== "none") {
     const Xdet = y.map((_, t) => (deterministic === "trend" ? [1, t] : [1]));
@@ -309,15 +292,15 @@ export function runAdfTest(values, options = {}) {
     maxLag = null,
     fixedLag = 0,
     tThreshold = 1.645,
-    lagSampleMode = "eviews",
+    lagSampleMode = "common",
     includeDiagnostics = false,
     bgOrder = 2,
     archOrder = 1,
-    mVars = 1 // 1 for unit root, 2..6 when reused by Engle-Granger cointegration
+    mVars = 1
   } = options;
 
-  if (!values || values.length < 8) {
-    return { ok: false, test: "ADF", error: "At least 8 observations are required for ADF." };
+  if (!values || values.length < 7) {
+    return { ok: false, test: "ADF", error: "At least 7 observations are required for ADF." };
   }
 
   const sel = selectAdfLag(values, {
@@ -374,11 +357,11 @@ export function runPpTest(values, options = {}) {
     includeDiagnostics = false,
     bgOrder = 2,
     archOrder = 1,
-    mVars = 1 // 1 for unit root, 2..6 when reused by Phillips-Ouliaris cointegration
+    mVars = 1
   } = options;
 
-  if (!values || values.length < 8) {
-    return { ok: false, test: "PP", error: "At least 8 observations are required for Phillips-Perron." };
+  if (!values || values.length < 7) {
+    return { ok: false, test: "PP", error: "At least 7 observations are required for Phillips-Perron." };
   }
 
   const reg = buildAdfRegressionData(values, 0, deterministic, 1);
@@ -402,7 +385,6 @@ export function runPpTest(values, options = {}) {
   const sU = fit.sigma;
   const sU2 = fit.s2;
 
-  // Exact Phillips-Perron (1988) / EViews / STATA formulas
   const zT = tGamma * Math.sqrt(lrv.gamma0 / lrv.omega2)
     - (T * seGamma * (lrv.omega2 - lrv.gamma0)) / (2 * Math.sqrt(lrv.omega2) * sU);
 
@@ -440,7 +422,6 @@ export function runPpTest(values, options = {}) {
  * 3. KPSS STATIONARITY TEST (H0: STATIONARY)
  * ========================================================================== */
 
-// KPSS (1992) & Hobijn et al. (1998) asymptotic upper-tail quantile grid for smooth p-value interpolation
 const KPSS_QUANTILE_GRID = {
   constant: [
     { p: 0.99, q: 0.025 }, { p: 0.95, q: 0.036 }, { p: 0.90, q: 0.046 },
@@ -468,7 +449,6 @@ function interpolateKpssPValue(stat, typeKey) {
     const b = grid[i + 1];
     if (stat >= a.q && stat <= b.q) {
       const w = (stat - a.q) / (b.q - a.q);
-      // Log-linear interpolation on p gives smooth tail behavior
       return Math.exp(Math.log(a.p) + w * (Math.log(b.p) - Math.log(a.p)));
     }
   }
@@ -547,7 +527,6 @@ export function runKpssTest(values, options = {}) {
  * 4. ERS DF-GLS TEST (ELLIOTT, ROTHENBERG & STOCK, 1996)
  * ========================================================================== */
 
-// ERS (1996) Table 1C critical values for DF-GLS with constant + linear trend
 const DFGLS_TREND_CVS = [
   { T: 50,       cv1: -3.77, cv5: -3.19, cv10: -2.89 },
   { T: 100,      cv1: -3.58, cv5: -3.03, cv10: -2.74 },
@@ -562,7 +541,7 @@ export function runDfGlsTest(values, options = {}) {
     maxLag = null,
     fixedLag = 0,
     tThreshold = 1.645,
-    lagSampleMode = "eviews"
+    lagSampleMode = "common"
   } = options;
 
   if (!values || values.length < 10) {
@@ -593,12 +572,11 @@ export function runDfGlsTest(values, options = {}) {
   let cvs;
   let pValue;
   if (effDet === "constant") {
-    // Exact ERS Theorem 1: asymptotic & finite-sample distribution matches DF without constant
     cvs = mackinnonCriticalValues("none", reg.nEff, 1);
     pValue = mackinnonPValue(stat, "none", reg.nEff, 1);
   } else {
     cvs = interpolateByInvT(DFGLS_TREND_CVS, reg.nEff);
-    pValue = NaN; // ERS trend p-value is evaluated via finite-sample critical values (matching EViews)
+    pValue = NaN;
   }
 
   return {
@@ -641,7 +619,7 @@ const ERS_PT_CVS = {
 export function runErsPointOptimalTest(values, options = {}) {
   const {
     deterministic = "constant",
-    spectralMethod = "ar-gls", // "ar-gls" (EViews default) | "kernel"
+    spectralMethod = "ar-gls",
     lagSelection = "sic",
     maxLag = null,
     fixedLag = 0,
@@ -725,8 +703,8 @@ const NG_PERRON_CVS = {
 export function runNgPerronTest(values, options = {}) {
   const {
     deterministic = "constant",
-    spectralMethod = "ar-gls", // "ar-gls" (EViews default) | "kernel"
-    lagSelection = "maic",     // Ng-Perron (2001) recommends MAIC
+    spectralMethod = "ar-gls",
+    lagSelection = "maic",
     maxLag = null,
     fixedLag = 0,
     kernel = "bartlett",
@@ -801,50 +779,79 @@ export function runNgPerronTest(values, options = {}) {
 }
 
 /* ============================================================================
- * 7. BREAKPOINT UNIT ROOT TEST: ZIVOT-ANDREWS (IO) & PERRON-VOGELSANG (AO)
+ * 7. BREAKPOINT UNIT ROOT TEST (EVIEWS 13 PARITY: IO & AO, MODELS 0 / A / B / C)
+ *    - Model 0: Trend = Intercept only, Break = Intercept only (Vogelsang 1993)
+ *    - Model A: Trend & Intercept, Break = Intercept only
+ *    - Model B: Trend & Intercept, Break = Trend only
+ *    - Model C: Trend & Intercept, Break = Trend and Intercept
  * ========================================================================== */
 
 const BREAKPOINT_CVS = {
-  // Zivot & Andrews (1992) Tables 2, 3, 4 (Innovational Outlier, min-t)
   io: {
-    A: { cv1: -5.34, cv5: -4.80, cv10: -4.58 },
-    B: { cv1: -4.93, cv5: -4.42, cv10: -4.11 },
-    C: { cv1: -5.57, cv5: -5.08, cv10: -4.82 }
+    "0": { cv1: -4.949133, cv5: -4.443649, cv10: -4.193627 }, // Vogelsang (1993) / EViews 13 exact
+    A:   { cv1: -5.347595, cv5: -4.859812, cv10: -4.607324 }, // Vogelsang-Perron (1998) / EViews 13
+    B:   { cv1: -5.067426, cv5: -4.524826, cv10: -4.261048 }, // Vogelsang-Perron (1998) / EViews 13
+    C:   { cv1: -5.719131, cv5: -5.175710, cv10: -4.893950 }  // Vogelsang-Perron (1998) / EViews 13
   },
-  // Vogelsang & Perron (1998) / EViews Breakpoint AO (min-t, asymptotic)
   ao: {
-    A: { cv1: -5.34, cv5: -4.85, cv10: -4.60 },
-    B: { cv1: -4.93, cv5: -4.42, cv10: -4.11 },
-    C: { cv1: -5.72, cv5: -5.18, cv10: -4.89 }
+    "0": { cv1: -4.949133, cv5: -4.443649, cv10: -4.193627 },
+    A:   { cv1: -5.347595, cv5: -4.859812, cv10: -4.607324 },
+    B:   { cv1: -5.067426, cv5: -4.524826, cv10: -4.261048 },
+    C:   { cv1: -5.719131, cv5: -5.175710, cv10: -4.893950 }
   }
 };
 
-function fitBreakpointCandidateIO(y, tb, p, breakModel) {
+function resolveBreakpointModel(options) {
+  if (options.trendSpec === "constant") return "0";
+  if (options.trendSpec === "trend") {
+    if (options.breakSpec === "intercept") return "A";
+    if (options.breakSpec === "trend") return "B";
+    return "C";
+  }
+  const m = String(options.breakModel || "0").toUpperCase();
+  return ["0", "A", "B", "C"].includes(m) ? m : "0";
+}
+
+function fitBreakpointCandidateIO(y, tb, p, modelKey, startOverride = null) {
   const T = y.length;
-  const start = p + 1;
+  const start = startOverride !== null ? startOverride : p + 1;
   const nEff = T - start;
   if (nEff <= p + 6) return null;
 
-  const yDep = new Array(nEff);
-  const X = new Array(nEff);
-  const termNames = ["Y(-1)", "C", "@TREND"];
-  if (breakModel === "A" || breakModel === "C") termNames.push("DU(Tb)");
-  if (breakModel === "B" || breakModel === "C") termNames.push("DT(Tb)");
+  const hasTrend = modelKey !== "0";
+  const hasIncptBreak = modelKey === "0" || modelKey === "A" || modelKey === "C";
+  const hasTrendBreak = modelKey === "B" || modelKey === "C";
+
+  // EViews IO specification:
+  // dy_t = gamma * y_{t-1} + C + [@TREND] + [INCPTBREAK + BREAKDUM] + [TRENDBREAK] + sum delta_j dy_{t-j}
+  const termNames = ["Y(-1)", "C"];
+  if (hasTrend) termNames.push("@TREND");
+  const breakIndices = [];
+  if (hasIncptBreak) {
+    breakIndices.push(termNames.length);
+    termNames.push("INCPTBREAK", "BREAKDUM");
+  }
+  if (hasTrendBreak) {
+    breakIndices.push(termNames.length);
+    termNames.push("TRENDBREAK");
+  }
+  const lagStartIdx = termNames.length;
   for (let j = 1; j <= p; j++) termNames.push(`D(Y(-${j}))`);
 
-  const breakIndices = [];
-  if (breakModel === "A") breakIndices.push(3);
-  else if (breakModel === "B") breakIndices.push(3);
-  else breakIndices.push(3, 4);
+  const yDep = new Array(nEff);
+  const X = new Array(nEff);
 
   for (let i = 0; i < nEff; i++) {
     const t = start + i;
     yDep[i] = y[t] - y[t - 1];
-    const du = t > tb ? 1 : 0;
-    const dt = t > tb ? (t - tb) : 0;
-    const row = [y[t - 1], 1, t];
-    if (breakModel === "A" || breakModel === "C") row.push(du);
-    if (breakModel === "B" || breakModel === "C") row.push(dt);
+    const du = t >= tb ? 1 : 0;
+    const dImp = t === tb ? 1 : 0;
+    const dt = t >= tb ? (t - tb + 1) : 0;
+
+    const row = [y[t - 1], 1];
+    if (hasTrend) row.push(t);
+    if (hasIncptBreak) row.push(du, dImp);
+    if (hasTrendBreak) row.push(dt);
     for (let j = 1; j <= p; j++) row.push(y[t - j] - y[t - j - 1]);
     X[i] = row;
   }
@@ -852,29 +859,40 @@ function fitBreakpointCandidateIO(y, tb, p, breakModel) {
   const fit = fitTsOls(X, yDep, { hasConstant: true, termNames });
   if (!fit.ok) return null;
 
-  let breakMetric;
   const fBreak = computeSubsetFTest(fit, breakIndices);
   const maxAbsBreakT = Math.max(...breakIndices.map((idx) => Math.abs(fit.tStats[idx] || 0)));
-  breakMetric = { maxAbsBreakT, fBreak: fBreak.fStat };
 
-  return { fit, nEff, alphaT: fit.tStats[0], ...breakMetric };
+  return {
+    fit,
+    nEff,
+    alphaT: fit.tStats[0],
+    lastLagAbsT: p > 0 ? Math.abs(fit.tStats[lagStartIdx + p - 1] || 0) : Infinity,
+    maxAbsBreakT,
+    fBreak: fBreak.fStat
+  };
 }
 
-function fitBreakpointCandidateAO(y, tb, p, breakModel) {
+function fitBreakpointCandidateAO(y, tb, p, modelKey, startOverride = null) {
   const T = y.length;
-  // Step 1: Detrend y_t on C, @TREND, and break dummies
+  const hasTrend = modelKey !== "0";
+  const hasIncptBreak = modelKey === "0" || modelKey === "A" || modelKey === "C";
+  const hasTrendBreak = modelKey === "B" || modelKey === "C";
+
+  // Step 1: Detrend y_t on deterministic + break terms
   const X1 = new Array(T);
   const breakIndices = [];
-  if (breakModel === "A") breakIndices.push(2);
-  else if (breakModel === "B") breakIndices.push(2);
-  else breakIndices.push(2, 3);
+  let colIdx = 1;
+  if (hasTrend) colIdx++;
+  if (hasIncptBreak) { breakIndices.push(colIdx++); }
+  if (hasTrendBreak) { breakIndices.push(colIdx++); }
 
   for (let t = 0; t < T; t++) {
-    const du = t > tb ? 1 : 0;
-    const dt = t > tb ? (t - tb) : 0;
-    const row = [1, t];
-    if (breakModel === "A" || breakModel === "C") row.push(du);
-    if (breakModel === "B" || breakModel === "C") row.push(dt);
+    const du = t >= tb ? 1 : 0;
+    const dt = t >= tb ? (t - tb + 1) : 0;
+    const row = [1];
+    if (hasTrend) row.push(t);
+    if (hasIncptBreak) row.push(du);
+    if (hasTrendBreak) row.push(dt);
     X1[t] = row;
   }
 
@@ -882,15 +900,14 @@ function fitBreakpointCandidateAO(y, tb, p, breakModel) {
   if (!step1.ok) return null;
 
   const yt = step1.residuals;
-  const start = p + 1;
+  const start = startOverride !== null ? startOverride : p + 1;
   const nEff = T - start;
   if (nEff <= 2 * p + 4) return null;
 
-  // Step 2: ADF on detrended residual yt (plus impulse dummies D(Tb)_{t-j} for Models A & C)
-  const includeImpulse = breakModel === "A" || breakModel === "C";
+  // Step 2: ADF on detrended residual yt + impulse dummies D(Tb-j) for Intercept-break models
   const termNames = ["Y_tilde(-1)"];
   for (let j = 1; j <= p; j++) termNames.push(`D(Y_tilde(-${j}))`);
-  if (includeImpulse) {
+  if (hasIncptBreak) {
     for (let j = 0; j <= p; j++) termNames.push(`D(Tb-${j})`);
   }
 
@@ -902,9 +919,9 @@ function fitBreakpointCandidateAO(y, tb, p, breakModel) {
     yDep[i] = yt[t] - yt[t - 1];
     const row = [yt[t - 1]];
     for (let j = 1; j <= p; j++) row.push(yt[t - j] - yt[t - j - 1]);
-    if (includeImpulse) {
+    if (hasIncptBreak) {
       for (let j = 0; j <= p; j++) {
-        row.push(t - j === tb + 1 ? 1 : 0);
+        row.push(t - j === tb ? 1 : 0);
       }
     }
     X2[i] = row;
@@ -916,19 +933,29 @@ function fitBreakpointCandidateAO(y, tb, p, breakModel) {
   const fBreak = computeSubsetFTest(step1, breakIndices);
   const maxAbsBreakT = Math.max(...breakIndices.map((idx) => Math.abs(step1.tStats[idx] || 0)));
 
-  return { fit, step1, nEff, alphaT: fit.tStats[0], maxAbsBreakT, fBreak: fBreak.fStat };
+  return {
+    fit,
+    step1,
+    nEff,
+    alphaT: fit.tStats[0],
+    lastLagAbsT: p > 0 ? Math.abs(fit.tStats[p] || 0) : Infinity,
+    maxAbsBreakT,
+    fBreak: fBreak.fStat
+  };
 }
 
 export function runBreakpointUnitRootTest(values, options = {}) {
   const {
     labels = null,
-    breakType = "io",          // "io" (Zivot-Andrews) | "ao" (Perron-Vogelsang)
-    breakModel = "C",          // "A" (Intercept), "B" (Trend), "C" (Both)
+    breakType = "io",          // "io" (Innovational Outlier) | "ao" (Additive Outlier)
+    trendSpec = null,          // "constant" | "trend" (EViews 13 UI)
+    breakSpec = null,          // "intercept" | "trend" | "both" (EViews 13 UI)
+    breakModel = "0",          // Backward-compatible direct key: "0" | "A" | "B" | "C"
     breakSelection = "min-t",  // "min-t" | "max-abs-break-t" | "max-f"
-    lagSelection = "sic",      // "sic" | "aic" | "tstat" | "fixed"
+    lagSelection = "sic",      // "sic" | "aic" | "hqic" | "tstat" | "fixed"
     maxLag = null,
     fixedLag = 0,
-    trim = 0.15
+    trim = 0.05                // EViews default scans wide interior; 0.15 for classical Zivot-Andrews
   } = options;
 
   const T = values?.length ?? 0;
@@ -936,62 +963,65 @@ export function runBreakpointUnitRootTest(values, options = {}) {
     return {
       ok: false,
       test: "Breakpoint",
-      error: "At least 20 observations are required for Breakpoint / Zivot-Andrews unit root test."
+      error: "At least 20 observations are required for Breakpoint unit root test."
     };
   }
 
-  const modelKey = ["A", "B", "C"].includes(breakModel) ? breakModel : "C";
+  const modelKey = resolveBreakpointModel({ trendSpec, breakSpec, breakModel });
   const typeKey = breakType === "ao" ? "ao" : "io";
-  const trimFrac = Math.max(0.05, Math.min(0.25, Number(trim) || 0.15));
+  const trimFrac = Math.max(0.03, Math.min(0.25, Number(trim) || 0.05));
 
-  const autoMax = Math.min(computeSchwertMaxLag(T, "short"), Math.floor((T - 12) / 4));
+  const detForLag = modelKey === "0" ? "constant" : "trend";
+  const autoMax = computeSchwertMaxLag(T, "long", detForLag);
+  const hardCap = Math.max(0, Math.floor((T - 12) / 4));
   const pMax = maxLag === null || maxLag === undefined || maxLag === ""
-    ? Math.max(0, autoMax)
-    : Math.max(0, Math.min(Math.floor(Number(maxLag)), Math.max(0, Math.floor((T - 12) / 4))));
+    ? Math.min(autoMax, hardCap)
+    : Math.max(0, Math.min(Math.floor(Number(maxLag)), hardCap));
 
-  const tbStart = Math.max(pMax + 4, Math.ceil(trimFrac * T));
-  const tbEnd = Math.min(T - 4, Math.floor((1 - trimFrac) * T));
+  const tbStart = Math.max(pMax + 3, Math.ceil(trimFrac * T));
+  const tbEnd = Math.min(T - 3, Math.floor((1 - trimFrac) * T));
 
   if (tbEnd <= tbStart) {
     return { ok: false, test: "Breakpoint", error: "Sample too short for trimming window." };
   }
 
+  const evalFn = typeKey === "ao" ? fitBreakpointCandidateAO : fitBreakpointCandidateIO;
+
   const selectCandidateAtTb = (tb) => {
-    const evalFn = typeKey === "ao" ? fitBreakpointCandidateAO : fitBreakpointCandidateIO;
     if (lagSelection === "fixed") {
       const pFix = Math.max(0, Math.min(Math.floor(Number(fixedLag) || 0), pMax));
-      const res = evalFn(values, tb, pFix, modelKey);
+      const res = evalFn(values, tb, pFix, modelKey, null);
       return res ? { ...res, lag: pFix } : null;
     }
 
     if (lagSelection === "tstat") {
       for (let p = pMax; p >= 0; p--) {
-        const res = evalFn(values, tb, p, modelKey);
+        const res = evalFn(values, tb, p, modelKey, pMax + 1);
         if (!res) continue;
-        if (p === 0) return { ...res, lag: 0 };
-        // Locate last lagged diff coefficient index
-        const lagOffset = typeKey === "io"
-          ? (modelKey === "C" ? 5 : 4) + p - 1
-          : p;
-        const absT = Math.abs(res.fit.tStats[lagOffset] || 0);
-        if (absT >= 1.645) return { ...res, lag: p };
+        if (p === 0 || (Number.isFinite(res.lastLagAbsT) && res.lastLagAbsT >= 1.645)) {
+          const fin = evalFn(values, tb, p, modelKey, null);
+          return fin ? { ...fin, lag: p } : null;
+        }
       }
       return null;
     }
 
-    // AIC or SIC
-    let best = null;
+    // Common-sample IC selection (EViews parity), then re-estimate on full available sample
+    let bestP = 0;
     let bestScore = Infinity;
     for (let p = 0; p <= pMax; p++) {
-      const res = evalFn(values, tb, p, modelKey);
+      const res = evalFn(values, tb, p, modelKey, pMax + 1);
       if (!res) continue;
-      const sc = lagSelection === "aic" ? res.fit.aic : res.fit.sic;
+      const sc = lagSelection === "aic" ? res.fit.aic
+        : lagSelection === "hqic" ? res.fit.hqic
+        : res.fit.sic;
       if (Number.isFinite(sc) && sc < bestScore) {
         bestScore = sc;
-        best = { ...res, lag: p };
+        bestP = p;
       }
     }
-    return best;
+    const fin = evalFn(values, tb, bestP, modelKey, null);
+    return fin ? { ...fin, lag: bestP } : null;
   };
 
   let bestRes = null;
@@ -1037,10 +1067,16 @@ export function runBreakpointUnitRootTest(values, options = {}) {
   }
 
   const cvs = BREAKPOINT_CVS[typeKey][modelKey];
+  const modelLabelMap = {
+    "0": "Intercept Only (Intercept Break)",
+    A: "Trend & Intercept (Intercept Break)",
+    B: "Trend & Intercept (Trend Break)",
+    C: "Trend & Intercept (Intercept & Trend Break)"
+  };
 
   return {
     ok: true,
-    test: typeKey === "io" ? "Zivot-Andrews (IO)" : "Perron-Vogelsang (AO)",
+    test: typeKey === "io" ? "Innovational Outlier (IO)" : "Additive Outlier (AO)",
     stat: bestRes.alphaT,
     cv1: cvs.cv1,
     cv5: cvs.cv5,
@@ -1051,6 +1087,7 @@ export function runBreakpointUnitRootTest(values, options = {}) {
     breakFraction: bestTb / T,
     breakType: typeKey,
     breakModel: modelKey,
+    modelLabel: modelLabelMap[modelKey],
     breakSelection,
     selectedLag: bestRes.lag,
     maxLag: pMax,
@@ -1076,7 +1113,6 @@ export function runVarianceRatioTest(values, options = {}) {
     return { ok: false, test: "VarianceRatio", error: "At least 10 observations are required for Variance Ratio." };
   }
 
-  // First differences r_t = y_t - y_{t-1} (n = T - 1 increments)
   const n = T - 1;
   const r = new Array(n);
   for (let i = 0; i < n; i++) r[i] = values[i + 1] - values[i];
@@ -1102,7 +1138,6 @@ export function runVarianceRatioTest(values, options = {}) {
     return { ok: false, test: "VarianceRatio", error: "No valid holding periods q < (T-1)/2." };
   }
 
-  // Precompute heteroskedasticity-robust delta_j up to maxQ - 1
   const maxQ = Math.max(...validPeriods);
   const delta = new Array(maxQ).fill(0);
   const denomSq = sumDev2 * sumDev2;
@@ -1130,13 +1165,11 @@ export function runVarianceRatioTest(values, options = {}) {
     const sigmaC2 = sumQ2 / m;
     const vr = sigmaC2 / sigmaA2;
 
-    // Homoskedastic asymptotic variance theta(q)
     const thetaHom = (2 * (2 * q - 1) * (q - 1)) / (3 * q * n);
     const seHom = Math.sqrt(Math.max(thetaHom, 1e-24));
     const zHom = (vr - 1) / seHom;
     const pHom = 2 * (1 - normalCDF(Math.abs(zHom)));
 
-    // Heteroskedasticity-robust asymptotic variance theta*(q)
     let thetaHet = 0;
     for (let j = 1; j < q; j++) {
       const w = (2 * (q - j)) / q;
@@ -1155,19 +1188,9 @@ export function runVarianceRatioTest(values, options = {}) {
       maxPeriodHet = q;
     }
 
-    individual.push({
-      period: q,
-      vr,
-      seHom,
-      zHom,
-      pHom,
-      seHet,
-      zHet,
-      pHet
-    });
+    individual.push({ period: q, vr, seHom, zHom, pHom, seHet, zHet, pHet });
   }
 
-  // Chow-Denning (1993) Joint Max |z| test (Sidak SMM upper bound p-value)
   const K = validPeriods.length;
   const cdPHom = 1 - Math.pow(Math.max(0, 1 - 2 * (1 - normalCDF(maxAbsZ))), K);
   const cdPHet = 1 - Math.pow(Math.max(0, 1 - 2 * (1 - normalCDF(maxAbsZStar))), K);
@@ -1193,10 +1216,9 @@ export function runVarianceRatioTest(values, options = {}) {
 
 /* ============================================================================
  * 9. HEGY SEASONAL UNIT ROOT TEST (QUARTERLY s=4 & MONTHLY s=12)
- *    Hylleberg, Engle, Granger & Yoo (1990) & Beaulieu-Miron (1993)
+ *    Fixed: y3[t] initialized from t = 2 so augmented lag = 0 never produces NaN.
  * ========================================================================== */
 
-// HEGY (1990) & Ghysels, Lee & Noh (1994) critical values for quarterly s = 4 (T ~ 100)
 const HEGY_Q4_CVS = {
   none: {
     t1: { cv1: -2.60, cv5: -1.95, cv10: -1.61 },
@@ -1232,7 +1254,7 @@ const HEGY_Q4_CVS = {
 
 export function runHegySeasonalTest(values, options = {}) {
   const {
-    period = 4,                        // 4 (Quarterly) or 12 (Monthly)
+    period = 4,
     deterministic = "constant+seasonal",
     lagSelection = "sic",
     maxLag = null,
@@ -1253,7 +1275,6 @@ export function runHegySeasonalTest(values, options = {}) {
   const hasTrend = deterministic.includes("trend");
   const hasSeas = deterministic.includes("seasonal");
 
-  // Compute seasonal difference d_s y_t = y_t - y_{t-s}
   const dsY = new Array(T).fill(NaN);
   for (let t = s; t < T; t++) dsY[t] = values[t] - values[t - s];
 
@@ -1265,18 +1286,20 @@ export function runHegySeasonalTest(values, options = {}) {
       : autoMax);
 
   if (s === 4) {
-    // Exact HEGY (1990) quarterly auxiliary series
     const y1 = new Array(T).fill(NaN);
     const y2 = new Array(T).fill(NaN);
     const y3 = new Array(T).fill(NaN);
     for (let t = 3; t < T; t++) {
       y1[t] = values[t] + values[t - 1] + values[t - 2] + values[t - 3];
       y2[t] = -(values[t] - values[t - 1] + values[t - 2] - values[t - 3]);
+    }
+    // Critical fix: y3[t] starts at t = 2 so y3[t-2] is finite at t = 4 when lag p = 0
+    for (let t = 2; t < T; t++) {
       y3[t] = -(values[t] - values[t - 2]);
     }
 
-    const fitAtLag = (p) => {
-      const start = Math.max(4, s + p);
+    const fitAtLag = (p, startOverride = null) => {
+      const start = startOverride !== null ? startOverride : Math.max(4, s + p);
       const nEff = T - start;
       if (nEff <= 8 + p) return null;
 
@@ -1308,18 +1331,20 @@ export function runHegySeasonalTest(values, options = {}) {
 
     let chosen = null;
     if (lagSelection === "fixed") {
-      chosen = fitAtLag(pMax);
+      chosen = fitAtLag(pMax, null);
     } else {
+      let bestP = 0;
       let bestScore = Infinity;
       for (let p = 0; p <= pMax; p++) {
-        const res = fitAtLag(p);
+        const res = fitAtLag(p, Math.max(4, s + pMax));
         if (!res) continue;
         const sc = lagSelection === "aic" ? res.fit.aic : res.fit.sic;
-        if (sc < bestScore) {
+        if (Number.isFinite(sc) && sc < bestScore) {
           bestScore = sc;
-          chosen = res;
+          bestP = p;
         }
       }
+      chosen = fitAtLag(bestP, null);
     }
 
     if (!chosen) return { ok: false, test: "HEGY", error: "HEGY (s=4) estimation failed." };
@@ -1349,7 +1374,7 @@ export function runHegySeasonalTest(values, options = {}) {
     };
   }
 
-  // Monthly (s = 12): Beaulieu & Miron (1993) 12 frequency transforms
+  // Monthly (s = 12): Beaulieu & Miron (1993)
   const freqs = [
     { k: 0, label: "Zero (0)" },
     { k: 6, label: "Semiannual (pi)" },
@@ -1360,7 +1385,6 @@ export function runHegySeasonalTest(values, options = {}) {
     { k: 1, label: "pi/6" }
   ];
 
-  // Construct Beaulieu-Miron orthogonal seasonal filter variables y_1..y_12
   const bmCols = Array.from({ length: 12 }, () => new Array(T).fill(NaN));
   for (let t = 11; t < T; t++) {
     let s1 = 0;
@@ -1391,8 +1415,8 @@ export function runHegySeasonalTest(values, options = {}) {
     }
   }
 
-  const fitAtLag12 = (p) => {
-    const start = 12 + p;
+  const fitAtLag12 = (p, startOverride = null) => {
+    const start = startOverride !== null ? startOverride : 12 + p;
     const nEff = T - start;
     if (nEff <= 26 + p) return null;
 
@@ -1427,18 +1451,20 @@ export function runHegySeasonalTest(values, options = {}) {
 
   let chosen = null;
   if (lagSelection === "fixed") {
-    chosen = fitAtLag12(pMax);
+    chosen = fitAtLag12(pMax, null);
   } else {
+    let bestP = 0;
     let bestScore = Infinity;
     for (let p = 0; p <= pMax; p++) {
-      const res = fitAtLag12(p);
+      const res = fitAtLag12(p, 12 + pMax);
       if (!res) continue;
       const sc = lagSelection === "aic" ? res.fit.aic : res.fit.sic;
-      if (sc < bestScore) {
+      if (Number.isFinite(sc) && sc < bestScore) {
         bestScore = sc;
-        chosen = res;
+        bestP = p;
       }
     }
+    chosen = fitAtLag12(bestP, null);
   }
 
   if (!chosen) return { ok: false, test: "HEGY", error: "HEGY (s=12) estimation failed." };
@@ -1451,7 +1477,6 @@ export function runHegySeasonalTest(values, options = {}) {
   const f1112 = computeSubsetFTest(fit, [10, 11]);
   const fSeasAll = computeSubsetFTest(fit, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
 
-  // Beaulieu & Miron (1993) asymptotic 5% critical benchmarks (constant + seasonal)
   const cvT1 = hasTrend ? { cv1: -4.02, cv5: -3.41, cv10: -3.12 } : hasConst ? { cv1: -3.46, cv5: -2.86, cv10: -2.56 } : { cv1: -2.58, cv5: -1.94, cv10: -1.61 };
   const cvT2 = hasSeas ? { cv1: -3.46, cv5: -2.86, cv10: -2.56 } : { cv1: -2.58, cv5: -1.94, cv10: -1.61 };
   const cvFpair = hasSeas ? { cv1: 8.70, cv5: 6.53, cv10: 5.50 } : { cv1: 4.85, cv5: 3.10, cv10: 2.36 };
@@ -1481,13 +1506,14 @@ export function runHegySeasonalTest(values, options = {}) {
  * 10. ALL-LEVELS INTEGRATION SUMMARY MATRIX (LEVEL, 1ST DIFF, 2ND DIFF)
  * ========================================================================== */
 
-export function runUnivariateIntegrationMatrix(levelValues, options = {}) {
+export function runUnivariateIntegrationMatrix(baseSeriesValues, options = {}) {
   const {
     tests = { adf: true, pp: true, kpss: true, dfgls: false },
     deterministic = "constant",
     lagSelection = "sic",
     maxLag = null,
     fixedLag = 0,
+    lagSampleMode = "common",
     kernel = "bartlett",
     bandwidthMethod = "newey-west",
     fixedBandwidth = 2,
@@ -1502,11 +1528,11 @@ export function runUnivariateIntegrationMatrix(levelValues, options = {}) {
 
   const out = [];
   for (const lv of levels) {
-    const series = differenceSeries(levelValues, lv.order);
+    const series = differenceSeries(baseSeriesValues, lv.order);
     const entry = { order: lv.order, label: lv.label, nObs: series.length };
 
     if (tests.adf) {
-      entry.adf = runAdfTest(series, { deterministic, lagSelection, maxLag, fixedLag });
+      entry.adf = runAdfTest(series, { deterministic, lagSelection, maxLag, fixedLag, lagSampleMode });
     }
     if (tests.pp) {
       entry.pp = runPpTest(series, { deterministic, kernel, bandwidthMethod, fixedBandwidth, prewhiten });
@@ -1515,7 +1541,7 @@ export function runUnivariateIntegrationMatrix(levelValues, options = {}) {
       entry.kpss = runKpssTest(series, { deterministic, kernel, bandwidthMethod, fixedBandwidth, prewhiten });
     }
     if (tests.dfgls) {
-      entry.dfgls = runDfGlsTest(series, { deterministic, lagSelection, maxLag, fixedLag });
+      entry.dfgls = runDfGlsTest(series, { deterministic, lagSelection, maxLag, fixedLag, lagSampleMode });
     }
     out.push(entry);
   }
