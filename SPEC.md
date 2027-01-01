@@ -1,4 +1,4 @@
-# SPEC.md — Statistikian Analytic Tools (SAT) v2.5
+# SPEC.md — Statistikian Analytic Tools (SAT) v2.6
 
 Dokumen ini adalah kontrak arsitektur tunggal (*Single Source of Truth*) untuk pengembangan, integrasi 35 modul analitik, pengujian di GitHub Pages, dan migrasi hosting **SAT (Statistikian Analytic Tools)**. Seluruh sesi pengembangan lintas percakapan wajib mematuhi spesifikasi ini.
 
@@ -18,13 +18,13 @@ Dokumen ini adalah kontrak arsitektur tunggal (*Single Source of Truth*) untuk p
 
 * **Kebijakan Opsi Default:** Opsi konfigurasi yang tercentang secara *default* hanya mencakup fitur standar yang aktif secara bawaan di SPSS, JASP, EViews, STATA, R, atau Python.
 
-## 2. Struktur Direktori Proyek (Baseline Terverifikasi v2.5)
+## 2. Struktur Direktori Proyek (Baseline Terverifikasi v2.6)
 
 ```
 sat-app/
 ├── .nojekyll                        # Wajib: menonaktifkan filter Jekyll di GitHub Pages
 ├── index.html                       # Entry point tunggal (App Shell bergaya JASP + CTA Banner)
-├── SPEC.md                          # Dokumen kontrak arsitektur ini (v2.5)
+├── SPEC.md                          # Dokumen kontrak arsitektur ini (v2.6)
 ├── css/
 │   ├── tokens.css                   # Variabel warna, tipografi, dimensi layout (--sidebar-width: 30%)
 │   ├── layout.css                   # Top Bar, Ribbon, Dropdown Groups, Welcome, Modal, Split-Pane (30%)
@@ -118,6 +118,13 @@ sat-app/
         │   ├── dynamicGmmPlots.js   # Shared Dynamic GMM SVG Plots (Bond Bound, SR vs LR Forest, Dynamic IRF Path, Resid vs Fitted, Dual Q-Q & Histogram)
         │   └── dynamicGmm.js        # status: "ready" (Custom Panel + xtabond2/xtdpd/plm/pdynmc Parity + Non-Linear Builder + Multi-Model Suite)
         ├── timeseries/
+        │   ├── tsCore.js            # Shared Time Series Foundation (Time Sort, ln/Diff/Seasonal Diff + baseForDiff, Equilibrated QR OLS, EViews IC/MAIC/MSIC, LRV/HAC Bartlett/Parzen/QS + NW Auto/Fixed + Andrews + AR(1) Prewhitening, MacKinnon 1994/1996/2010 m=1..6 3-pt Lagrange, Correlogram ACF/PACF/Q, BG-LM/ARCH-LM/JB)
+        │   ├── unitRootCore.js      # Shared Univariate Unit Root Engine (ADF Common-Sample, PP Z(t)/Z(rho), KPSS, ERS DF-GLS, ERS P_T Kernel DF(0)/AR-GLS, Ng-Perron, Breakpoint IO/AO Models 0/A/B/C + Signed Selection + Vogelsang CVs, Variance Ratio Lo-MacKinlay/Chow-Denning, HEGY s=4/12, Integration Order Matrix)
+        │   ├── panelUnitRootCore.js # Shared Gen-1 Panel & Group Unit Root Engine (Long Panel & Wide Group Builders, Cross-Sectional Demean, CSD Pre-Test, LLC Table 2 Models 1-3 15-Digit EViews Parity, Breitung/Breitung-Das, IPS Table 3, ADF/PP-Fisher Maddala-Wu & Choi, Hadri LM)
+        │   ├── panelCsdUnitRootCore.js # Shared Gen-2 CSD & PCA Factor Engine (Reusable selectPanelFactors Bai-Ng PCp/ICp/Avg & Ahn-Horenstein ER/GR + 4 Pre-Transforms, Pesaran 2007 CADF/CIPS/CIPS* Exact Tables IIa-c, Bai-Ng 2004/2010 PANIC Schwert=12, MQc/MQf + Seeded MC + Pe/Pa/Pb/PMSB)
+        │   ├── tsPlots.js           # Shared Time Series SVG Plots (Trajectory + Breakpoint Marker, Stacked ACF/PACF Correlogram, Breakpoint Sequential t-Path, Panel Individual t-Stat Lollipop)
+        │   ├── stationarityPanel.js # EViews 13 Hierarchical 2-Level Custom Panel (TS: Standard/Breakpoint/Seasonal HEGY; Panel: Cross-Sectionally Independent/Dependent)
+        │   └── stationarity.js      # status: "ready" (Stationarity & Unit Root Tests — EViews 13 / STATA / Python Parity, js-worker)
         ├── multivariate/
         ├── sem/
         └── utilities/
@@ -146,52 +153,20 @@ Modul baru dilarang menduplikasi fungsi inversi matriks atau distribusi probabil
 * **`js/core/math/optimizers.js`:** `createSeededRNG`, `nelderMead`, `runIRLS`, `runBootstrap`.
 
 * **Reusable Hypothesis/GLM Modules (`js/modules/hypothesis/`):**
-
-  * `glmCore.js`: `qrRankRevealing`, `fitMultivariateQR` (OLS/WLS), `computeRobustSE` (HC0–HC4), `noncentralFCDF`, `computeObservedPower`, `computeMultivariateTests`.
-
-  * `glmDiagnostics.js`: `shapiroWilkTest`, `computeModifiedBreuschPagan`, `computeWhiteTest`, `computeBoxMTest`, `computeBartlettSphericity`, `studentizedRangePValue`, `studentizedRangeQuantile`.
-
-  * `chiSquareCore.js`: `buildContingencyTable`, `compactContingencyTable`, `sortCategories`, `isCategoryValueNumeric`, `computeChiSquareTests`, `computeMonteCarloExact`, `computeMantelHaenszel`, `buildClusteredBarSVG`.
+  * `glmCore.js`, `glmDiagnostics.js`, `glmPlots.js`, `chiSquareCore.js`.
 
 * **Reusable Regression Modules (`js/modules/regression/`):**
+  * `linearCore.js`, `linearDiagnostics.js`, `linearPlots.js`, `curveCore.js`, `ivCore.js`, `binaryGlmCore.js`, `binaryGlmDiagnostics.js`, `ordinalCore.js`, `ordinalDiagnostics.js`, `multinomialCore.js`, `multinomialDiagnostics.js`, `tobitCore.js`, `probitBioassayCore.js`, `probitTobitDiagnostics.js`, `glzCore.js`, `glzDiagnostics.js`, `survivalCore.js`, `survivalParametricCore.js`, `survivalDiagnostics.js`.
 
-  * `linearCore.js`, `linearDiagnostics.js`, `linearPlots.js`: OLS/WLS, HC0–HC4/HAC, 3-Block Hierarchical, RESET, Lack of Fit, Normality, Heteroskedasticity, BKW, DW/BG, CUSUM/SQ, dan *Forecast* *(siap pakai untuk Time Series)*.
+* **Reusable Panel Data Modules (`js/modules/panel/`):**
+  * `panelData.js`, `panelVce.js`, `panelCoreEstimators.js`, `panelAdvancedEstimators.js`, `panelDiagnostics.js`, `panelPlots.js`, `dynamicGmmCore.js`, `dynamicGmmDiagnostics.js`, `dynamicGmmPlots.js`.
 
-  * `curveCore.js`: 11 Model SPSS `CURVEFIT`, Delta Method SE, SPSS Linearity Test, RESET, Overlay SVG.
-
-  * `ivCore.js`: 2SLS, LIML, Fuller-k, Two-Step Efficient GMM, HC0–HC3/HAC/Cluster VCE, Stock-Yogo Critical Values.
-
-  * `binaryGlmCore.js` & `binaryGlmDiagnostics.js`: Logit/Probit/Cloglog, 7 Kontras SPSS, 3-Block/7 Metode, DeLong ROC AUC, HL, AME.
-
-  * `ordinalCore.js` & `ordinalDiagnostics.js`: 5 Link SPSS PLUM, Expected Fisher & Observed Hessian, Parallel Lines LR/Brant/Score, Lipsitz GoF.
-
-  * `multinomialCore.js` & `multinomialDiagnostics.js`: Newton-Raphson+LM, Full-Level Non-Hierarchical Encoding, 1-Block Stepwise, Fagerland-Hosmer, Hausman/SUEST IIA, AME/MEM.
-
-  * `tobitCore.js`, `probitBioassayCore.js`, `probitTobitDiagnostics.js`: Tail-Safe Normal/Mills, Censored Tobit, Truncated Normal, Bioassay Abbott C / Fieller CI, McDonald-Moffitt AME/MEM.
-
-  * `glzCore.js` & `glzDiagnostics.js`: 7 Distribusi + Tweedie Dunn-Smyth & NB2 MLE, 13 Link, Hybrid/Fisher/Newton, Type I/III Wald/LR/Score, EM Means, AME/MEM.
-
-  * `survivalCore.js`, `survivalParametricCore.js`, `survivalDiagnostics.js`: Kaplan-Meier, Life Tables, Cox PH (Breslow/Efron, Strata, Left-Truncation, `T_COV_`), 5 Parametric AFT/PH Distributions, Grambsch-Therneau Schoenfeld Test, Harrell's C-Index.
-
-* **Reusable Panel Data Modules (`js/modules/panel/`)** *(terverifikasi penuh; siap pakai ulang untuk rumpun **Time Series** & **Multivariate**)*:
-
-  * `panelData.js`: `PANEL_CONTRAST_SCHEMES`, `buildFactorContrastMatrix`, `preparePanelDataset` (indeks panel, *time gaps*, `lag1Idx`/`lag2Idx`/`lead1Idx`, `aweight`, 7 kontras SPSS, interaksi), `computePanelSummaryStats` (`xtsum`), `findConnectedComponents`, `demeanByEntity`, `demeanByTime`, `createTwoWayProjector` (*Schur Complement Cholesky* + *PCG* untuk *unbalanced Two-Way*), `demeanTwoWay`, `transformWithin`, `transformBetween`, `transformFirstDifference` (*gap-aware*), `transformForwardOrthogonal` (*Arellano-Bover FOD* siap pakai untuk System GMM), `transformQuasiDemean`, `prependIntercept`, `qrSolveRankRevealing` (2-pass MGS2 *exact-$R$* + `lockFirstCol`).
-
-  * `panelVce.js`: `PANEL_VCE_TYPES`, `computeAutoBartlettLag`, `sandwichProduct`, `enforcePsdMatrix` (Jacobi *eigenvalue PSD clipping*), `computePanelVce` (Conventional, HC0–HC3, Entity/Time Cluster *nested-FE aware*, Two-Way CGM *reghdfe parity*, Driscoll-Kraay SCC, Panel HAC), `computeCoefficientInference`, `computeJointWaldTest`, `computeLinearContrastWald`.
-
-  * `panelCoreEstimators.js`: `formatPanelEffectLabel`, `formatRemMethodLabel`, `computePanelR2Decomposition`, `computeGaussianInfoCriteria`, `computePanelTypeIIITests`, `fitPooledOls`, `fitFixedEffects`, `fitBetweenEffects`, `fitFirstDifferences`, `fitRandomEffects` (`swar`, `walhus`, `amemiya`, `nerlove`, **1D Profile MLE**), `fitCreMundlak`, `fitPanelComparisonSuite` (opsi independen per model + metadata spesifikasi).
-
-  * `panelAdvancedEstimators.js`: `fitPanelFgls` (`xtgls`: *iid/heteroskedastic/SUR-Parks*, *independent/AR1/PSAR1*, *IGLS*), `fitPanelPcse` (Beck-Katz `xtpcse`: OLS/Prais-Winsten, *pairwise/casewise/hetonly*), `fitFamaMacBeth` (Two-Step Classical & Newey-West).
-
-  * `panelDiagnostics.js`: `computeChowRedundantFeTest`, `computeRandomEffectsLmTests` (BP Baltagi-Li, Honda, King-Wu, GHM), `computeHausmanTests` (Classic `default`/`sigmamore`/`sigmaless` + Robust Mundlak-Wooldridge), `computeSlopeHomogeneityTest` (Pesaran-Yamagata $\tilde{\Delta}, \tilde{\Delta}_{adj}$), `computePanelMulticollinearity` (VIF/Tolerance/GVIF Pooled & Within + Correlation Matrix), `computeHeteroskedasticityDiagnostics` (Modified Wald `xttest3`, BP/Koenker, White), `computeWooldridgeSerialTest` (`xtserial`), `computeSerialCorrelationDiagnostics` (BG Panel LM, Panel DW, Baltagi-Wu LBI), `computeCsdDiagnostics` (Pesaran CD, BP LM `xttest2`, Scaled LM, BFK BC-Scaled LM), `computeResidualNormality`, `computePanelRamseyReset`, `computePanelCasewiseOutliers`.
-
-  * `panelPlots.js`: `buildSpaghettiTrajectorySvg`, `buildFeCaterpillarSvg`, `buildCoefForestPlotSvg`, `buildResidVsFittedSvg`, `buildQQAndHistSvg`.
-
-  * `dynamicGmmCore.js`: `symmetricEigenDecomp` (Householder-QL), `pinvSymmetric`, `pinvSymmetricEquilibrated` (*diagonal column equilibration* tahan skala $X^3$), `enforcePsdSymmetric`, `qrColumnRankScreen`, `computeLinearContrastWald`, `computeWaldTest`, `computeParamInference`, `buildSpssContrastMatrix`, `buildDynamicPanelDataset` (aktif-*sample time dummies*, 7 kontras faktor, interaksi/polinomial, *distributed lags*), `buildTransformedPanel` (FD, FOD, Anderson-Hsiao), `buildInstrumentSystem` (`xtabond2` + `xtdpd` per-eq `dgmmiv`/`lgmmiv`/`div`/`liv`, `collapse`, *block zero-preserving PCA*), `resolveHMode` (`h(1)`/`h(2)`/`h(3)`), `fitDynamicGmmCore` (1-Step, 2-Step, Iterated GMM, Arellano & Windmeijer 2005/2021 VCE, *exact `xtabond2` Sargan & `small` adjustment*).
-
-  * `dynamicGmmDiagnostics.js`: `computeArellanoBondTests` (AR(1)–AR(4)), `computeOveridAndMmsc` (Sargan, Hansen $J$, MMSC-AIC/BIC/HQIC Andrews & Lu 2001), `computeDiffInHansenTests` (*equilibrated* + pengaman $C$ non-positif saat $W_2$ singular), `computeDynamicStability` (akar karakteristik/eigen $\text{AR}(p)$ real & kompleks), `computeLongRunMultipliers` (*Delta Method*, *Speed of Adjustment*, *Half-Life*, pengaman stabilitas $\max|\lambda|<1$), `computeDynamicMarginalEffects` (Horizon-$h$ IRF, Conditional AME/Moderator Probing, *Quadratic Turning Points*, Elasticities `ey/ex` & `ey/dx`), `computeBondBenchmark` (OLS vs GMM vs FE), `computeGmmPesaranCd`, `computeGmmResidualNormality`, `computeDynamicPanelXtsum`, `computeGmmComparisonSuite`.
-
-  * `dynamicGmmPlots.js`: `buildBondPersistenceBoundSvg`, `buildSrLrForestPlotSvg`, `buildDynamicIrPathSvg`, `buildGmmResidVsFittedSvg`, `buildGmmQQAndHistSvg`.
+* **Reusable Time Series Modules (`js/modules/timeseries/`)** *(terverifikasi paritas 6–15 digit EViews 13 & Python `statsmodels`; siap pakai ulang untuk **Engle-Granger, Phillips-Ouliaris, Johansen, ARIMA, ECM, ARDL, VAR, VECM, Panel Cointegration, dan Factor Analysis**)*:
+  * `tsCore.js`: `buildSortedTimeOrder`, `differenceSeries`, `seasonalDifferenceSeries`, `extractTimeSeries` (`baseForDiff`), `prepareCommonSampleSeries`, `computeSeriesDescriptives`, `computeInfoCriteria` (EViews LogL/AIC/SIC/HQIC), `computeModifiedInfoCriteria` (MAIC/MSIC/MHQIC), `fitTsOls` (2-pass MGS QR terekuilibrasi), `computeSubsetFTest`, `computeSchwertMaxLag` (*deterministic small-$T$ cap*), `evaluateKernelWeight`, `computeLongRunVariance` (Bartlett/Parzen/QS, Newey-West Auto & Fixed, Andrews, Fixed, AR(1) Prewhitening), `computeSpectralArLrv`, `mackinnonCriticalValues` ($m = 1 \dots 6$), `mackinnonPValue` (3-titik Lagrange *finite-sample*), `mackinnonZPValue` ($m = 1 \dots 6$), `computeCorrelogram` (ACF, PACF Durbin-Levinson, Ljung-Box $Q$), `computeTsResidualDiagnostics` (BG-LM, ARCH-LM, Jarque-Bera).
+  * `unitRootCore.js`: `glsDetrendSeries`, `runAdfTest` (*common-sample lag selection*, mendukung `mVars = 1..6` untuk Engle-Granger), `runPpTest` ($Z_t, Z_\rho$, mendukung `mVars = 1..6` untuk Phillips-Ouliaris), `runKpssTest`, `runDfGlsTest`, `runErsPointOptimalTest` (Kernel DF(0) & AR-GLS), `runNgPerronTest`, `runBreakpointUnitRootTest` (IO & AO, Model 0/A/B/C, *signed* selection, Vogelsang CVs), `runVarianceRatioTest` (Lo-MacKinlay & Chow-Denning), `runHegySeasonalTest` ($s = 4$ & $s = 12$ Traditional HEGY), `runUnivariateIntegrationMatrix`.
+  * `panelUnitRootCore.js`: `preparePanelSeries`, `prepareGroupPanelSeries`, `applyCrossSectionalDemean`, `runPanelCsdPreTest` (Pesaran CD, BP LM, Scaled LM, BC-Scaled LM), `runPanelLlcTest` (Table 2 Models 1–3, MLE $\sigma_{ei}$), `runPanelBreitungTest` (Classic & Breitung-Das Robust), `runPanelIpsTest` (Table 3), `runPanelFisherTest` (ADF & PP: $P$, Choi $Z$, $L^*$, $P_m$), `runPanelHadriTest` (Homoskedastic & Heteroscedastic Consistent $Z$).
+  * `panelCsdUnitRootCore.js`: `selectPanelFactors` (PCA + Bai-Ng $PC_p/IC_p$/Avg + Ahn-Horenstein $ER/GR$ + 4 pra-transformasi *demean/standardize* — siap pakai untuk *Multivariate Factor Analysis*), `runPanelCipsTest` (CADF, CIPS, Truncated $CIPS^*$ exact Tables IIa–c), `runPanelPanicTest` (Schwert=12, $MQ_c/MQ_f$, simulasi MC *seeded*, $P_e, P_a, P_b, PMSB$).
+  * `tsPlots.js`: `buildTimeSeriesLineSvg`, `buildCorrelogramSvg`, `buildBreakpointPathSvg`, `buildPanelTStatDistSvg`.
 
 ### 3.3 Spesifikasi Teknis WebR (`js/core/webrRuntime.js`)
 
@@ -209,7 +184,7 @@ Modul baru dilarang menduplikasi fungsi inversi matriks atau distribusi probabil
 
 ## 5. Taksonomi Menu Top Ribbon (8 Kategori — 35 Modul)
 
-Seluruh kategori Ribbon berstatus *disabled* sebelum dataset dimuat, kecuali kategori bertanda `requiresData: false` (**Utilities**). Progress saat ini: **21 / 35 modul `ready`** (kategori **Descriptives** 3/3, **Hypothesis** 6/6, **Regression** 10/10, **Panel Data** 2/2 — selesai).
+Seluruh kategori Ribbon berstatus *disabled* sebelum dataset dimuat, kecuali kategori bertanda `requiresData: false` (**Utilities**). Progress saat ini: **22 / 35 modul `ready`** (kategori **Descriptives** 3/3, **Hypothesis** 6/6, **Regression** 10/10, **Panel Data** 2/2 — selesai; **Time Series** 1/6 — berjalan).
 
 | Kategori | Sub-Menu Analisis (ID Modul) | Path Target (`js/modules/...`) | Target Engine | Status |
 | ----- | ----- | ----- | ----- | ----- |
@@ -234,7 +209,7 @@ Seluruh kategori Ribbon berstatus *disabled* sebelum dataset dimuat, kecuali kat
 |  | *GLM & Survival:* Survival Analysis (`survival-analysis`) | `regression/survivalAnalysis.js` | `js-worker` | `ready` |
 | **Panel Data** | Panel Data Regression — CEM / FEM / REM (`static-panel`) | `panel/staticPanel.js` | `js-worker` | `ready` |
 |  | Dynamic Panel GMM (`dynamic-gmm`) | `panel/dynamicGmm.js` | `js-worker` | `ready` |
-| **Time Series** | Stationarity Tests (`stationarity`) | `timeseries/stationarity.js` | `js-worker` | `planned` |
+| **Time Series** | Stationarity Tests (`stationarity`) | `timeseries/stationarity.js` | `js-worker` | `ready` |
 |  | ARIMA Modeling (`arima`) | `timeseries/arima.js` | `js-worker` | `planned` |
 |  | Error Correction Model / ECM (`ecm`) | `timeseries/ecm.js` | `js-worker` | `planned` |
 |  | ARDL Modeling (`ardl`) | `timeseries/ardl.js` | `js-worker` | `planned` |
@@ -253,170 +228,48 @@ Seluruh kategori Ribbon berstatus *disabled* sebelum dataset dimuat, kecuali kat
 
 ### 6.1 Skema `DataStore`
 
-Data disimpan berbasis kolom (*columnar array*) dengan metadata yang selalu tersinkronisasi:
-
-```json
-{
-  "meta": {
-    "id": "ds_1735140000",
-    "name": "General Cross-Section Dataset",
-    "source": "preset | upload | manual",
-    "sheetName": null,
-    "rowCount": 60,
-    "colCount": 9,
-    "totalMissingCells": 4,
-    "varsWithMissing": 3,
-    "loadedAt": "2026-12-26T00:00:00Z"
-  },
-  "variables": [
-    {
-      "id": "v_3",
-      "name": "Education_Level",
-      "label": "Education_Level",
-      "dataType": "number",
-      "measure": "ordinal",
-      "valueLabels": {
-        "1": "High School",
-        "2": "Diploma",
-        "3": "Bachelor",
-        "4": "Postgraduate"
-      },
-      "validCount": 60,
-      "missingCount": 0,
-      "missingPct": 0,
-      "uniqueCount": 4,
-      "min": 1,
-      "max": 4
-    }
-  ],
-  "columns": {
-    "Education_Level": [3, 2, 4, 3]
-  }
-}
-```
+Data disimpan berbasis kolom (*columnar array*) dengan metadata yang selalu tersinkronisasi (`meta`, `variables`, `columns`).
 
 ### 6.2 Fitur Edit Data & Validasi Ketat (`DataView` + `DataStore`)
 
 * **Create Blank Dataset:** Menu `File → New Blank Dataset` membuat tabel kosong siap isi.
-
 * **On-Demand Single-Cell Editor:** *Double-click* sel pada Data Grid memunculkan `<input>` inline. Kolom `Numeric` menolak string non-angka; sel kosong atau token missing (`NA`, `-`, dll.) disimpan sebagai `null`.
-
-* **Manajemen Baris & Kolom:** `+ Row`, hapus baris per indeks asli (`×`), `+ Variable`, serta *Edit* (rename, ubah tipe dengan validasi ketat `String → Numeric`, ubah skala) dan *Delete* variabel di **Variable Summary**.
-
+* **Manajemen Baris & Kolom:** `+ Row`, hapus baris per indeks asli (`×`), `+ Variable`, serta *Edit* dan *Delete* variabel di **Variable Summary**.
 * **SPSS-Style Value Labels:** Dapat diatur per variabel di **Variable Summary** dan di-toggle tampilannya di Data Grid tanpa mengubah kode numerik mentah.
-
 * **Proyeksi Non-Destruktif (`viewIndices`):** Sorting 3-state, pencarian *debounced*, dan filter *Missing Only* bekerja pada `Int32Array` tanpa mengubah urutan baris asli (aman untuk Time Series & Panel).
 
 ### 6.3 API `dataContext` (Tersedia Identik di `js-sync` dan `computeWorker.js`)
 
 Setiap fungsi `validate(dataContext, config)` dan `run(dataContext, config, runtime)` menerima objek `dataContext` dengan metode baku:
-
 * `dataContext.meta` & `dataContext.variables`
-
 * `dataContext.getVariableMeta(varName)`
-
-* `dataContext.getValueLabels(varName)` → mengembalikan kamus `{ code: label }`
-
-* **`dataContext.formatValueLabel(varName, value, missingText = "(Missing)")`** → **WAJIB digunakan** oleh seluruh modul analisis saat mencetak label grup/kategori/faktor pada tabel atau grafik output agar label SPSS otomatis tampil menggantikan kode angka.
-
-* `dataContext.getColumn(varName)` → salinan larik nilai kolom
-
-* `dataContext.getMatrix(varNames, { missing: "listwise" })` → mengembalikan `{ varNames, rows, usedIndices, nUsed, nExcluded }`
+* `dataContext.getValueLabels(varName)`
+* **`dataContext.formatValueLabel(varName, value, missingText = "(Missing)")`** → **WAJIB digunakan** oleh seluruh modul analisis saat mencetak label grup/kategori/faktor pada tabel atau grafik output.
+* `dataContext.getColumn(varName)`
+* `dataContext.getMatrix(varNames, { missing: "listwise" })`
 
 ### 6.4 Strategi Master Preset (`data/presets/manifest.json`)
 
-Ditambahkan bertahap berbasis struktur data (bukan 1 preset per 1 modul):
-
-1. `general_cross_section.csv` *(sudah ada — dengan `defaultValueLabels`)*: melayani Descriptives, Normality, Hypothesis, Regression/GLM, Multivariate, Path.
-
-2. `survival_data.csv` / `Preset_Survival_Analysis_N200.xlsx` *(tersedia & terverifikasi)*: `Time`, `Start_Time`, `Event_Status`, `Event_Code`, grup perlakuan, strata, klaster, offset, bobot, serta sheet khusus *Non-PH Crossing Hazards*.
-
-3. `macro_panel_data.csv` / `Preset_Static_Panel_SAT.xlsx` *(tersedia & terverifikasi paritas STATA 17 MP & R `plm`/`lmtest`/`sandwich`/`car`)*: 3 sheet panel (*Balanced Macro Panel* $T > G$, *Unbalanced Gap + Singleton + Missing Panel*, dan *Finance Fama-MacBeth Panel* $G > T$) untuk Static Panel.
-
-4. `Preset_Dynamic_GMM_SAT.xlsx` *(tersedia & terverifikasi paritas 6–7 digit STATA 17 MP `xtabond2`/`xtdpd`/`ivregress` & R `plm::pgmm`/`AER::ivreg`)*: 3 sheet panel dinamis (`GMM_N30_T5`, `GMM_N30_T10`, `GMM_N30_T15`) mencakup regresor *Endogenous*, *Predetermined*, *Exogenous*, *Excluded IV*, moderator kontinu, suku kuadratik, dan faktor *time-invariant*.
-
-5. `macro_time_series.csv` *(ditambah saat sesi Time Series)*: `Period` dan seri waktu untuk Stationarity, ARIMA, ECM, ARDL, VAR, VECM.
-
-6. `survey_latent_sem.csv` *(ditambah saat sesi SEM/Validity/Factor)*: indikator Likert multi-konstruk untuk Validity, Factor Analysis, PLS-SEM, CB-SEM.
+1. `general_cross_section.csv` *(sudah ada — dengan `defaultValueLabels`)*: Descriptives, Normality, Hypothesis, Regression/GLM, Multivariate, Path.
+2. `survival_data.csv` / `Preset_Survival_Analysis_N200.xlsx` *(terverifikasi)*: Survival Analysis.
+3. `macro_panel_data.csv` / `Preset_Static_Panel_SAT.xlsx` *(terverifikasi)*: Static Panel.
+4. `Preset_Dynamic_GMM_SAT.xlsx` *(terverifikasi)*: Dynamic Panel GMM & Panel Unit Root (Gen-1 & Gen-2).
+5. `Preset_TimeSeries_MLR_WLS_N200.xlsx` / `macro_time_series.csv` *(terverifikasi paritas EViews 13 & Python `statsmodels`)*: Stationarity, Cointegration, ARIMA, ECM, ARDL, VAR, VECM.
+6. `survey_latent_sem.csv` *(ditambah saat sesi SEM/Factor)*: Validity, Factor Analysis, PLS-SEM, CB-SEM.
 
 ## 7. Kontrak Antarmuka Modul Analisis (`Module Interface Contract`)
 
 ### 7.1 Modul Standar (`customPanel: false`)
 
-Setiap berkas di `js/modules/<category>/<module>.js` wajib mengekspor satu objek default:
-
-```javascript
-export default {
-  meta: {
-    id: "module-id",                 // Harus persis sama dengan id di registry.js
-    name: "Module Display Name",     // Bahasa Inggris
-    category: "regression",
-    engine: "js-sync",               // "js-sync" | "js-worker" | "webr"
-    requiresData: true,              // false khusus utilitas seperti sample-size
-    version: "1.0.0",
-    customPanel: false               // true jika memakai UI pemetaan khusus (lihat 7.2)
-  },
-
-  slots: [
-    {
-      id: "dependent",
-      label: "Dependent Variable",
-      multiple: false,               // false = 1 var (string), true = multi var (array)
-      required: true,
-      minItems: 1,
-      allowedMeasures: ["scale"]     // "scale" | "ordinal" | "nominal"
-    }
-  ],
-
-  options: [
-    {
-      group: "Statistics",
-      collapsed: false,
-      items: [
-        // type: "checkbox" | "number" | "select" | "radio"
-        // mendukung properti opsional dependsOn: "checkboxId"
-        // select/radio mendukung properti choices atau options
-        { id: "ci", type: "checkbox", label: "Confidence intervals", default: true },
-        { id: "ciLevel", type: "number", label: "Interval (%)", default: 95, min: 50, max: 99.9, dependsOn: "ci" }
-      ]
-    }
-  ],
-
-  validate(dataContext, config) {
-    return { valid: true, errors: [], warnings: [] };
-  },
-
-  async run(dataContext, config, runtime) {
-    // runtime.reportProgress("...") tersedia untuk update status loading
-    // DILARANG menyentuh DOM/HTML atau menulis narasi kesimpulan
-    return {
-      title: "Module Display Name",
-      subtitle: "Method details",
-      meta: { nUsed: 0, nExcluded: 0 },
-      blocks: []
-    };
-  }
-};
-```
-
-*(Catatan teknis: Pada `config.slots`, slot dengan `multiple: false` disimpan sebagai string nama variabel atau `null`, sedangkan `multiple: true` disimpan sebagai array string.)*
+Setiap berkas di `js/modules/<category>/<module>.js` wajib mengekspor satu objek default (`meta`, `slots`, `options`, `validate(dataContext, config)`, `async run(dataContext, config, runtime)`).
 
 ### 7.2 Modul dengan Custom Panel (`customPanel: true`)
 
-Terverifikasi aktif di `js/ui/configPanel.js` (referensi implementasi: `rmAnovaManova.js` + `rmPanel.js`, `binaryLogistic.js`, `ordinalRegression.js`, `multinomialRegression.js`, `probitTobit.js`, `glm.js`, `survivalAnalysis.js`, `staticPanel.js`, serta `dynamicGmm.js`; siap dipakai ulang untuk Time Series dan SEM). Modul menyetel `meta.customPanel: true`, `slots: []`, dan menyediakan *lifecycle hooks* berikut sambil tetap mewarisi *Header*, *Validation Box*, *Options Accordions*, *Edit Mode*, dan *Footer* standar:
-
-* **`getDefaultCustomConfig(variables)`** → mengembalikan objek awal yang disimpan ke `config.custom` (otomatis ikut tersimpan dalam `configSnapshot` untuk fitur *Edit Analysis*).
-
-* **`renderCustomPanel(mountEl, { config, variables, rerender, clearErrors, toast })`** → merender UI pemetaan khusus di dalam `#cfg-custom-mount`. *(Catatan penting: Simpan state UI sementara seperti seleksi checkbox & posisi scroll di objek module-level, bukan pada properti DOM `mountEl`, karena `rerender()` membangun ulang `#cfg-custom-mount`.)*
-
-* **`onVariableRenamed(config, oldName, newName)`** → menyinkronkan rename kolom dari DataView ke dalam `config.custom`.
-
-* **`onDataMutated(config, variables)`** → membersihkan variabel terhapus / tidak kompatibel saat struktur kolom DataView berubah.
+Terverifikasi aktif di `js/ui/configPanel.js` (referensi implementasi: `rmAnovaManova.js` + `rmPanel.js`, `binaryLogistic.js`, `ordinalRegression.js`, `multinomialRegression.js`, `probitTobit.js`, `glm.js`, `survivalAnalysis.js`, `staticPanel.js`, `dynamicGmm.js`, serta `stationarity.js` + `stationarityPanel.js`). Modul menyetel `meta.customPanel: true`, `slots: []`, dan menyediakan *lifecycle hooks* `getDefaultCustomConfig`, `renderCustomPanel`, `onVariableRenamed`, dan `onDataMutated`.
 
 #### Standar UI `Available Variables` & Color-Coded Scale Badges (Wajib untuk Custom Panel Baru)
-Seluruh modul *Custom Panel* baru wajib menyeragamkan perilaku pemetaan variabel seperti pada `binaryLogistic.js`, `ordinalRegression.js`, `multinomialRegression.js`, `probitTobit.js`, `glm.js`, `survivalAnalysis.js`, `staticPanel.js`, dan `dynamicGmm.js`:
-1. **Checkbox-First Selection:** Setiap baris variabel di daftar *Available Variables* (scrollable listbox) menggunakan `<input type="checkbox">` dengan indikator jumlah terpilih (`N selected`) dan tombol `Clear`. Tombol `+ Add` pada setiap slot otomatis dalam kondisi `disabled` hingga pengguna mencentang minimal 1 variabel (atau tepat 1 variabel untuk slot tunggal seperti *Entity ID*, *Time ID*, *Dependent*, *Time*, *Status*, *Weight*, dan *Cluster*).
-2. **Skema Badge Skala Berwarna & Singkatan:** Ditampilkan konsisten pada baris *Available Variables* dan *chip* variabel di dalam slot:
+1. **Checkbox-First Selection:** Setiap baris variabel di daftar *Available Variables* menggunakan `<input type="checkbox">` dengan indikator jumlah terpilih (`N selected`) dan tombol `Clear`.
+2. **Skema Badge Skala Berwarna & Singkatan:**
 
 | Tipe / Skala Variabel (`DataStore`) | Singkatan | Warna Latar / Teks / Border |
 | --- | --- | --- |
@@ -427,56 +280,18 @@ Seluruh modul *Custom Panel* baru wajib menyeragamkan perilaku pemetaan variabel
 
 ## 8. Skema Output Terstandarisasi (`Output JSON Schema`)
 
-Setiap fungsi `run()` wajib mengembalikan larik `blocks` yang hanya terdiri dari 4 tipe blok berikut (seluruh teks label dan catatan kaki dalam **Bahasa Inggris**):
-
-1. **`type: "table"`:** *(juga disarankan untuk matriks korelasi/kovarians berlabel baris eksplisit agar tidak terjadi pergeseran atau kolom kanan kosong)*
-
-   ```json
-   {
-     "id": "tbl_unique_id",
-     "type": "table",
-     "title": "APA Table Title",
-     "columns": [
-       { "key": "term", "label": "Variable", "align": "left", "format": "text" },
-       { "key": "b", "label": "B", "align": "right", "format": "number", "decimals": 3 },
-       { "key": "df", "label": "df", "align": "right", "format": "integer" },
-       { "key": "p", "label": "p", "align": "right", "format": "pvalue", "decimals": 3 }
-     ],
-     "rows": [{ "term": "Age", "b": 0.412, "df": 58, "p": 0.0001 }],
-     "footnotes": ["Note. Technical estimation note only (no automated interpretation)."]
-   }
-   ```
-
-   *(Format yang didukung `exportEngine.formatCellValue`: `"text"`, `"number"`, `"integer"`, `"pvalue"` [< .001 otomatis], `"percent"`).*
-
-2. **`type: "matrix"`:** `{ id, type: "matrix", title, headers: [...], rows: [[rowLabel, val1, ...]], decimals: 3, footnotes: [] }`
-
-3. **`type: "chart"`:** `{ id, type: "chart", title, renderType: "svg", svg: "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 560 280' ...>...</svg>", footnotes: [] }`
-
-4. **`type: "notice"`:** `{ id, type: "notice", level: "info | warning | error", message: "Technical diagnostic message." }`
+Setiap fungsi `run()` wajib mengembalikan larik `blocks` yang hanya terdiri dari 4 tipe blok: `"table"`, `"matrix"`, `"chart"` (`renderType: "svg"`), dan `"notice"` (`level: "info | warning | error"`). Seluruh label dan catatan kaki dalam **Bahasa Inggris**, murni menyajikan angka/statistik tanpa narasi kesimpulan otomatis.
 
 ## 9. UI Layout & Export Pipeline Terpusat
 
-* **Default Sidebar Width (`30%`):** Panel konfigurasi kiri (`.config-panel`) menggunakan `width: var(--sidebar-width, 30%)`, `min-width: 300px`, `max-width: 55%`, dan `flex-shrink: 0` (dengan split-pane resizer di `js/app.js` pada rentang `300px`–`55%`).
-
-* **Independent Scrolling:** Sidebar kiri (`.cfg-scroll`), panel output utama (`.results-panel`), dan masing-masing kartu output (`.result-card-body`, `max-height: 520px`) memiliki *scrollbar* independen dengan pengaman `flex-shrink: 0` dan pemeliharaan posisi gulir (*scroll preservation*).
-
-* **Dropdown Overflow Guard (`css/output-apa.css`):** Seluruh `<select:not([multiple])>` di dalam `.cfg-scroll` terkunci pada `min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis;` agar opsi berteks panjang tidak pernah meluber keluar kartu *ConfigPanel* tanpa mengganggu *scrollbar* elemen multi-pilih.
-
-* **Aligned Footer Bar:** Footer kiri (`.cfg-footer`: Reset & Run Analysis) dan banner kanan (`.results-cta-banner`: link `statistikian.com` & CTA WhatsApp `081515699060`) terkunci pada tinggi seragam `55px`.
-
-* **Export Engine Terpusat (`js/ui/exportEngine.js`):** Setiap modul baru otomatis mewarisi **Copy APA (HTML + TSV)**, **Export Word (.doc)**, **Export Excel (.xlsx — lazy SheetJS)**, serta **Download SVG / PNG** tanpa perlu menulis kode ekspor di dalam modul.
+* **Default Sidebar Width (`30%`):** `.config-panel` menggunakan `width: var(--sidebar-width, 30%)`, `min-width: 300px`, `max-width: 55%`, dan `flex-shrink: 0`.
+* **Independent Scrolling & Dropdown Overflow Guard:** `.cfg-scroll`, `.results-panel`, dan `.result-card-body` memiliki *scrollbar* independen; `<select:not([multiple])>` terkunci pada `max-width: 100%; overflow: hidden; text-overflow: ellipsis;`.
+* **Aligned Footer Bar (`55px`) & Export Engine Terpusat (`js/ui/exportEngine.js`):** Copy APA (HTML + TSV), Export Word (`.doc`), Export Excel (`.xlsx`), dan Download SVG/PNG otomatis tersedia untuk seluruh modul.
 
 ## 10. Protokol Sesi Migrasi ST Engine (Untuk Sesi Chat Baru)
 
-Setiap kali membuka sesi chat baru untuk migrasi modul ST Engine:
-
-1. **Lampirkan file `SPEC.md` v2.5 ini** bersama kode ST Engine lama (1 modul per giliran agar presisi rumus terjaga).
-
-2. **Konversi ke Vanilla JS First:** Buang seluruh UI lama, pembaca CSV lama, tombol ekspor lama, serta blok teks kesimpulan/keterangan/penjelasan; manfaatkan `js/core/math/` dan pustaka reusable (`glmCore.js`, `glmDiagnostics.js`, `glmPlots.js`, `chiSquareCore.js`, `linearCore.js`, `linearDiagnostics.js`, `linearPlots.js`, `curveCore.js`, `ivCore.js`, `binaryGlmCore.js`, `binaryGlmDiagnostics.js`, `ordinalCore.js`, `ordinalDiagnostics.js`, `multinomialCore.js`, `multinomialDiagnostics.js`, `tobitCore.js`, `probitBioassayCore.js`, `probitTobitDiagnostics.js`, `glzCore.js`, `glzDiagnostics.js`, `survivalCore.js`, `survivalParametricCore.js`, `survivalDiagnostics.js`, `panelData.js`, `panelVce.js`, `panelCoreEstimators.js`, `panelAdvancedEstimators.js`, `panelDiagnostics.js`, `panelPlots.js`, `dynamicGmmCore.js`, `dynamicGmmDiagnostics.js`, `dynamicGmmPlots.js`) atau `js-worker` sebelum mempertimbangkan WebR.
-
-3. **Gunakan `dataContext.formatValueLabel()`** untuk setiap variabel kategori/grup/faktor agar SPSS-style Value Labels otomatis tampil pada output.
-
-4. **Aktifkan di `js/core/registry.js`:** Ubah `status: "planned"` menjadi `status: "ready"` (dan sesuaikan `engine` bila berubah).
-
-5. **Verifikasi Paritas Numerik:** Uji modul di SAT melawan SPSS/JASP/EViews/STATA/R/Python/ST Engine lama menggunakan dataset yang sama hingga presisi 3–4 digit di belakang koma sebelum berlanjut ke modul berikutnya.
+1. **Lampirkan file `SPEC.md` v2.6 ini** bersama kode ST Engine lama (1 modul per giliran agar presisi rumus terjaga).
+2. **Konversi ke Vanilla JS First:** Buang UI lama, pembaca CSV lama, tombol ekspor lama, serta blok teks kesimpulan/interpretasi; manfaatkan `js/core/math/` dan seluruh pustaka *reusable* (khususnya `tsCore.js`, `unitRootCore.js`, `panelUnitRootCore.js`, `panelCsdUnitRootCore.js`, `tsPlots.js` untuk rumpun Time Series & Kointegrasi) di `js-worker`.
+3. **Gunakan `dataContext.formatValueLabel()`** untuk setiap variabel kategori/grup/faktor/entitas/waktu.
+4. **Aktifkan di `js/core/registry.js`:** Ubah `status: "planned"` menjadi `status: "ready"`.
+5. **Verifikasi Paritas Numerik:** Uji modul di SAT melawan EViews/STATA/SPSS/JASP/R/Python menggunakan dataset yang sama hingga presisi 3–6 digit sebelum berlanjut ke modul berikutnya.
