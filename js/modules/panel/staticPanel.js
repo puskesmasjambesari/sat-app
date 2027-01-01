@@ -4,7 +4,8 @@
  *
  * Engine : js-worker (100% Vanilla JS, Web Worker, Zero WebR)
  * UI     : Custom Panel (Checkbox-First Available Variables + Color-Coded Scale Badges
- *          + Context-Aware Adaptive Estimator & VCE Controls)
+ *          + Context-Aware Adaptive Estimator & VCE Controls
+ *          + Step-by-Step Comparison & Specification Baseline Modal)
  * Policy : Pure APA statistical output tables, matrices, SVG charts & technical notices.
  *          Default checked options strictly follow SPSS/JASP baseline conventions.
  */
@@ -18,6 +19,8 @@ import {
 import { PANEL_VCE_TYPES } from "./panelVce.js";
 
 import {
+  formatPanelEffectLabel,
+  formatRemMethodLabel,
   fitPooledOls,
   fitFixedEffects,
   fitRandomEffects,
@@ -98,32 +101,52 @@ const INFERENCE_CHOICES = [
   { value: "asymptotic", label: "Asymptotic (z / Chi2)" }
 ];
 
+const VCE_SHORT_LABELS = {
+  conventional: "Conventional",
+  hc0: "White HC0",
+  hc1: "White HC1",
+  hc2: "White HC2",
+  hc3: "White HC3",
+  cluster_entity: "Entity-Cluster",
+  cluster_time: "Time-Cluster",
+  cluster_twoway: "2-Way Cluster",
+  driscoll_kraay: "Driscoll-Kraay",
+  hac_panel: "Panel HAC"
+};
+
 /* ============================================================================
- * 2. CUSTOM PANEL UI HELPERS (BADGES & SLOT RENDERERS)
+ * 2. CONFIG DEFAULTS & COMPARISON PLAN RESOLVER (WORKER-SAFE, ZERO DOM)
  * ========================================================================== */
 
-function getScaleBadgeMeta(v) {
-  if (!v) return { text: "Scale", bg: "#dbeafe", fg: "#1d4ed8", border: "#93c5fd" };
-  if (v.measure === "ordinal") {
-    return { text: "Ord", bg: "#ede9fe", fg: "#6d28d9", border: "#c4b5fd" };
-  }
-  if (v.measure === "nominal") {
-    if (Number(v.uniqueCount) > 2) {
-      return { text: "Mult", bg: "#fef3c7", fg: "#b45309", border: "#fcd34d" };
-    }
-    return { text: "Nom", bg: "#dcfce7", fg: "#15803d", border: "#86efac" };
-  }
-  return { text: "Scale", bg: "#dbeafe", fg: "#1d4ed8", border: "#93c5fd" };
-}
+function ensureComparisonDefaults(comp) {
+  const cmp = comp || {};
+  const cem = cmp.cem || {};
+  const fem = cmp.fem || {};
+  const rem = cmp.rem || {};
 
-function createBadgeEl(v) {
-  const b = getScaleBadgeMeta(v);
-  const span = document.createElement("span");
-  span.textContent = b.text;
-  span.style.cssText =
-    `display:inline-block;padding:1px 5px;font-size:10px;font-weight:600;border-radius:4px;` +
-    `background:${b.bg};color:${b.fg};border:1px solid ${b.border};flex-shrink:0;line-height:1.3;`;
-  return span;
+  return {
+    syncEffect: cmp.syncEffect !== undefined ? Boolean(cmp.syncEffect) : true,
+    specEffect: cmp.specEffect || "individual",
+    cem: {
+      includeIntercept: cem.includeIntercept !== undefined ? Boolean(cem.includeIntercept) : true,
+      vceMode: cem.vceMode || "sync",
+      maxLag: cem.maxLag !== undefined ? cem.maxLag : "",
+      inferenceMode: cem.inferenceMode || "auto"
+    },
+    fem: {
+      effect: fem.effect || "individual",
+      vceMode: fem.vceMode || "sync",
+      maxLag: fem.maxLag !== undefined ? fem.maxLag : "",
+      inferenceMode: fem.inferenceMode || "auto"
+    },
+    rem: {
+      effect: rem.effect || "individual",
+      remMethod: rem.remMethod || "swar",
+      vceMode: rem.vceMode || "sync",
+      maxLag: rem.maxLag !== undefined ? rem.maxLag : "",
+      inferenceMode: rem.inferenceMode || "auto"
+    }
+  };
 }
 
 function ensureCustomDefaults(custom) {
@@ -159,22 +182,233 @@ function ensureCustomDefaults(custom) {
     pcseNmk: Boolean(c.pcseNmk),
 
     fmUseNeweyWest: Boolean(c.fmUseNeweyWest),
-    fmLag: c.fmLag !== undefined ? c.fmLag : ""
+    fmLag: c.fmLag !== undefined ? c.fmLag : "",
+
+    comparison: ensureComparisonDefaults(c.comparison)
   };
 }
 
-function makeSelectControl(labelText, choices, currentValue, onChange) {
+function parseOptionalLag(val) {
+  if (val === "" || val === null || val === undefined) return null;
+  const n = Number(val);
+  return Number.isFinite(n) && n >= 0 ? Math.floor(n) : null;
+}
+
+function resolveSmallSample(estimator, inferenceMode) {
+  if (inferenceMode === "small") return true;
+  if (inferenceMode === "asymptotic") return false;
+  return ["pooled", "fe", "be", "fd", "fmb"].includes(estimator);
+}
+
+/**
+ * Resolves exact execution options for CEM, FEM, REM comparison suite and
+ * unified specification tests (Chow, BP-LM, Hausman) given current config.
+ */
+function resolveComparisonPlan(c, ciLevel = 95) {
+  const cmp = ensureComparisonDefaults(c.comparison);
+  const est = c.estimator;
+  const activeSupportsPluginVce = !["fgls", "pcse", "fmb"].includes(est);
+  const activeSyncVce = activeSupportsPluginVce ? c.vceType || "conventional" : "conventional";
+  const activeSyncLag = activeSupportsPluginVce ? parseOptionalLag(c.maxLag) : null;
+
+  // Shared effect dimension used by specification tests (and FEM/REM when syncEffect is true)
+  const sharedEffect = est === "fe" || est === "re" ? c.effect : cmp.specEffect;
+
+  const pickVce = (slotCfg) => {
+    if (!slotCfg.vceMode || slotCfg.vceMode === "sync") {
+      return { vceType: activeSyncVce, maxLag: activeSyncLag, synced: true };
+    }
+    return {
+      vceType: slotCfg.vceMode,
+      maxLag: parseOptionalLag(slotCfg.maxLag),
+      synced: false
+    };
+  };
+
+  // CEM options
+  let cemOpts;
+  if (est === "pooled") {
+    cemOpts = {
+      includeIntercept: c.includeIntercept,
+      vceType: activeSyncVce,
+      maxLag: activeSyncLag,
+      smallSample: resolveSmallSample("pooled", c.inferenceMode),
+      ciLevel,
+      isActive: true
+    };
+  } else {
+    const v = pickVce(cmp.cem);
+    cemOpts = {
+      includeIntercept: cmp.cem.includeIntercept,
+      vceType: v.vceType,
+      maxLag: v.maxLag,
+      smallSample: resolveSmallSample("pooled", cmp.cem.inferenceMode),
+      ciLevel,
+      isActive: false
+    };
+  }
+
+  // FEM options
+  let femOpts;
+  if (est === "fe") {
+    femOpts = {
+      effect: c.effect,
+      vceType: activeSyncVce,
+      maxLag: activeSyncLag,
+      smallSample: resolveSmallSample("fe", c.inferenceMode),
+      ciLevel,
+      isActive: true
+    };
+  } else {
+    const v = pickVce(cmp.fem);
+    femOpts = {
+      effect: cmp.syncEffect ? sharedEffect : cmp.fem.effect,
+      vceType: v.vceType,
+      maxLag: v.maxLag,
+      smallSample: resolveSmallSample("fe", cmp.fem.inferenceMode),
+      ciLevel,
+      isActive: false
+    };
+  }
+
+  // REM options
+  let remOpts;
+  if (est === "re") {
+    remOpts = {
+      effect: c.effect,
+      remMethod: c.remMethod,
+      vceType: activeSyncVce,
+      maxLag: activeSyncLag,
+      smallSample: resolveSmallSample("re", c.inferenceMode),
+      ciLevel,
+      isActive: true
+    };
+  } else {
+    const v = pickVce(cmp.rem);
+    remOpts = {
+      effect: cmp.syncEffect ? sharedEffect : cmp.rem.effect,
+      remMethod: cmp.rem.remMethod,
+      vceType: v.vceType,
+      maxLag: v.maxLag,
+      smallSample: resolveSmallSample("re", cmp.rem.inferenceMode),
+      ciLevel,
+      isActive: false
+    };
+  }
+
+  // Specification tests always run on a single consistent effect dimension & REM variance method
+  const specEffect = sharedEffect;
+  const specRemMethod = remOpts.remMethod;
+  const hausmanRobustVce = activeSyncVce;
+  const hausmanRobustLag = activeSyncLag;
+
+  return {
+    sharedEffect,
+    specEffect,
+    specRemMethod,
+    hausmanRobustVce,
+    hausmanRobustLag,
+    syncEffect: cmp.syncEffect,
+    hasIndependentEffects: femOpts.effect !== remOpts.effect,
+    activeSyncVce,
+    cemOpts,
+    femOpts,
+    remOpts
+  };
+}
+
+function formatShortActiveDesc(c) {
+  const est = c.estimator;
+  const vceShort = VCE_SHORT_LABELS[c.vceType] || c.vceType;
+  if (est === "fe") {
+    return `FEM (${formatPanelEffectLabel(c.effect)}, ${vceShort})`;
+  }
+  if (est === "re") {
+    return `REM (${formatPanelEffectLabel(c.effect)}, ${formatRemMethodLabel(c.remMethod)}, ${vceShort})`;
+  }
+  if (est === "pooled") {
+    return `CEM (${c.includeIntercept ? "Intercept" : "No Int."}, ${vceShort})`;
+  }
+  if (est === "cre") {
+    return `CRE Mundlak (${formatRemMethodLabel(c.remMethod === "mle" ? "swar" : c.remMethod)}, ${vceShort})`;
+  }
+  if (est === "be") {
+    return `Between Effects (${c.effect === "time" ? "Time" : "Entity"}, ${vceShort})`;
+  }
+  if (est === "fd") {
+    return `First Differences (${vceShort})`;
+  }
+  if (est === "fgls") {
+    return `FGLS (${c.fglsPanels}, ${c.fglsCorr})`;
+  }
+  if (est === "pcse") {
+    return `PCSE (${c.pcseCorr}, ${c.pcseSigmaMode})`;
+  }
+  return `Fama-MacBeth (${c.fmUseNeweyWest ? "Newey-West" : "Classical"})`;
+}
+
+function formatShortCompPill(plan, c) {
+  const parts = [];
+  if (c.estimator !== "pooled") {
+    const vTxt = VCE_SHORT_LABELS[plan.cemOpts.vceType] || plan.cemOpts.vceType;
+    parts.push(`CEM (${vTxt})`);
+  }
+  if (c.estimator !== "fe") {
+    const vTxt = VCE_SHORT_LABELS[plan.femOpts.vceType] || plan.femOpts.vceType;
+    parts.push(`FEM (${formatPanelEffectLabel(plan.femOpts.effect)}, ${vTxt})`);
+  }
+  if (c.estimator !== "re") {
+    const vTxt = VCE_SHORT_LABELS[plan.remOpts.vceType] || plan.remOpts.vceType;
+    parts.push(
+      `REM (${formatPanelEffectLabel(plan.remOpts.effect)}, ${formatRemMethodLabel(plan.remOpts.remMethod)}, ${vTxt})`
+    );
+  }
+  return parts.join(" · ");
+}
+
+/* ============================================================================
+ * 3. CUSTOM PANEL UI HELPERS & STEP-BY-STEP COMPARISON MODAL
+ * ========================================================================== */
+
+function getScaleBadgeMeta(v) {
+  if (!v) return { text: "Scale", bg: "#dbeafe", fg: "#1d4ed8", border: "#93c5fd" };
+  if (v.measure === "ordinal") {
+    return { text: "Ord", bg: "#ede9fe", fg: "#6d28d9", border: "#c4b5fd" };
+  }
+  if (v.measure === "nominal") {
+    if (Number(v.uniqueCount) > 2) {
+      return { text: "Mult", bg: "#fef3c7", fg: "#b45309", border: "#fcd34d" };
+    }
+    return { text: "Nom", bg: "#dcfce7", fg: "#15803d", border: "#86efac" };
+  }
+  return { text: "Scale", bg: "#dbeafe", fg: "#1d4ed8", border: "#93c5fd" };
+}
+
+function createBadgeEl(v) {
+  const b = getScaleBadgeMeta(v);
+  const span = document.createElement("span");
+  span.textContent = b.text;
+  span.style.cssText =
+    `display:inline-block;padding:1px 5px;font-size:10px;font-weight:600;border-radius:4px;` +
+    `background:${b.bg};color:${b.fg};border:1px solid ${b.border};flex-shrink:0;line-height:1.3;`;
+  return span;
+}
+
+function makeSelectControl(labelText, choices, currentValue, onChange, disabled = false) {
   const wrap = document.createElement("div");
   wrap.style.cssText = "display:flex;flex-direction:column;gap:3px;min-width:0;";
 
   const lbl = document.createElement("label");
   lbl.textContent = labelText;
-  lbl.style.cssText = "font-size:11.5px;font-weight:600;color:#334155;";
+  lbl.style.cssText = `font-size:11.5px;font-weight:600;color:${disabled ? "#94a3b8" : "#334155"};`;
 
   const sel = document.createElement("select");
+  sel.disabled = Boolean(disabled);
   sel.style.cssText =
-    "width:100%;max-width:100%;min-width:0;padding:5px 7px;font-size:12px;" +
-    "border:1px solid #cbd5e1;border-radius:5px;background:#fff;color:#0f172a;";
+    `width:100%;max-width:100%;min-width:0;padding:5px 7px;font-size:12px;` +
+    `border:1px solid #cbd5e1;border-radius:5px;` +
+    `background:${disabled ? "#f1f5f9" : "#fff"};color:${disabled ? "#64748b" : "#0f172a"};` +
+    `cursor:${disabled ? "not-allowed" : "pointer"};`;
   for (const ch of choices) {
     const opt = document.createElement("option");
     opt.value = ch.value;
@@ -225,18 +459,461 @@ function makeTextNumberControl(labelText, placeholder, value, onChange) {
   return wrap;
 }
 
+/**
+ * Opens the context-aware Step-by-Step Modal for configuring CEM / FEM / REM
+ * comparison models and specification test baselines.
+ */
+function openComparisonModal(c, onApply) {
+  if (typeof document === "undefined") return;
+
+  // Remove any stale modal if present
+  const prev = document.getElementById("sat-panel-comparison-modal");
+  if (prev) prev.remove();
+
+  // Deep clone comparison config as editable draft
+  const draft = ensureComparisonDefaults(JSON.parse(JSON.stringify(c.comparison || {})));
+
+  // Determine contextual steps excluding the active model (when active is CEM, FEM, or REM)
+  const steps = [];
+  if (c.estimator !== "pooled") {
+    steps.push({ id: "cem", title: "CEM (Pooled OLS)", badge: "Step" });
+  }
+  if (c.estimator !== "fe") {
+    steps.push({ id: "fem", title: "FEM (Fixed Effects)", badge: "Step" });
+  }
+  if (c.estimator !== "re") {
+    steps.push({ id: "rem", title: "REM (Random Effects)", badge: "Step" });
+  }
+
+  let activeStepIdx = 0;
+
+  const activeSupportsPluginVce = !["fgls", "pcse", "fmb"].includes(c.estimator);
+  const activeVceShort = activeSupportsPluginVce
+    ? VCE_SHORT_LABELS[c.vceType] || c.vceType
+    : "Conventional";
+
+  const compVceChoices = [
+    { value: "sync", label: `Sync with Active Model (${activeVceShort})` },
+    ...PANEL_VCE_TYPES
+  ];
+
+  const backdrop = document.createElement("div");
+  backdrop.id = "sat-panel-comparison-modal";
+  backdrop.style.cssText =
+    "position:fixed;inset:0;z-index:9999;background:rgba(15,23,42,0.52);" +
+    "display:flex;align-items:center;justify-content:center;padding:16px;" +
+    "font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;";
+
+  const dialog = document.createElement("div");
+  dialog.style.cssText =
+    "width:100%;max-width:560px;max-height:88vh;background:#ffffff;border-radius:10px;" +
+    "box-shadow:0 20px 45px rgba(15,23,42,0.28);display:flex;flex-direction:column;overflow:hidden;";
+  backdrop.appendChild(dialog);
+
+  const closeModal = () => {
+    document.removeEventListener("keydown", onKeyDown);
+    backdrop.remove();
+  };
+
+  const onKeyDown = (ev) => {
+    if (ev.key === "Escape") closeModal();
+  };
+  document.addEventListener("keydown", onKeyDown);
+
+  backdrop.addEventListener("click", (ev) => {
+    if (ev.target === backdrop) closeModal();
+  });
+
+  function renderModalContent() {
+    dialog.innerHTML = "";
+
+    const sharedEffect =
+      c.estimator === "fe" || c.estimator === "re" ? c.effect : draft.specEffect;
+
+    // 1) Modal Header
+    const header = document.createElement("div");
+    header.style.cssText =
+      "display:flex;align-items:center;justify-content:space-between;padding:13px 16px;" +
+      "background:#1e3a5f;color:#ffffff;flex-shrink:0;";
+
+    const titleWrap = document.createElement("div");
+    const hTitle = document.createElement("div");
+    hTitle.textContent = "Configure Comparison & Specification Models";
+    hTitle.style.cssText = "font-size:14px;font-weight:700;";
+    const hSub = document.createElement("div");
+    hSub.textContent = "Explicitly define counterpart CEM / FEM / REM models for Side-by-Side & Specification Tests";
+    hSub.style.cssText = "font-size:11px;color:#cbd5e1;margin-top:2px;";
+    titleWrap.appendChild(hTitle);
+    titleWrap.appendChild(hSub);
+
+    const closeBtn = document.createElement("button");
+    closeBtn.type = "button";
+    closeBtn.textContent = "×";
+    closeBtn.title = "Close";
+    closeBtn.style.cssText =
+      "border:none;background:rgba(255,255,255,0.14);color:#fff;width:26px;height:26px;" +
+      "border-radius:6px;font-size:18px;line-height:1;cursor:pointer;flex-shrink:0;";
+    closeBtn.addEventListener("click", closeModal);
+
+    header.appendChild(titleWrap);
+    header.appendChild(closeBtn);
+    dialog.appendChild(header);
+
+    // 2) Scrollable Body
+    const body = document.createElement("div");
+    body.style.cssText =
+      "padding:14px 16px;overflow-y:auto;display:flex;flex-direction:column;gap:12px;flex:1;";
+
+    // Active Model Read-Only Reference Box
+    const activeRef = document.createElement("div");
+    activeRef.style.cssText =
+      "padding:9px 11px;border-radius:6px;background:#eff6ff;border:1px solid #bfdbfe;" +
+      "font-size:12px;color:#1e3a8a;display:flex;flex-direction:column;gap:3px;";
+    activeRef.innerHTML =
+      `<div style="font-weight:700;font-size:11px;text-transform:uppercase;letter-spacing:0.3px;color:#1d4ed8;">Primary Active Model (Locked Reference)</div>` +
+      `<div style="font-weight:600;color:#0f172a;">${formatShortActiveDesc(c)}</div>`;
+    body.appendChild(activeRef);
+
+    // Shared Effect Synchronization Controls
+    const syncBox = document.createElement("div");
+    syncBox.style.cssText =
+      "padding:9px 11px;border-radius:6px;background:#f8fafc;border:1px solid #e2e8f0;" +
+      "display:flex;flex-direction:column;gap:7px;";
+
+    if (c.estimator !== "fe" && c.estimator !== "re") {
+      syncBox.appendChild(
+        makeSelectControl(
+          "Shared Panel Effect Dimension (FEM, REM & Chow / BP-LM / Hausman Tests)",
+          PANEL_EFFECT_CHOICES,
+          draft.specEffect,
+          (val) => {
+            draft.specEffect = val;
+            if (draft.syncEffect) {
+              draft.fem.effect = val;
+              draft.rem.effect = val;
+            }
+            renderModalContent();
+          }
+        )
+      );
+    }
+
+    syncBox.appendChild(
+      makeCheckboxControl(
+        `Lock FEM & REM to identical effect dimension (${formatPanelEffectLabel(sharedEffect)}) — recommended`,
+        draft.syncEffect,
+        (chk) => {
+          draft.syncEffect = chk;
+          if (chk) {
+            draft.fem.effect = sharedEffect;
+            draft.rem.effect = sharedEffect;
+          }
+          renderModalContent();
+        }
+      )
+    );
+
+    const syncNote = document.createElement("div");
+    syncNote.style.cssText = "font-size:11px;color:#64748b;line-height:1.4;";
+    syncNote.textContent = draft.syncEffect
+      ? `Both Side-by-Side Comparison and Specification Tests (Chow, BP-LM, Hausman) evaluate ${formatPanelEffectLabel(sharedEffect)} effects.`
+      : `Independent FEM/REM effect dimensions apply only to the Side-by-Side Comparison table; Specification Tests (Chow, BP-LM, Hausman) remain strictly aligned on ${formatPanelEffectLabel(sharedEffect)}.`;
+    syncBox.appendChild(syncNote);
+    body.appendChild(syncBox);
+
+    // Step Navigation Pills (Step 1 -> Step 2 [-> Step 3])
+    const stepBar = document.createElement("div");
+    stepBar.style.cssText = "display:flex;gap:6px;flex-wrap:wrap;";
+    steps.forEach((st, idx) => {
+      const isCur = idx === activeStepIdx;
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.textContent = `Step ${idx + 1}: ${st.title}`;
+      btn.style.cssText =
+        `flex:1;min-width:130px;padding:7px 10px;border-radius:6px;font-size:12px;font-weight:600;` +
+        `cursor:pointer;transition:all 0.15s;border:1px solid ${isCur ? "#1d4ed8" : "#cbd5e1"};` +
+        `background:${isCur ? "#1d4ed8" : "#f8fafc"};color:${isCur ? "#ffffff" : "#334155"};`;
+      btn.addEventListener("click", () => {
+        activeStepIdx = idx;
+        renderModalContent();
+      });
+      stepBar.appendChild(btn);
+    });
+    body.appendChild(stepBar);
+
+    // Active Step Configuration Card
+    const stepDef = steps[activeStepIdx];
+    const stepCard = document.createElement("div");
+    stepCard.style.cssText =
+      "padding:12px;border-radius:7px;border:1px solid #cbd5e1;background:#ffffff;" +
+      "display:flex;flex-direction:column;gap:10px;";
+
+    const stepHeading = document.createElement("div");
+    stepHeading.style.cssText =
+      "font-size:12.5px;font-weight:700;color:#0f172a;border-bottom:1px solid #e2e8f0;padding-bottom:6px;";
+    stepHeading.textContent = `Step ${activeStepIdx + 1} of ${steps.length} — Counterpart ${stepDef.title}`;
+    stepCard.appendChild(stepHeading);
+
+    if (stepDef.id === "cem") {
+      stepCard.appendChild(
+        makeCheckboxControl(
+          "Include intercept (constant) in Side-by-Side CEM",
+          draft.cem.includeIntercept,
+          (chk) => {
+            draft.cem.includeIntercept = chk;
+            renderModalContent();
+          }
+        )
+      );
+      stepCard.appendChild(
+        makeSelectControl("CEM Standard Errors / VCE", compVceChoices, draft.cem.vceMode, (val) => {
+          draft.cem.vceMode = val;
+          renderModalContent();
+        })
+      );
+      if (draft.cem.vceMode === "driscoll_kraay" || draft.cem.vceMode === "hac_panel") {
+        stepCard.appendChild(
+          makeTextNumberControl(
+            "CEM Kernel Lag Bandwidth (blank = auto)",
+            "Auto (Bartlett)",
+            draft.cem.maxLag,
+            (val) => { draft.cem.maxLag = val; }
+          )
+        );
+      }
+      stepCard.appendChild(
+        makeSelectControl(
+          "CEM Inference Distribution",
+          INFERENCE_CHOICES,
+          draft.cem.inferenceMode,
+          (val) => { draft.cem.inferenceMode = val; }
+        )
+      );
+      const cemHint = document.createElement("div");
+      cemHint.style.cssText = "font-size:11px;color:#64748b;";
+      cemHint.textContent =
+        "Note: Chow F/LR and Breusch-Pagan LM specification tests always use model-based (Conventional) Pooled OLS with intercept as required by asymptotic theory.";
+      stepCard.appendChild(cemHint);
+    } else if (stepDef.id === "fem") {
+      const femEffVal = draft.syncEffect ? sharedEffect : draft.fem.effect;
+      stepCard.appendChild(
+        makeSelectControl(
+          "FEM Panel Effect Dimension",
+          PANEL_EFFECT_CHOICES,
+          femEffVal,
+          (val) => {
+            draft.fem.effect = val;
+            renderModalContent();
+          },
+          draft.syncEffect
+        )
+      );
+      stepCard.appendChild(
+        makeSelectControl("FEM Standard Errors / VCE", compVceChoices, draft.fem.vceMode, (val) => {
+          draft.fem.vceMode = val;
+          renderModalContent();
+        })
+      );
+      if (draft.fem.vceMode === "driscoll_kraay" || draft.fem.vceMode === "hac_panel") {
+        stepCard.appendChild(
+          makeTextNumberControl(
+            "FEM Kernel Lag Bandwidth (blank = auto)",
+            "Auto (Bartlett)",
+            draft.fem.maxLag,
+            (val) => { draft.fem.maxLag = val; }
+          )
+        );
+      }
+      stepCard.appendChild(
+        makeSelectControl(
+          "FEM Inference Distribution",
+          INFERENCE_CHOICES,
+          draft.fem.inferenceMode,
+          (val) => { draft.fem.inferenceMode = val; }
+        )
+      );
+    } else if (stepDef.id === "rem") {
+      const remEffVal = draft.syncEffect ? sharedEffect : draft.rem.effect;
+      stepCard.appendChild(
+        makeSelectControl(
+          "REM Panel Effect Dimension",
+          PANEL_EFFECT_CHOICES,
+          remEffVal,
+          (val) => {
+            draft.rem.effect = val;
+            renderModalContent();
+          },
+          draft.syncEffect
+        )
+      );
+      stepCard.appendChild(
+        makeSelectControl(
+          "REM Variance Component Estimator (also used in Hausman Test)",
+          REM_METHOD_CHOICES,
+          draft.rem.remMethod,
+          (val) => {
+            draft.rem.remMethod = val;
+            renderModalContent();
+          }
+        )
+      );
+      if (remEffVal === "twoways" && draft.rem.remMethod === "mle") {
+        const warnMle = document.createElement("div");
+        warnMle.style.cssText =
+          "font-size:11px;color:#b45309;background:#fffbeb;border:1px solid #fde68a;border-radius:4px;padding:5px 7px;";
+        warnMle.textContent =
+          "Profile MLE is defined for One-Way RE; Two-Way RE automatically falls back to Amemiya variance components.";
+        stepCard.appendChild(warnMle);
+      }
+      stepCard.appendChild(
+        makeSelectControl("REM Standard Errors / VCE", compVceChoices, draft.rem.vceMode, (val) => {
+          draft.rem.vceMode = val;
+          renderModalContent();
+        })
+      );
+      if (draft.rem.vceMode === "driscoll_kraay" || draft.rem.vceMode === "hac_panel") {
+        stepCard.appendChild(
+          makeTextNumberControl(
+            "REM Kernel Lag Bandwidth (blank = auto)",
+            "Auto (Bartlett)",
+            draft.rem.maxLag,
+            (val) => { draft.rem.maxLag = val; }
+          )
+        );
+      }
+      stepCard.appendChild(
+        makeSelectControl(
+          "REM Inference Distribution",
+          INFERENCE_CHOICES,
+          draft.rem.inferenceMode,
+          (val) => { draft.rem.inferenceMode = val; }
+        )
+      );
+    }
+
+    body.appendChild(stepCard);
+
+    // Live Preview Summary of Full Comparison Plan
+    const previewPlan = resolveComparisonPlan({ ...c, comparison: draft });
+    const previewBox = document.createElement("div");
+    previewBox.style.cssText =
+      "padding:8px 10px;border-radius:6px;background:#f8fafc;border:1px dashed #94a3b8;" +
+      "font-size:11px;color:#334155;line-height:1.5;";
+    previewBox.innerHTML =
+      `<div style="font-weight:700;color:#1e293b;margin-bottom:2px;">Summary of Resulting Comparison & Specification Plan:</div>` +
+      `<div><strong>CEM:</strong> ${previewPlan.cemOpts.includeIntercept ? "Intercept" : "No Int."}, VCE ${VCE_SHORT_LABELS[previewPlan.cemOpts.vceType] || previewPlan.cemOpts.vceType}${previewPlan.cemOpts.isActive ? " (Active)" : ""}</div>` +
+      `<div><strong>FEM:</strong> ${formatPanelEffectLabel(previewPlan.femOpts.effect)}, VCE ${VCE_SHORT_LABELS[previewPlan.femOpts.vceType] || previewPlan.femOpts.vceType}${previewPlan.femOpts.isActive ? " (Active)" : ""}</div>` +
+      `<div><strong>REM:</strong> ${formatPanelEffectLabel(previewPlan.remOpts.effect)}, ${formatRemMethodLabel(previewPlan.remOpts.remMethod)}, VCE ${VCE_SHORT_LABELS[previewPlan.remOpts.vceType] || previewPlan.remOpts.vceType}${previewPlan.remOpts.isActive ? " (Active)" : ""}</div>` +
+      `<div><strong>Chow / BP-LM / Hausman Basis:</strong> ${formatPanelEffectLabel(previewPlan.specEffect)} (RE method: ${formatRemMethodLabel(previewPlan.specRemMethod)})</div>`;
+    body.appendChild(previewBox);
+
+    dialog.appendChild(body);
+
+    // 3) Modal Footer Actions
+    const footer = document.createElement("div");
+    footer.style.cssText =
+      "display:flex;align-items:center;justify-content:space-between;gap:8px;padding:11px 16px;" +
+      "border-top:1px solid #e2e8f0;background:#f8fafc;flex-shrink:0;flex-wrap:wrap;";
+
+    const leftBtns = document.createElement("div");
+    leftBtns.style.cssText = "display:flex;gap:6px;";
+
+    const syncVceBtn = document.createElement("button");
+    syncVceBtn.type = "button";
+    syncVceBtn.textContent = "Sync All VCE";
+    syncVceBtn.style.cssText =
+      "padding:5px 9px;font-size:11.5px;font-weight:600;border:1px solid #cbd5e1;" +
+      "border-radius:5px;background:#fff;color:#334155;cursor:pointer;";
+    syncVceBtn.addEventListener("click", () => {
+      draft.cem.vceMode = "sync";
+      draft.fem.vceMode = "sync";
+      draft.rem.vceMode = "sync";
+      renderModalContent();
+    });
+
+    const resetBtn = document.createElement("button");
+    resetBtn.type = "button";
+    resetBtn.textContent = "Reset";
+    resetBtn.style.cssText =
+      "padding:5px 9px;font-size:11.5px;font-weight:600;border:1px solid #cbd5e1;" +
+      "border-radius:5px;background:#fff;color:#64748b;cursor:pointer;";
+    resetBtn.addEventListener("click", () => {
+      const def = ensureComparisonDefaults({});
+      Object.assign(draft, def);
+      renderModalContent();
+    });
+
+    leftBtns.appendChild(syncVceBtn);
+    leftBtns.appendChild(resetBtn);
+
+    const rightBtns = document.createElement("div");
+    rightBtns.style.cssText = "display:flex;gap:6px;align-items:center;";
+
+    if (activeStepIdx > 0) {
+      const prevBtn = document.createElement("button");
+      prevBtn.type = "button";
+      prevBtn.textContent = "← Previous";
+      prevBtn.style.cssText =
+        "padding:6px 10px;font-size:12px;font-weight:600;border:1px solid #cbd5e1;" +
+        "border-radius:5px;background:#fff;color:#1e293b;cursor:pointer;";
+      prevBtn.addEventListener("click", () => {
+        activeStepIdx--;
+        renderModalContent();
+      });
+      rightBtns.appendChild(prevBtn);
+    }
+
+    if (activeStepIdx < steps.length - 1) {
+      const nextBtn = document.createElement("button");
+      nextBtn.type = "button";
+      nextBtn.textContent = "Next →";
+      nextBtn.style.cssText =
+        "padding:6px 10px;font-size:12px;font-weight:600;border:1px solid #2563eb;" +
+        "border-radius:5px;background:#eff6ff;color:#1d4ed8;cursor:pointer;";
+      nextBtn.addEventListener("click", () => {
+        activeStepIdx++;
+        renderModalContent();
+      });
+      rightBtns.appendChild(nextBtn);
+    }
+
+    const cancelBtn = document.createElement("button");
+    cancelBtn.type = "button";
+    cancelBtn.textContent = "Cancel";
+    cancelBtn.style.cssText =
+      "padding:6px 11px;font-size:12px;font-weight:600;border:1px solid #cbd5e1;" +
+      "border-radius:5px;background:#fff;color:#475569;cursor:pointer;";
+    cancelBtn.addEventListener("click", closeModal);
+
+    const applyBtn = document.createElement("button");
+    applyBtn.type = "button";
+    applyBtn.textContent = "Apply Settings";
+    applyBtn.style.cssText =
+      "padding:6px 13px;font-size:12px;font-weight:700;border:1px solid #1d4ed8;" +
+      "border-radius:5px;background:#1d4ed8;color:#ffffff;cursor:pointer;";
+    applyBtn.addEventListener("click", () => {
+      onApply(draft);
+      closeModal();
+    });
+
+    rightBtns.appendChild(cancelBtn);
+    rightBtns.appendChild(applyBtn);
+
+    footer.appendChild(leftBtns);
+    footer.appendChild(rightBtns);
+    dialog.appendChild(footer);
+  }
+
+  renderModalContent();
+  document.body.appendChild(backdrop);
+}
+
 /* ============================================================================
- * 3. OUTPUT TABLE & BLOCK FORMATTERS (APA STANDARD)
+ * 4. OUTPUT TABLE & BLOCK FORMATTERS (APA STANDARD)
  * ========================================================================== */
 
 function formatNumPlain(val, dec = 3) {
   return Number.isFinite(val) ? val.toFixed(dec) : "—";
-}
-
-function resolveSmallSample(estimator, inferenceMode) {
-  if (inferenceMode === "small") return true;
-  if (inferenceMode === "asymptotic") return false;
-  return ["pooled", "fe", "be", "fd", "fmb"].includes(estimator);
 }
 
 function buildStructureTableBlock(panel) {
@@ -376,7 +1053,6 @@ function buildModelFitBlock(model, showInfoCriteria) {
   }
   rows.push({ metric: "Residual Degrees of Freedom", value: String(model.dfResid) });
 
-  // R-squared decomposition
   if (Number.isFinite(f.r2Within)) {
     rows.push({ metric: "R-Squared (Within)", value: formatNumPlain(f.r2Within, 4) });
   }
@@ -408,7 +1084,6 @@ function buildModelFitBlock(model, showInfoCriteria) {
     rows.push({ metric: "Adjusted R-Squared", value: formatNumPlain(f.adjR2, 4) });
   }
 
-  // Distinct, unambiguous RMSE / sigma_e labels per estimator family
   if (model.estimator === "re" || model.estimator === "cre") {
     if (Number.isFinite(f.rmse)) {
       rows.push({ metric: "GLS Root MSE", value: formatNumPlain(f.rmse, 4) });
@@ -721,7 +1396,7 @@ function buildFixedEffectsTables(feModel, panel) {
   return blocks;
 }
 
-function buildComparisonTableBlock(suite) {
+function buildComparisonTableBlock(suite, activeEstimator) {
   const fmtCell = (p) => {
     if (!p || p.omitted || !Number.isFinite(p.estimate)) return "—";
     const stars =
@@ -751,25 +1426,54 @@ function buildComparisonTableBlock(suite) {
     metricRow("Observations (N)", (m) => String(m.N))
   );
 
+  const footnotes = [
+    "Note. Entries report B (SE). Significance markers: * p < .05, ** p < .01, *** p < .001."
+  ];
+  if (suite.specs) {
+    footnotes.push(
+      `Note. CEM${activeEstimator === "pooled" ? " [Active]" : ""}: ${suite.specs.cem}.`,
+      `Note. FEM${activeEstimator === "fe" ? " [Active]" : ""}: ${suite.specs.fem}.`,
+      `Note. REM${activeEstimator === "re" ? " [Active]" : ""}: ${suite.specs.rem}.`
+    );
+    if (suite.specs.hasIndependentEffects) {
+      footnotes.push(
+        "Note. Independent effect dimensions were configured for FEM vs. REM in this comparison table; formal specification tests (Chow, BP-LM, Hausman) remain evaluated on a single aligned effect dimension."
+      );
+    }
+  }
+
   return {
     id: "tbl_cem_fem_rem_compare",
     type: "table",
     title: "Side-by-Side Comparison: Pooled OLS (CEM), Fixed Effects (FEM) & Random Effects (REM)",
     columns: [
       { key: "term", label: "Predictor / Fit Statistic", align: "left", format: "text" },
-      { key: "cem", label: "Pooled OLS (CEM)", align: "right", format: "text" },
-      { key: "fem", label: "Fixed Effects (FEM)", align: "right", format: "text" },
-      { key: "rem", label: "Random Effects (REM)", align: "right", format: "text" }
+      {
+        key: "cem",
+        label: activeEstimator === "pooled" ? "Pooled OLS (CEM)*" : "Pooled OLS (CEM)",
+        align: "right",
+        format: "text"
+      },
+      {
+        key: "fem",
+        label: activeEstimator === "fe" ? "Fixed Effects (FEM)*" : "Fixed Effects (FEM)",
+        align: "right",
+        format: "text"
+      },
+      {
+        key: "rem",
+        label: activeEstimator === "re" ? "Random Effects (REM)*" : "Random Effects (REM)",
+        align: "right",
+        format: "text"
+      }
     ],
     rows,
-    footnotes: [
-      "Note. Entries report B (SE). Significance markers: * p < .05, ** p < .01, *** p < .001."
-    ]
+    footnotes
   };
 }
 
 /* ============================================================================
- * 4. MODULE EXPORT CONTRACT
+ * 5. MODULE EXPORT CONTRACT
  * ========================================================================== */
 
 export default {
@@ -779,7 +1483,7 @@ export default {
     category: "panel",
     engine: "js-worker",
     requiresData: true,
-    version: "1.0.0",
+    version: "1.1.0",
     customPanel: true
   },
 
@@ -1477,6 +2181,51 @@ export default {
 
     root.appendChild(modelCard);
 
+    /* --- SECTION 4: COMPARISON & SPECIFICATION BASELINE CARD + MODAL TRIGGER --- */
+    const compPlan = resolveComparisonPlan(c);
+    const compCard = document.createElement("div");
+    compCard.style.cssText =
+      "border:1px solid #bfdbfe;border-radius:6px;background:#eff6ff;padding:8px 9px;" +
+      "display:flex;flex-direction:column;gap:6px;";
+
+    const compTop = document.createElement("div");
+    compTop.style.cssText =
+      "display:flex;align-items:center;justify-content:space-between;gap:6px;";
+
+    const compTitle = document.createElement("span");
+    compTitle.textContent = "Comparison & Spec Baseline";
+    compTitle.style.cssText = "font-size:11.5px;font-weight:700;color:#1e3a8a;";
+
+    const openModalBtn = document.createElement("button");
+    openModalBtn.type = "button";
+    openModalBtn.textContent = "Configure CEM / FEM / REM...";
+    openModalBtn.style.cssText =
+      "font-size:11px;font-weight:600;padding:3px 8px;border-radius:4px;" +
+      "border:1px solid #1d4ed8;background:#ffffff;color:#1d4ed8;cursor:pointer;flex-shrink:0;";
+    openModalBtn.addEventListener("click", () => {
+      openComparisonModal(c, (updatedDraft) => {
+        c.comparison = ensureComparisonDefaults(updatedDraft);
+        commit();
+      });
+    });
+
+    compTop.appendChild(compTitle);
+    compTop.appendChild(openModalBtn);
+    compCard.appendChild(compTop);
+
+    const pillBox = document.createElement("div");
+    pillBox.style.cssText =
+      "font-size:11px;color:#334155;line-height:1.45;background:#ffffff;" +
+      "border:1px solid #dbeafe;border-radius:4px;padding:5px 7px;";
+    pillBox.innerHTML =
+      `<div><strong style="color:#1e3a8a;">Active:</strong> ${formatShortActiveDesc(c)}</div>` +
+      `<div><strong style="color:#1e3a8a;">Vs.:</strong> ${formatShortCompPill(compPlan, c)}</div>` +
+      (compPlan.hasIndependentEffects
+        ? `<div style="margin-top:3px;color:#b45309;font-size:10.5px;"><strong>Note:</strong> Independent effects in Side-by-Side; Chow/BP-LM/Hausman use ${formatPanelEffectLabel(compPlan.specEffect)}.</div>`
+        : "");
+    compCard.appendChild(pillBox);
+    root.appendChild(compCard);
+
     mountEl.innerHTML = "";
     mountEl.appendChild(root);
 
@@ -1583,8 +2332,9 @@ export default {
     const ciLevel = Number.isFinite(Number(opts.ciLevel)) ? Number(opts.ciLevel) : 95;
     const showCi = opts.showCi !== undefined ? Boolean(opts.showCi) : true;
     const smallSample = resolveSmallSample(c.estimator, c.inferenceMode);
-    const parsedMaxLag = c.maxLag === "" || c.maxLag === null ? null : Number(c.maxLag);
-    const parsedFmLag = c.fmLag === "" || c.fmLag === null ? null : Number(c.fmLag);
+    const parsedMaxLag = parseOptionalLag(c.maxLag);
+    const parsedFmLag = parseOptionalLag(c.fmLag);
+    const compPlan = resolveComparisonPlan(c, ciLevel);
 
     const commonOpts = {
       effect: c.effect,
@@ -1593,7 +2343,7 @@ export default {
       vceType: c.vceType,
       smallSample,
       ciLevel,
-      maxLag: Number.isFinite(parsedMaxLag) ? parsedMaxLag : null
+      maxLag: parsedMaxLag
     };
 
     /* --- 1. ESTIMATE ACTIVE MODEL --- */
@@ -1643,7 +2393,7 @@ export default {
         activeModel = fitFamaMacBeth(panel, {
           includeIntercept: c.includeIntercept,
           fmUseNeweyWest: c.fmUseNeweyWest,
-          fmLag: Number.isFinite(parsedFmLag) ? parsedFmLag : null,
+          fmLag: parsedFmLag,
           smallSample,
           ciLevel
         });
@@ -1718,33 +2468,44 @@ export default {
       blocks.push(...buildFixedEffectsTables(activeModel, panel));
     }
 
-    /* --- 2. SIDE-BY-SIDE COMPARISON SUITE (OPT-IN) --- */
+    /* --- 2. SIDE-BY-SIDE COMPARISON SUITE (OPT-IN, EXPLICIT PER-MODEL PLAN) --- */
     let comparisonSuite = null;
     if (opts.compareSuite) {
       report("Estimating CEM, FEM & REM side-by-side comparison...");
       comparisonSuite = fitPanelComparisonSuite(panel, {
-        effect: c.effect,
-        remMethod: c.remMethod,
-        vceType: ["fgls", "pcse", "fmb"].includes(c.estimator) ? "conventional" : c.vceType,
-        smallSample: c.inferenceMode === "asymptotic" ? false : true,
+        effect: compPlan.sharedEffect,
+        remMethod: compPlan.specRemMethod,
+        vceType: compPlan.activeSyncVce,
         ciLevel,
-        maxLag: Number.isFinite(parsedMaxLag) ? parsedMaxLag : null
+        maxLag: compPlan.hausmanRobustLag,
+        cemOpts: compPlan.cemOpts,
+        femOpts: compPlan.femOpts,
+        remOpts: compPlan.remOpts
       });
-      blocks.push(buildComparisonTableBlock(comparisonSuite));
+      blocks.push(buildComparisonTableBlock(comparisonSuite, c.estimator));
     }
 
-    /* --- 3. MODEL SPECIFICATION TESTS (ALL OPT-IN) --- */
-    const specEffect = c.effect || "individual";
+    /* --- 3. MODEL SPECIFICATION TESTS (ALL OPT-IN, ALIGNED ON compPlan.specEffect) --- */
+    const specEffect = compPlan.specEffect;
+    const specRemMethod = compPlan.specRemMethod;
+
     const pooledRef =
       activeModel.estimator === "pooled" && c.vceType === "conventional" && c.includeIntercept
         ? activeModel
-        : comparisonSuite?.cem && c.vceType === "conventional"
+        : comparisonSuite?.cem &&
+          compPlan.cemOpts.vceType === "conventional" &&
+          compPlan.cemOpts.includeIntercept
         ? comparisonSuite.cem
         : null;
+
     const feRef =
-      activeModel.estimator === "fe" && c.vceType === "conventional"
+      activeModel.estimator === "fe" &&
+      activeModel.effect === specEffect &&
+      c.vceType === "conventional"
         ? activeModel
-        : comparisonSuite?.fem && c.vceType === "conventional"
+        : comparisonSuite?.fem &&
+          compPlan.femOpts.effect === specEffect &&
+          compPlan.femOpts.vceType === "conventional"
         ? comparisonSuite.fem
         : null;
 
@@ -1778,6 +2539,7 @@ export default {
           })),
           footnotes: [
             "Note. H0: Fixed effects are jointly zero (redundant).",
+            `Note. ${chow.specSummary}`,
             ...(chow.warnings || []).map((w) => `Note. ${w}`)
           ]
         });
@@ -1820,6 +2582,7 @@ export default {
           })),
           footnotes: [
             "Note. H0: Random-effect variance component equals zero (Pooled OLS vs. Random Effects).",
+            `Note. ${lm.specSummary}`,
             ...(lm.warnings || []).map((w) => `Note. ${w}`)
           ]
         });
@@ -1830,10 +2593,10 @@ export default {
       report("Running Classic & Robust Mundlak-Wooldridge Hausman tests...");
       const haus = computeHausmanTests(panel, {
         effect: specEffect,
-        remMethod: c.remMethod,
+        remMethod: specRemMethod,
         hausmanSigma: opts.hausmanSigma || "default",
-        vceType: c.vceType,
-        maxLag: Number.isFinite(parsedMaxLag) ? parsedMaxLag : null
+        vceType: compPlan.hausmanRobustVce,
+        maxLag: compPlan.hausmanRobustLag
       });
 
       const hRows = [
@@ -1876,6 +2639,7 @@ export default {
         rows: hRows,
         footnotes: [
           "Note. H0: Unobserved effects are uncorrelated with regressors (Random Effects consistent & efficient).",
+          `Note. ${haus.specSummary}`,
           ...(haus.warnings || []).map((w) => `Note. ${w}`)
         ]
       });
@@ -1899,7 +2663,9 @@ export default {
             diff: v.diff,
             seDiff: Number.isFinite(v.seDiff) ? v.seDiff : null
           })),
-          footnotes: []
+          footnotes: [
+            `Note. Compared slopes from Conventional FEM (${haus.meta.effectLabel}) vs. Conventional REM (${haus.meta.effectLabel}, ${haus.meta.remMethodLabel}; scaling: ${haus.meta.sigmaScale}).`
+          ]
         });
       }
     }
@@ -1986,7 +2752,7 @@ export default {
           blocks.push(
             buildVifBlock(
               "tbl_diag_vif_within",
-              `Collinearity Diagnostics (Within-Transformed — ${specEffect})`,
+              `Collinearity Diagnostics (Within-Transformed — ${formatPanelEffectLabel(specEffect)})`,
               mc.withinVif
             )
           );
