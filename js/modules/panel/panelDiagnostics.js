@@ -38,6 +38,8 @@ import {
 } from "./panelVce.js";
 
 import {
+  formatPanelEffectLabel,
+  formatRemMethodLabel,
   fitPooledOls,
   fitFixedEffects,
   fitRandomEffects,
@@ -129,8 +131,9 @@ function buildRedundantFeRow(name, rssRestricted, dfRestricted, rssUnrestricted,
 
 export function computeChowRedundantFeTest(panel, options = {}) {
   const effect = options.effect || "individual";
+  const effectLabel = formatPanelEffectLabel(effect);
   const pooled =
-    options.pooledModel && !options.pooledModel.error
+    options.pooledModel && !options.pooledModel.error && options.pooledModel.includeIntercept
       ? options.pooledModel
       : fitPooledOls(panel, { includeIntercept: true, vceType: "conventional" });
 
@@ -141,11 +144,15 @@ export function computeChowRedundantFeTest(panel, options = {}) {
 
   const rows = [];
   const warnings = [];
+  const specSummary =
+    `Compares Pooled OLS (with intercept) vs. Fixed Effects (${effectLabel}) using model-based RSS ` +
+    `(Conventional VCE; independent of robust VCE selection).`;
 
   if (!pooled || pooled.error || !feMain || feMain.error) {
     return {
       valid: false,
       rows: [],
+      specSummary,
       warnings: ["Chow / Redundant Fixed Effects test could not be computed (FE or Pooled model failed)."]
     };
   }
@@ -220,20 +227,26 @@ export function computeChowRedundantFeTest(panel, options = {}) {
     );
   }
 
-  return { valid: rows.some((r) => r.valid), rows, warnings };
+  return { valid: rows.some((r) => r.valid), rows, specSummary, warnings };
 }
 
 export function computeRandomEffectsLmTests(panel, options = {}) {
   const effect = options.effect || "individual";
+  const effectLabel = formatPanelEffectLabel(effect);
   const pooled =
-    options.pooledModel && !options.pooledModel.error
+    options.pooledModel && !options.pooledModel.error && options.pooledModel.includeIntercept
       ? options.pooledModel
       : fitPooledOls(panel, { includeIntercept: true, vceType: "conventional" });
+
+  const specSummary =
+    `Evaluated on Pooled OLS (with intercept) residuals testing ${effectLabel} random effects ` +
+    `(model-based LM; independent of robust VCE selection).`;
 
   if (!pooled || pooled.error) {
     return {
       valid: false,
       rows: [],
+      specSummary,
       warnings: ["Random Effects LM test requires an estimable Pooled OLS baseline."]
     };
   }
@@ -255,6 +268,7 @@ export function computeRandomEffectsLmTests(panel, options = {}) {
     return {
       valid: false,
       rows: [],
+      specSummary,
       warnings: ["Pooled OLS residual sum of squares is zero; LM test is undefined."]
     };
   }
@@ -415,11 +429,12 @@ export function computeRandomEffectsLmTests(panel, options = {}) {
     }
   }
 
-  return { valid: rows.length > 0, rows, warnings };
+  return { valid: rows.length > 0, rows, specSummary, warnings };
 }
 
 export function computeHausmanTests(panel, options = {}) {
   const effect = options.effect || "individual";
+  const effectLabel = formatPanelEffectLabel(effect);
   const remMethod = options.remMethod || "swar";
   const sigmaScale = options.hausmanSigma || "default";
   const robustVce =
@@ -440,6 +455,9 @@ export function computeHausmanTests(panel, options = {}) {
     vceType: "conventional",
     smallSample: false
   });
+
+  const actualReMethod = reConv && !reConv.error ? reConv.remMethod : remMethod;
+  const actualReMethodLabel = formatRemMethodLabel(actualReMethod);
 
   let classic = {
     valid: false,
@@ -578,6 +596,7 @@ export function computeHausmanTests(panel, options = {}) {
     df2: null,
     pValue: NaN,
     vceLabel: robustVce,
+    creRemMethod: remMethod === "mle" ? "swar" : remMethod,
     note: null
   };
 
@@ -600,6 +619,7 @@ export function computeHausmanTests(panel, options = {}) {
         df2: cre.mundlakTest.df2,
         pValue: cre.mundlakTest.pValue,
         vceLabel: cre.vce.vceLabel,
+        creRemMethod: cre.remMethod,
         note:
           effect === "twoways"
             ? "Tests entity-level correlation with regressors under robust VCE."
@@ -613,7 +633,28 @@ export function computeHausmanTests(panel, options = {}) {
     robustMundlak.note = "Mundlak-Wooldridge auxiliary test is defined for entity effects.";
   }
 
-  return { classic, robustMundlak, warnings };
+  const classicSpec =
+    `Classic Hausman compares model-based (Conventional VCE) FEM (${effectLabel}) vs. ` +
+    `REM (${effectLabel}, ${actualReMethodLabel}; variance scaling: ${sigmaScale}).`;
+
+  const robustSpec =
+    robustMundlak.valid
+      ? `Robust Auxiliary Hausman (Mundlak-Wooldridge) uses CRE (One-Way Entity, ${formatRemMethodLabel(robustMundlak.creRemMethod)}) evaluated under ${robustMundlak.vceLabel} VCE.`
+      : `Robust Auxiliary Hausman (Mundlak-Wooldridge): ${robustMundlak.note || "not applicable"}.`;
+
+  return {
+    classic,
+    robustMundlak,
+    specSummary: `${classicSpec} ${robustSpec}`,
+    meta: {
+      effect,
+      effectLabel,
+      remMethod: actualReMethod,
+      remMethodLabel: actualReMethodLabel,
+      sigmaScale
+    },
+    warnings
+  };
 }
 
 export function computeSlopeHomogeneityTest(panel, feModel = null) {
@@ -1028,7 +1069,6 @@ export function computeHeteroskedasticityDiagnostics(panel, activeModel) {
   const N = activeModel.residuals.length;
   const resid = activeModel.residuals;
 
-  // 1) Modified Wald Test for Groupwise Heteroskedasticity (Greene 2000; STATA `xttest3`)
   if (N === panel.N) {
     const { G, entities } = panel;
     let totalSS = 0;
@@ -1098,7 +1138,6 @@ export function computeHeteroskedasticityDiagnostics(panel, activeModel) {
     }
   }
 
-  // 2) Breusch-Pagan / Koenker (Studentized) Test: regress e^2 on [1, X_aux]
   const e2 = new Float64Array(N);
   let meanE2 = 0;
   for (let i = 0; i < N; i++) {
@@ -1134,7 +1173,6 @@ export function computeHeteroskedasticityDiagnostics(panel, activeModel) {
     }
   }
 
-  // 3) White's Special Quadratic Test (Wooldridge): regress e^2 on [1, yHat, yHat^2]
   if (tssE2 > 1e-24 && activeModel.fitted && activeModel.fitted.length === N) {
     const yh = activeModel.fitted;
     let mYh = 0;
@@ -1332,7 +1370,6 @@ export function computeSerialCorrelationDiagnostics(panel, activeModel, options 
   const { N, lag1Idx } = panel;
   const e = activeModel.residuals;
 
-  // Breusch-Godfrey Panel LM Test (R `pbgtest` parity with 0-fill for initial lags)
   const lagCols = Array.from({ length: bgOrder }, () => new Float64Array(N));
   for (let i = 0; i < N; i++) {
     let cur = i;
@@ -1397,7 +1434,6 @@ export function computeSerialCorrelationDiagnostics(panel, activeModel, options 
     }
   }
 
-  // Bhargava-Franzini-Narendranathan Panel Durbin-Watson & Baltagi-Wu (1999) LBI
   let sumE2 = 0;
   let sumDiffSq = 0;
   let sumCross = 0;
@@ -1847,10 +1883,6 @@ export function computePanelRamseyReset(panel, activeModel, powers = [2, 3]) {
   };
 }
 
-/**
- * Detects Casewise Residual Outliers (|Standardized Residual| > threshold).
- * Uses raw level residuals for RE/CRE/FGLS/PCSE so that Observed - Fitted === Residual strictly.
- */
 export function computePanelCasewiseOutliers(panel, activeModel, threshold = 3.0) {
   if (!activeModel || activeModel.error || !activeModel.residuals) {
     return { count: 0, totalEvaluated: 0, threshold, rows: [], residualScale: "model" };
