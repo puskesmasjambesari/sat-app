@@ -64,7 +64,7 @@ export const RIBBON_CATEGORIES = [
     requiresData: true,
     icon: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="3 17 8 11 13 14 21 5"/><line x1="3" y1="20" x2="21" y2="20"/></svg>`,
     modules: [
-      { id: "stationarity", name: "Stationarity Tests", engine: "js-worker", status: "planned", path: "../modules/timeseries/stationarity.js" },
+      { id: "stationarity", name: "Stationarity Tests", engine: "js-worker", status: "ready", path: "../modules/timeseries/stationarity.js" },
       { id: "arima", name: "ARIMA Modeling", engine: "js-worker", status: "planned", path: "../modules/timeseries/arima.js" },
       { id: "ecm", name: "Error Correction Model (ECM)", engine: "js-worker", status: "planned", path: "../modules/timeseries/ecm.js" },
       { id: "ardl", name: "ARDL Modeling", engine: "js-worker", status: "planned", path: "../modules/timeseries/ardl.js" },
