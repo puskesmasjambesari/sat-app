@@ -2,12 +2,8 @@
  * js/modules/panel/dynamicGmmDiagnostics.js
  * Diagnostic Tests, Post-Estimation Multipliers, Marginal Effects & Model Suites
  * for SAT Dynamic Panel Data GMM Module.
- *
- * Parity Targets:
- * - STATA xtabond2 / xtdpd / xtdpdgmm (AR(k), Sargan, Hansen J, Diff-in-Hansen, MMSC)
- * - R plm::pgmm / pdynmc (Long-run Delta Method, MMSC-AIC/BIC/HQIC)
- * - Bond (2002) Nickell-Bias Bounding Check (Pooled OLS vs. Dynamic GMM vs. Within FE)
- * - Dynamic Horizon-h & Conditional Marginal Effects (Interactions, Polynomials, Elasticities)
+ * Revision v1.1 — Equilibrated Diff-in-Hansen, non-positive C-stat guard,
+ *                 consistent non-linear AME/moderator probing, moderated Turning Points.
  */
 
 import {
@@ -32,7 +28,7 @@ import {
   DYNAMIC_TRANSFORMS,
   DYNAMIC_STEPS,
   DYNAMIC_VCE_MODES,
-  pinvSymmetric,
+  pinvSymmetricEquilibrated,
   enforcePsdSymmetric,
   qrColumnRankScreen,
   computeParamInference,
@@ -47,10 +43,6 @@ import {
  * Computes Arellano-Bond (1991) / Roodman (2009, eq. 33) serial correlation
  * z-statistics m_k on first-differenced residuals Delta e_it for k = 1..maxOrder.
  * Always operates on FD residuals even under FOD or System GMM estimation.
- *
- * @param {object} fitResult - Output of fitDynamicGmmCore()
- * @param {number} [maxOrder=2] - Maximum lag order (2, 3, or 4)
- * @returns {Array<object>}
  */
 export function computeArellanoBondTests(fitResult, maxOrder = 2) {
   const { spec, summary, vcov, residuals, internals } = fitResult;
@@ -63,16 +55,14 @@ export function computeArellanoBondTests(fitResult, maxOrder = 2) {
   const isRobustOrMulti =
     spec.vce === DYNAMIC_VCE_MODES.ROBUST || spec.step !== DYNAMIC_STEPS.ONESTEP;
 
-  // Use asymptotic (un-small-scaled) VCE as in STATA xtabond2
   const scaleBack =
     spec.small && Number.isFinite(summary.smallScaleFactor) && summary.smallScaleFactor > 0
       ? 1.0 / summary.smallScaleFactor
       : 1.0;
   const V_asym = scaleBack === 1.0 ? vcov : scaleMat(vcov, scaleBack);
-  const P_mat = matMul(MInv, S_ZX_t_A); // K x J
-  const sigma1Sq = fitResult.overidRaw.sigma1Sq;
+  const P_mat = matMul(MInv, S_ZX_t_A);
+  const sigma1Sq = fitResult.overidRaw.sigma1SqVce ?? fitResult.overidRaw.sigma1Sq;
 
-  // Helper for homoskedastic Cov(u_{i,r}, Delta eps_{i,t}) / sigma^2
   const covStackFd = (rowMeta, tFd) => {
     if (rowMeta.eqType === "diff") {
       if (rowMeta.slot === tFd) return 2.0;
@@ -151,7 +141,6 @@ export function computeArellanoBondTests(fitResult, maxOrder = 2) {
 
       if (isRobustOrMulti) {
         d0 += wiEi * wiEi;
-        // c += (Z_i' u_i) * (w_i' e_i)
         for (let r = 0; r < Zi.length; r++) {
           const mult = ui[r] * wiEi;
           if (mult === 0) continue;
@@ -159,8 +148,6 @@ export function computeArellanoBondTests(fitResult, maxOrder = 2) {
           for (let j = 0; j < J; j++) cVec[j] += zRow[j] * mult;
         }
       } else {
-        // Homoskedastic 1-step exact formula:
-        // d0_i = sigma^2 * w_i' G_i^{(k)} w_i
         let wGw = 0;
         for (let a = 0; a < mPair; a++) {
           wGw += 2.0 * wVec[a] * wVec[a];
@@ -172,7 +159,6 @@ export function computeArellanoBondTests(fitResult, maxOrder = 2) {
         }
         d0 += sigma1Sq * wGw;
 
-        // c_i = sigma^2 * Z_i' H_{i,stack-fd} w_i
         const stackedMeta = entityBlocks[i].stackedRows;
         for (let r = 0; r < Zi.length; r++) {
           let hw = 0;
@@ -202,8 +188,7 @@ export function computeArellanoBondTests(fitResult, maxOrder = 2) {
       continue;
     }
 
-    // d1 = dX * (M^+ S_ZX' A) * cVec ; d2 = dX * V_asym * dX'
-    const Pc = matVecMul(P_mat, cVec); // K x 1
+    const Pc = matVecMul(P_mat, cVec);
     const d1 = dot(dX, Pc);
     const VdX = matVecMul(V_asym, dX);
     const d2 = dot(dX, VdX);
@@ -244,12 +229,8 @@ export function computeArellanoBondTests(fitResult, maxOrder = 2) {
 // 2. OVERIDENTIFICATION (SARGAN & HANSEN J) & MMSC (ANDREWS & LU, 2001)
 // ============================================================================
 
-/**
- * Computes separate Sargan and Hansen J overidentification tests, plus
- * Andrews & Lu (2001) Moment and Model Selection Criteria (MMSC-AIC, BIC, HQIC).
- */
 export function computeOveridAndMmsc(fitResult) {
-  const { overidRaw, summary } = fitResult;
+  const { overidRaw, summary, spec } = fitResult;
   const df = overidRaw.df;
   const nGroups = summary.nGroups;
 
@@ -259,7 +240,6 @@ export function computeOveridAndMmsc(fitResult) {
   const hansenStat = df > 0 ? overidRaw.hansenStat : NaN;
   const hansenP = df > 0 && Number.isFinite(hansenStat) ? chiSquarePValue(hansenStat, df) : NaN;
 
-  // Andrews & Lu (2001) MMSC using Hansen J, overid df, and N = nGroups (STATA xtdpdgmm / R pdynmc)
   let mmscAic = NaN;
   let mmscBic = NaN;
   let mmscHqic = NaN;
@@ -276,7 +256,18 @@ export function computeOveridAndMmsc(fitResult) {
 
   const warnings = [];
   if (df === 0) {
-    warnings.push("Model is exactly identified (df = 0); overidentification tests are not applicable.");
+    if (spec.usePca) {
+      warnings.push(
+        "PCA instrument reduction resulted in an exactly identified model (df = 0); overidentification tests are not applicable. Increase PCA components or disable PCA if overidentification testing is required."
+      );
+    } else {
+      warnings.push("Model is exactly identified (df = 0); overidentification tests are not applicable.");
+    }
+  }
+  if (overidRaw.w2Singular) {
+    warnings.push(
+      "Two-step estimated covariance matrix of moments (W2) is singular; generalized inverse was used and Difference-in-Hansen statistics may be negative."
+    );
   }
   if (summary.nInstrumentsRank > summary.nGroups) {
     warnings.push(
@@ -319,9 +310,6 @@ export function computeOveridAndMmsc(fitResult) {
 // 3. DIFFERENCE-IN-HANSEN (C-STATISTIC) EXOGENEITY TESTS
 // ============================================================================
 
-/**
- * Helper to slice rows/cols from a symmetric matrix or vector/rectangular matrix.
- */
 function sliceSubSymmetric(M, indices) {
   const m = indices.length;
   const out = zeros(m, m);
@@ -341,9 +329,9 @@ function sliceSubRows(M, indices) {
 }
 
 /**
- * Computes Difference-in-Hansen (C-statistic) tests following Roodman (2009) `xtabond2`:
- * Evaluates J_excl on the submatrix W_sub of the full-model optimal weighting matrix,
- * guaranteeing C = J_full - J_excl >= 0 by Schur complement.
+ * Computes Difference-in-Hansen (C-statistic) tests following Roodman (2009) `xtabond2`
+ * using scale-invariant equilibrated generalized inverses (`pinvSymmetricEquilibrated`)
+ * and transparent flagging of negative C-statistics when W2 is singular.
  */
 export function computeDiffInHansenTests(fitResult) {
   const { spec, summary, overidRaw, internals, step1 } = fitResult;
@@ -369,7 +357,6 @@ export function computeDiffInHansenTests(fitResult) {
     };
   }
 
-  // Build reference optimal weighting denominator W_ref matching hansenFull
   let W_ref = internals.W;
   if (spec.step === DYNAMIC_STEPS.ONESTEP) {
     W_ref = zeros(J, J);
@@ -395,7 +382,6 @@ export function computeDiffInHansenTests(fitResult) {
     }
   }
 
-  // Precompute Z'Z once for exact instrument subset rank
   const ZtZ = zeros(J, J);
   for (const Zi of Z_byEntity) {
     for (let r = 0; r < Zi.length; r++) {
@@ -411,7 +397,6 @@ export function computeDiffInHansenTests(fitResult) {
     for (let b = 0; b < a; b++) ZtZ[a][b] = ZtZ[b][a];
   }
 
-  // Assemble candidate instrument groups to test
   const groupDefs = [];
   const collectByCat = (cat) => {
     const cols = [];
@@ -466,11 +451,9 @@ export function computeDiffInHansenTests(fitResult) {
     });
   }
 
-  // Also test individual GMM sub-groups when multiple GMM variable groups exist
   const gmmSubGroups = instSys.groups.filter((g) => g.isGmm);
   if (gmmSubGroups.length > 1) {
     for (const g of gmmSubGroups) {
-      // Avoid duplicating if single group equals entire category
       if (
         (g.category === "gmm_level" && g.colIndices.length === gmmLevelCols.length) ||
         (g.category === "gmm_diff" && g.colIndices.length === gmmDiffCols.length)
@@ -491,6 +474,8 @@ export function computeDiffInHansenTests(fitResult) {
   }
 
   const tests = [];
+  let hasNegativeC = false;
+
   for (const grp of groupDefs) {
     const exclSet = new Set(grp.colIndices);
     const keepCols = [];
@@ -504,13 +489,14 @@ export function computeDiffInHansenTests(fitResult) {
         label: grp.label,
         nColsTested: grp.colIndices.length,
         available: false,
+        nonPositive: false,
         note: "Excluding this group leaves the model underidentified."
       });
       continue;
     }
 
     const ZtZ_sub = sliceSubSymmetric(ZtZ, keepCols);
-    const { rank: rankSub } = pinvSymmetric(ZtZ_sub, 1e-11, true);
+    const { rank: rankSub } = pinvSymmetricEquilibrated(ZtZ_sub, 1e-11, true);
     const dfExcl = rankSub - K;
     const dfDiff = dfFull - dfExcl;
 
@@ -520,6 +506,7 @@ export function computeDiffInHansenTests(fitResult) {
         label: grp.label,
         nColsTested: grp.colIndices.length,
         available: false,
+        nonPositive: false,
         note: "Insufficient degrees of freedom after excluding this subset."
       });
       continue;
@@ -528,12 +515,12 @@ export function computeDiffInHansenTests(fitResult) {
     const S_ZX_sub = sliceSubRows(S_ZX, keepCols);
     const S_Zy_sub = keepCols.map((idx) => S_Zy[idx]);
     const W_sub = sliceSubSymmetric(W_ref, keepCols);
-    const { inv: A_sub } = pinvSymmetric(W_sub, 1e-11, true);
+    const { inv: A_sub } = pinvSymmetricEquilibrated(W_sub, 1e-11, true);
 
     const S_ZX_sub_t = transpose(S_ZX_sub);
     const S_ZX_sub_t_A = matMul(S_ZX_sub_t, A_sub);
     const M_sub = matMul(S_ZX_sub_t_A, S_ZX_sub);
-    const { inv: M_sub_inv, rank: rankMSub } = pinvSymmetric(M_sub, 1e-11, true);
+    const { inv: M_sub_inv, rank: rankMSub } = pinvSymmetricEquilibrated(M_sub, 1e-11, true);
 
     if (rankMSub < K) {
       tests.push({
@@ -541,6 +528,7 @@ export function computeDiffInHansenTests(fitResult) {
         label: grp.label,
         nColsTested: grp.colIndices.length,
         available: false,
+        nonPositive: false,
         note: "Regressor matrix loses full rank without this instrument subset."
       });
       continue;
@@ -551,27 +539,34 @@ export function computeDiffInHansenTests(fitResult) {
     const g_sub = S_Zy_sub.map((v, idx) => v - S_ZX_beta[idx]);
     const jExcl = Math.max(0, dot(g_sub, matVecMul(A_sub, g_sub)));
 
-    const cStat = Math.max(0, hansenFull - jExcl);
+    const rawDiff = hansenFull - jExcl;
+    const isNegative = rawDiff < -1e-6;
+    if (isNegative) hasNegativeC = true;
+
+    const cStat = isNegative ? rawDiff : Math.max(0, rawDiff);
     const exclP = dfExcl > 0 ? chiSquarePValue(jExcl, dfExcl) : NaN;
-    const cP = chiSquarePValue(cStat, dfDiff);
+    const cP = isNegative ? NaN : chiSquarePValue(cStat, dfDiff);
 
     tests.push({
       id: grp.id,
       label: grp.label,
       nColsTested: grp.colIndices.length,
       available: true,
+      nonPositive: isNegative,
       jExcl,
       dfExcl,
       exclP,
       cStat,
       dfDiff,
       cP,
-      note: null
+      note: isNegative ? "Non-positive C-stat (singular W2)" : null
     });
   }
 
   return {
     available: tests.length > 0,
+    hasNegativeC,
+    w2Singular: Boolean(overidRaw.w2Singular),
     reason: tests.length === 0 ? "No testable instrument subsets available." : null,
     tests
   };
@@ -581,11 +576,6 @@ export function computeDiffInHansenTests(fitResult) {
 // 4. DYNAMIC STABILITY CHECK (COMPANION MATRIX EIGENVALUES FOR AR(1..3))
 // ============================================================================
 
-/**
- * Computes all real/complex characteristic roots of the AR(p) polynomial:
- * lambda^p - alpha_1 * lambda^(p-1) - ... - alpha_p = 0
- * using exact closed forms for p = 1, 2 and Durand-Kerner complex iteration for p = 3.
- */
 export function computeDynamicStability(fitResult) {
   const { terms, beta } = fitResult;
   const alphas = [];
@@ -619,7 +609,6 @@ export function computeDynamicStability(fitResult) {
       roots.push({ re, im: -im, modulus: mod });
     }
   } else if (p >= 3) {
-    // Monic polynomial coefficients: z^p + c[1] z^(p-1) + ... + c[p] = 0
     const poly = [1.0, ...a.map((v) => -v)];
     const evalPoly = (re, im) => {
       let pr = poly[0];
@@ -633,7 +622,6 @@ export function computeDynamicStability(fitResult) {
       return [pr, pi];
     };
 
-    // Initial complex estimates on a skewed circle
     const cur = [];
     for (let k = 0; k < p; k++) {
       const angle = (2 * Math.PI * k) / p + 0.37;
@@ -690,9 +678,6 @@ export function computeDynamicStability(fitResult) {
 // 5. LONG-RUN MULTIPLIERS, SPEED OF ADJUSTMENT & HALF-LIFE (DELTA METHOD)
 // ============================================================================
 
-/**
- * Helper to compute inference for a linear/nonlinear scalar function given estimate and gradient.
- */
 function inferScalarDelta(estimate, grad, vcov, options = {}) {
   const { small = false, dfDenom = null, ciLevel = 95 } = options;
   const v = dot(grad, matVecMul(vcov, grad));
@@ -720,11 +705,6 @@ function inferScalarDelta(estimate, grad, vcov, options = {}) {
   };
 }
 
-/**
- * Computes Speed of Adjustment (1 - sum(alpha)), Half-Life, and
- * Long-Run Multipliers (Delta Method), automatically combining distributed lags
- * of the same continuous regressor X (e.g., X + L1.X).
- */
 export function computeLongRunMultipliers(fitResult) {
   const { terms, beta, vcov, spec, summary } = fitResult;
   const K = terms.length;
@@ -742,7 +722,6 @@ export function computeLongRunMultipliers(fitResult) {
   const sumAlpha = lagYIdx.reduce((acc, idx) => acc + beta[idx], 0);
   const speedOfAdj = 1.0 - sumAlpha;
 
-  // Delta Method for Persistence (sum_alpha) and Speed of Adjustment (1 - sum_alpha)
   const gSum = new Array(K).fill(0);
   const gSoa = new Array(K).fill(0);
   lagYIdx.forEach((idx) => {
@@ -753,7 +732,6 @@ export function computeLongRunMultipliers(fitResult) {
   const persistenceInf = inferScalarDelta(sumAlpha, gSum, vcov, inferOpts);
   const soaInf = inferScalarDelta(speedOfAdj, gSoa, vcov, inferOpts);
 
-  // Half-life = ln(0.5) / ln(sumAlpha) valid only when 0 < sumAlpha < 1
   let halfLife = null;
   if (sumAlpha > 1e-6 && sumAlpha < 1.0 - 1e-6) {
     const lnA = Math.log(sumAlpha);
@@ -779,7 +757,6 @@ export function computeLongRunMultipliers(fitResult) {
 
   const isNonStationary = speedOfAdj <= 1e-8;
 
-  // Group non-lag-Y, non-time-dummy, non-constant terms
   const groups = [];
   const xBaseGroupMap = new Map();
 
@@ -875,10 +852,10 @@ export function computeLongRunMultipliers(fitResult) {
 
 /**
  * Computes:
- * 1) Dynamic Horizon-h & Cumulative Marginal Effects (h = 0..maxHorizon) via exact recursive Delta Method
- * 2) Conditional Marginal Effects (SR & LR AME/MEM & moderator levels) for interactions & polynomials
- * 3) Turning Points / Inflection Points for quadratic models
- * 4) Short-Run & Long-Run Elasticities (ey/ex) and Semi-Elasticities (ey/dx) at sample means
+ * 1) Dynamic Horizon-h & Cumulative Marginal Effects (using AME slope at h=0 for nonlinear terms)
+ * 2) Conditional Marginal Effects (consistent polynomial + moderator probing; skips dropped main effects)
+ * 3) Quadratic Turning Points (supports moderated quadratics evaluated at moderator sample means)
+ * 4) Short-Run & Long-Run Elasticities (ey/ex) and Semi-Elasticities (ey/dx) using AME slopes at sample means
  */
 export function computeDynamicMarginalEffects(fitResult, panelData, options = {}) {
   const { maxHorizon = 8 } = options;
@@ -890,7 +867,6 @@ export function computeDynamicMarginalEffects(fitResult, panelData, options = {}
     ciLevel: spec.ciLevel
   };
 
-  // Identify AR(p) lag_y indices sorted by lagOrder
   const lagYTerms = [];
   terms.forEach((t, idx) => {
     if (t.kind === "lag_y") lagYTerms.push({ order: t.lagOrder, idx });
@@ -902,8 +878,7 @@ export function computeDynamicMarginalEffects(fitResult, panelData, options = {}
   const speedOfAdj = 1.0 - sumAlpha;
   const isStationarySoa = speedOfAdj > 1e-8;
 
-  // --- A. Dynamic Horizon-h & Cumulative Marginal Effects ---
-  // Group pure continuous regressors (including distributed lags)
+  // Map kept continuous regressors (including distributed lags)
   const xVarsMap = new Map();
   terms.forEach((t, idx) => {
     if (t.kind === "x" || t.kind === "x_lag") {
@@ -912,12 +887,116 @@ export function computeDynamicMarginalEffects(fitResult, panelData, options = {}
     }
   });
 
+  const polyTerms = terms
+    .map((t, idx) => ({ t, idx }))
+    .filter((o) => o.t.kind === "polynomial");
+  const interTerms = terms
+    .map((t, idx) => ({ t, idx }))
+    .filter((o) => o.t.kind === "interaction");
+
+  // Estimation level sample rows for AME/MEM/stats
+  const sampleRows = [];
+  for (const blk of fitResult.internals.transformed.entityBlocks) {
+    for (const lr of blk.allLevelRows) {
+      sampleRows.push({ entity: blk.entity, slot: lr.slot });
+    }
+  }
+
+  const statsCache = new Map();
+  const getSampleStats = (varName) => {
+    if (statsCache.has(varName)) return statsCache.get(varName);
+    const vals = [];
+    for (const sr of sampleRows) {
+      const v = panelData.getVarNumericAt(sr.entity, varName, sr.slot);
+      if (Number.isFinite(v)) vals.push(v);
+    }
+    let res;
+    if (vals.length === 0) {
+      res = { mean: NaN, sd: NaN, min: NaN, max: NaN, n: 0 };
+    } else {
+      const n = vals.length;
+      const mean = vals.reduce((a, b) => a + b, 0) / n;
+      const variance =
+        n > 1 ? vals.reduce((a, b) => a + (b - mean) * (b - mean), 0) / (n - 1) : 0;
+      let min = Infinity;
+      let max = -Infinity;
+      for (const v of vals) {
+        if (v < min) min = v;
+        if (v > max) max = v;
+      }
+      res = { mean, sd: Math.sqrt(Math.max(0, variance)), min, max, n };
+    }
+    statsCache.set(varName, res);
+    return res;
+  };
+
+  // Mean value of the "other" side of an interaction term across sampleRows
+  const getInteractionOtherMean = (io, focal) => {
+    const isFirst = io.t.interactVars[0] === focal;
+    const otherVar = isFirst ? io.t.interactVars[1] : io.t.interactVars[0];
+    const otherFactorCol = isFirst ? io.t.interactFactorCols[1] : io.t.interactFactorCols[0];
+    let sum = 0;
+    let cnt = 0;
+    for (const sr of sampleRows) {
+      const ov =
+        otherFactorCol !== null
+          ? panelData.getFactorCodeAt(sr.entity, otherVar, sr.slot, otherFactorCol)
+          : panelData.getVarNumericAt(sr.entity, otherVar, sr.slot);
+      if (Number.isFinite(ov)) {
+        sum += ov;
+        cnt++;
+      }
+    }
+    return cnt > 0 ? sum / cnt : 0;
+  };
+
+  // Builds the contemporaneous (h=0) non-linear AME derivative weights on beta for `varName`
+  // (includes polynomial derivatives deg * E[X^(deg-1)] and interaction derivatives E[M])
+  const buildNonlinearAmeExtras = (varName) => {
+    const extraW = new Array(K).fill(0);
+    let hasNonlinear = false;
+    const myPolys = polyTerms.filter((o) => o.t.polyBaseVar === varName);
+    const myInters = interTerms.filter(
+      (o) => o.t.interactVars[0] === varName || o.t.interactVars[1] === varName
+    );
+
+    if (myPolys.length > 0 && sampleRows.length > 0) {
+      hasNonlinear = true;
+      for (const po of myPolys) {
+        const deg = po.t.polyDegree;
+        let sumDeriv = 0;
+        let cnt = 0;
+        for (const sr of sampleRows) {
+          const v = panelData.getVarNumericAt(sr.entity, varName, sr.slot);
+          if (Number.isFinite(v)) {
+            sumDeriv += deg * Math.pow(v, deg - 1);
+            cnt++;
+          }
+        }
+        if (cnt > 0) extraW[po.idx] += sumDeriv / cnt;
+      }
+    }
+
+    if (myInters.length > 0 && sampleRows.length > 0) {
+      hasNonlinear = true;
+      for (const io of myInters) {
+        extraW[io.idx] += getInteractionOtherMean(io, varName);
+      }
+    }
+
+    return { extraW, hasNonlinear };
+  };
+
+  // --- A. Dynamic Horizon-h & Cumulative Marginal Effects ---
   const horizonPaths = [];
   const H = Math.max(1, Math.min(16, Math.floor(maxHorizon)));
+  let anyNonlinearInPath = false;
 
   for (const [varName, lagEntries] of xVarsMap.entries()) {
     const betaByLag = new Map();
     lagEntries.forEach((e) => betaByLag.set(e.lagOrder, e.idx));
+    const { extraW, hasNonlinear } = buildNonlinearAmeExtras(varName);
+    if (hasNonlinear) anyNonlinearInPath = true;
 
     const psi = new Array(H + 1).fill(0);
     const gradPsi = Array.from({ length: H + 1 }, () => new Array(K).fill(0));
@@ -932,6 +1011,15 @@ export function computeDynamicMarginalEffects(fitResult, panelData, options = {}
         const bIdx = betaByLag.get(h);
         val += beta[bIdx];
         g[bIdx] += 1.0;
+      }
+
+      if (h === 0 && hasNonlinear) {
+        for (let k = 0; k < K; k++) {
+          if (extraW[k] !== 0) {
+            val += extraW[k] * beta[k];
+            g[k] += extraW[k];
+          }
+        }
       }
 
       for (let r = 0; r < p; r++) {
@@ -966,11 +1054,12 @@ export function computeDynamicMarginalEffects(fitResult, panelData, options = {}
       });
     }
 
-    const srSum = lagEntries.reduce((acc, e) => acc + beta[e.idx], 0);
+    const srSum = lagEntries.reduce((acc, e) => acc + beta[e.idx], 0) + dot(extraW, beta);
     const lrAsymptote = isStationarySoa ? srSum / speedOfAdj : NaN;
 
     horizonPaths.push({
       varName,
+      hasNonlinear,
       steps,
       longRunAsymptote: lrAsymptote
     });
@@ -980,51 +1069,18 @@ export function computeDynamicMarginalEffects(fitResult, panelData, options = {}
   const conditionalEffects = [];
   const turningPoints = [];
 
-  // Collect all level rows in estimation sample for AME/MEM and min/max checks
-  const sampleRows = [];
-  for (const blk of fitResult.internals.transformed.entityBlocks) {
-    for (const lr of blk.allLevelRows) {
-      sampleRows.push({ entity: blk.entity, slot: lr.slot });
-    }
-  }
-
-  const getSampleStats = (varName) => {
-    const vals = [];
-    for (const sr of sampleRows) {
-      const v = panelData.getVarNumericAt(sr.entity, varName, sr.slot);
-      if (Number.isFinite(v)) vals.push(v);
-    }
-    if (vals.length === 0) return { mean: NaN, sd: NaN, min: NaN, max: NaN, n: 0 };
-    const n = vals.length;
-    const mean = vals.reduce((a, b) => a + b, 0) / n;
-    const variance =
-      n > 1 ? vals.reduce((a, b) => a + (b - mean) * (b - mean), 0) / (n - 1) : 0;
-    let min = Infinity;
-    let max = -Infinity;
-    for (const v of vals) {
-      if (v < min) min = v;
-      if (v > max) max = v;
-    }
-    return { mean, sd: Math.sqrt(Math.max(0, variance)), min, max, n };
-  };
-
-  // Identify continuous variables involved in polynomials or interactions
-  const polyTerms = terms
-    .map((t, idx) => ({ t, idx }))
-    .filter((o) => o.t.kind === "polynomial");
-  const interTerms = terms
-    .map((t, idx) => ({ t, idx }))
-    .filter((o) => o.t.kind === "interaction");
-
+  // Only treat variables whose main effect is KEPT in the estimated model as focal variables!
+  // (Prevents dropped time-invariant variables like Sector_Cat in Diff-GMM from producing invalid focal slopes.)
   const focalVars = new Set();
-  polyTerms.forEach((o) => focalVars.add(o.t.polyBaseVar));
+  polyTerms.forEach((o) => {
+    if (xVarsMap.has(o.t.polyBaseVar)) focalVars.add(o.t.polyBaseVar);
+  });
   interTerms.forEach((o) => {
     const [v1, v2] = o.t.interactVars;
-    if (!panelData.factorInfoMap.has(v1)) focalVars.add(v1);
-    if (!panelData.factorInfoMap.has(v2)) focalVars.add(v2);
+    if (!panelData.factorInfoMap.has(v1) && xVarsMap.has(v1)) focalVars.add(v1);
+    if (!panelData.factorInfoMap.has(v2) && xVarsMap.has(v2)) focalVars.add(v2);
   });
 
-  // Helper: evaluate SR and LR marginal effect given weight vector wSr on beta
   const evalConditionalPair = (focalVar, conditionLabel, wSr) => {
     const srVal = dot(wSr, beta);
     const srInf = inferScalarDelta(srVal, wSr, vcov, inferOpts);
@@ -1061,112 +1117,79 @@ export function computeDynamicMarginalEffects(fitResult, panelData, options = {}
     const focalInters = interTerms.filter(
       (o) => o.t.interactVars[0] === focal || o.t.interactVars[1] === focal
     );
+    const focalStats = getSampleStats(focal);
 
-    // 1. AME across sample rows: d(y)/d(focal) averaged over estimation sample
+    // 1. AME across sample rows
     if (sampleRows.length > 0) {
-      const wAme = new Array(K).fill(0);
+      const { extraW } = buildNonlinearAmeExtras(focal);
+      const wAme = extraW.slice();
       baseEntries.forEach((e) => (wAme[e.idx] += 1.0));
-
-      for (const po of focalPolys) {
-        const deg = po.t.polyDegree;
-        let sumDeriv = 0;
-        let cnt = 0;
-        for (const sr of sampleRows) {
-          const v = panelData.getVarNumericAt(sr.entity, focal, sr.slot);
-          if (Number.isFinite(v)) {
-            sumDeriv += deg * Math.pow(v, deg - 1);
-            cnt++;
-          }
-        }
-        if (cnt > 0) wAme[po.idx] += sumDeriv / cnt;
-      }
-
-      for (const io of focalInters) {
-        const isFirst = io.t.interactVars[0] === focal;
-        const otherVar = isFirst ? io.t.interactVars[1] : io.t.interactVars[0];
-        const otherFactorCol = isFirst
-          ? io.t.interactFactorCols[1]
-          : io.t.interactFactorCols[0];
-
-        let sumOther = 0;
-        let cnt = 0;
-        for (const sr of sampleRows) {
-          const ov =
-            otherFactorCol !== null
-              ? panelData.getFactorCodeAt(sr.entity, otherVar, sr.slot, otherFactorCol)
-              : panelData.getVarNumericAt(sr.entity, otherVar, sr.slot);
-          if (Number.isFinite(ov)) {
-            sumOther += ov;
-            cnt++;
-          }
-        }
-        if (cnt > 0) wAme[io.idx] += sumOther / cnt;
-      }
-
       evalConditionalPair(focal, "AME (Sample Average)", wAme);
     }
 
-    // 2. Polynomial evaluation at Mean - 1SD, Mean, Mean + 1SD + Turning Point
-    if (focalPolys.length > 0) {
-      const st = getSampleStats(focal);
-      if (Number.isFinite(st.mean) && Number.isFinite(st.sd)) {
-        const probes = [
-          { lbl: `${focal} = Mean - 1 SD (${(st.mean - st.sd).toFixed(3)})`, val: st.mean - st.sd },
-          { lbl: `${focal} = Mean (${st.mean.toFixed(3)})`, val: st.mean },
-          { lbl: `${focal} = Mean + 1 SD (${(st.mean + st.sd).toFixed(3)})`, val: st.mean + st.sd }
-        ];
-        for (const pr of probes) {
-          const wP = new Array(K).fill(0);
-          baseEntries.forEach((e) => (wP[e.idx] += 1.0));
-          for (const po of focalPolys) {
-            const deg = po.t.polyDegree;
-            wP[po.idx] += deg * Math.pow(pr.val, deg - 1);
-          }
-          // Hold any moderators at their sample means
-          for (const io of focalInters) {
-            const isFirst = io.t.interactVars[0] === focal;
-            const otherVar = isFirst ? io.t.interactVars[1] : io.t.interactVars[0];
-            const otherFactorCol = isFirst
-              ? io.t.interactFactorCols[1]
-              : io.t.interactFactorCols[0];
-            if (otherFactorCol === null) {
-              const ost = getSampleStats(otherVar);
-              if (Number.isFinite(ost.mean)) wP[io.idx] += ost.mean;
-            }
-          }
-          evalConditionalPair(focal, pr.lbl, wP);
+    // 2. Polynomial probing at Mean - 1SD, Mean, Mean + 1SD (holding all moderators at sample means)
+    if (focalPolys.length > 0 && Number.isFinite(focalStats.mean) && Number.isFinite(focalStats.sd)) {
+      const probes = [
+        { lbl: `${focal} = Mean - 1 SD (${(focalStats.mean - focalStats.sd).toFixed(3)})`, val: focalStats.mean - focalStats.sd },
+        { lbl: `${focal} = Mean (${focalStats.mean.toFixed(3)})`, val: focalStats.mean },
+        { lbl: `${focal} = Mean + 1 SD (${(focalStats.mean + focalStats.sd).toFixed(3)})`, val: focalStats.mean + focalStats.sd }
+      ];
+      for (const pr of probes) {
+        const wP = new Array(K).fill(0);
+        baseEntries.forEach((e) => (wP[e.idx] += 1.0));
+        for (const po of focalPolys) {
+          wP[po.idx] += po.t.polyDegree * Math.pow(pr.val, po.t.polyDegree - 1);
         }
+        for (const io of focalInters) {
+          wP[io.idx] += getInteractionOtherMean(io, focal);
+        }
+        evalConditionalPair(focal, pr.lbl, wP);
       }
 
-      // Turning Point for quadratic (degree 2 without cubic)
+      // Turning Point for quadratic (works both with and without moderators, evaluated at moderator means)
       const quadTerm = focalPolys.find((o) => o.t.polyDegree === 2);
       const hasCubic = focalPolys.some((o) => o.t.polyDegree === 3);
-      if (quadTerm && !hasCubic && baseEntries.length > 0 && focalInters.length === 0) {
-        const b1 = baseEntries.reduce((acc, e) => acc + beta[e.idx], 0);
+      if (quadTerm && !hasCubic && baseEntries.length > 0) {
+        let linEff = baseEntries.reduce((acc, e) => acc + beta[e.idx], 0);
+        const modWeights = [];
+        const modNames = new Set();
+        for (const io of focalInters) {
+          const mMean = getInteractionOtherMean(io, focal);
+          linEff += beta[io.idx] * mMean;
+          modWeights.push({ idx: io.idx, weight: mMean });
+          const otherVar =
+            io.t.interactVars[0] === focal ? io.t.interactVars[1] : io.t.interactVars[0];
+          modNames.add(otherVar);
+        }
         const b2 = beta[quadTerm.idx];
         if (Math.abs(b2) > 1e-12) {
-          const xStar = -b1 / (2.0 * b2);
+          const xStar = -linEff / (2.0 * b2);
           const gTp = new Array(K).fill(0);
           baseEntries.forEach((e) => (gTp[e.idx] = -1.0 / (2.0 * b2)));
-          gTp[quadTerm.idx] = b1 / (2.0 * b2 * b2);
+          modWeights.forEach((mw) => (gTp[mw.idx] = -mw.weight / (2.0 * b2)));
+          gTp[quadTerm.idx] = linEff / (2.0 * b2 * b2);
           const tpInf = inferScalarDelta(xStar, gTp, vcov, inferOpts);
           const inSample =
-            Number.isFinite(st.min) && Number.isFinite(st.max)
-              ? xStar >= st.min && xStar <= st.max
+            Number.isFinite(focalStats.min) && Number.isFinite(focalStats.max)
+              ? xStar >= focalStats.min && xStar <= focalStats.max
               : false;
           turningPoints.push({
             varName: focal,
             shape: b2 > 0 ? "U-Shaped (Minimum)" : "Inverted-U (Maximum)",
+            atCondition:
+              modNames.size > 0
+                ? `At mean ${Array.from(modNames).join(", ")}`
+                : "Unconditional",
             ...tpInf,
-            sampleMin: st.min,
-            sampleMax: st.max,
+            sampleMin: focalStats.min,
+            sampleMax: focalStats.max,
             inSampleRange: inSample
           });
         }
       }
     }
 
-    // 3. Moderator probing for interactions
+    // 3. Moderator probing for interactions (ALWAYS includes focalPolys at mean(focal) & other inters at mean!)
     const probedMods = new Set();
     for (const io of focalInters) {
       const isFirst = io.t.interactVars[0] === focal;
@@ -1180,12 +1203,26 @@ export function computeDynamicMarginalEffects(fitResult, panelData, options = {}
           (x.t.interactVars[0] === focal && x.t.interactVars[1] === modVar) ||
           (x.t.interactVars[1] === focal && x.t.interactVars[0] === modVar)
       );
+      const otherInters = focalInters.filter((x) => !relatedInters.includes(x));
+
+      const addFixedBaseline = (wVec) => {
+        baseEntries.forEach((e) => (wVec[e.idx] += 1.0));
+        if (focalPolys.length > 0 && Number.isFinite(focalStats.mean)) {
+          for (const po of focalPolys) {
+            wVec[po.idx] += po.t.polyDegree * Math.pow(focalStats.mean, po.t.polyDegree - 1);
+          }
+        }
+        for (const oi of otherInters) {
+          wVec[oi.idx] += getInteractionOtherMean(oi, focal);
+        }
+      };
+
+      const polyTag = focalPolys.length > 0 ? ` (${focal}=Mean)` : "";
 
       if (modFactor) {
-        // Evaluate at each category level of the factor moderator
         modFactor.levels.forEach((lv, lvIdx) => {
           const wM = new Array(K).fill(0);
-          baseEntries.forEach((e) => (wM[e.idx] += 1.0));
+          addFixedBaseline(wM);
           for (const ri of relatedInters) {
             const cIdx =
               ri.t.interactVars[0] === focal
@@ -1193,20 +1230,19 @@ export function computeDynamicMarginalEffects(fitResult, panelData, options = {}
                 : ri.t.interactFactorCols[0];
             if (cIdx !== null) wM[ri.idx] += modFactor.matrix[lvIdx][cIdx];
           }
-          evalConditionalPair(focal, `${modVar} = ${lv.label}`, wM);
+          evalConditionalPair(focal, `${modVar} = ${lv.label}${polyTag}`, wM);
         });
       } else {
-        // Continuous moderator: Mean - 1 SD, Mean, Mean + 1 SD
         const mst = getSampleStats(modVar);
         if (Number.isFinite(mst.mean) && Number.isFinite(mst.sd)) {
           const probes = [
-            { lbl: `${modVar} = Mean - 1 SD (${(mst.mean - mst.sd).toFixed(3)})`, val: mst.mean - mst.sd },
-            { lbl: `${modVar} = Mean (${mst.mean.toFixed(3)})`, val: mst.mean },
-            { lbl: `${modVar} = Mean + 1 SD (${(mst.mean + mst.sd).toFixed(3)})`, val: mst.mean + mst.sd }
+            { lbl: `${modVar} = Mean - 1 SD (${(mst.mean - mst.sd).toFixed(3)})${polyTag}`, val: mst.mean - mst.sd },
+            { lbl: `${modVar} = Mean (${mst.mean.toFixed(3)})${polyTag}`, val: mst.mean },
+            { lbl: `${modVar} = Mean + 1 SD (${(mst.mean + mst.sd).toFixed(3)})${polyTag}`, val: mst.mean + mst.sd }
           ];
           for (const pr of probes) {
             const wM = new Array(K).fill(0);
-            baseEntries.forEach((e) => (wM[e.idx] += 1.0));
+            addFixedBaseline(wM);
             for (const ri of relatedInters) wM[ri.idx] += pr.val;
             evalConditionalPair(focal, pr.lbl, wM);
           }
@@ -1216,21 +1252,24 @@ export function computeDynamicMarginalEffects(fitResult, panelData, options = {}
   }
 
   // --- C. Short-Run & Long-Run Elasticities (ey/ex) & Semi-Elasticities (ey/dx) ---
+  // Uses exact AME slope gradient so models with polynomials/interactions match STATA `margins, eyex`
   const yMean = panelData.yStats.mean;
   const elasticities = [];
   const canElast = Number.isFinite(yMean) && Math.abs(yMean) > 1e-10;
 
   for (const [varName, lagEntries] of xVarsMap.entries()) {
     const xst = getSampleStats(varName);
-    const srSum = lagEntries.reduce((acc, e) => acc + beta[e.idx], 0);
-    const gSr = new Array(K).fill(0);
-    lagEntries.forEach((e) => (gSr[e.idx] = 1.0));
+    const { extraW, hasNonlinear } = buildNonlinearAmeExtras(varName);
+    const gSr = extraW.slice();
+    lagEntries.forEach((e) => (gSr[e.idx] += 1.0));
+    const srSlope = dot(gSr, beta);
 
     if (!canElast || !Number.isFinite(xst.mean)) {
       elasticities.push({
         varName,
         xMean: xst.mean,
         yMean,
+        hasNonlinear,
         available: false
       });
       continue;
@@ -1238,13 +1277,13 @@ export function computeDynamicMarginalEffects(fitResult, panelData, options = {}
 
     const ratio = xst.mean / yMean;
     const srElast = inferScalarDelta(
-      srSum * ratio,
+      srSlope * ratio,
       gSr.map((v) => v * ratio),
       vcov,
       inferOpts
     );
     const srSemi = inferScalarDelta(
-      srSum / yMean,
+      srSlope / yMean,
       gSr.map((v) => v / yMean),
       vcov,
       inferOpts
@@ -1254,10 +1293,9 @@ export function computeDynamicMarginalEffects(fitResult, panelData, options = {}
     let lrSemi = { estimate: NaN, se: NaN, stat: NaN, pValue: NaN, ciLow: NaN, ciHigh: NaN };
 
     if (isStationarySoa) {
-      const lrVal = srSum / speedOfAdj;
-      const gLr = new Array(K).fill(0);
-      lagEntries.forEach((e) => (gLr[e.idx] = 1.0 / speedOfAdj));
-      lagYTerms.forEach((o) => (gLr[o.idx] = srSum / (speedOfAdj * speedOfAdj)));
+      const lrVal = srSlope / speedOfAdj;
+      const gLr = gSr.map((v) => v / speedOfAdj);
+      lagYTerms.forEach((o) => (gLr[o.idx] += srSlope / (speedOfAdj * speedOfAdj)));
 
       lrElast = inferScalarDelta(
         lrVal * ratio,
@@ -1277,6 +1315,7 @@ export function computeDynamicMarginalEffects(fitResult, panelData, options = {}
       varName,
       xMean: xst.mean,
       yMean,
+      hasNonlinear,
       available: true,
       srElasticity: srElast,
       lrElasticity: lrElast,
@@ -1287,6 +1326,7 @@ export function computeDynamicMarginalEffects(fitResult, panelData, options = {}
 
   return {
     horizonPaths,
+    anyNonlinearInPath,
     conditionalEffects,
     turningPoints,
     elasticities,
@@ -1299,19 +1339,13 @@ export function computeDynamicMarginalEffects(fitResult, panelData, options = {}
 // 7. BOND (2002) NICKELL-BIAS BENCHMARK (POOLED OLS vs. GMM vs. WITHIN FE)
 // ============================================================================
 
-/**
- * Estimates Pooled OLS (with intercept & cluster-robust SE) and Within Fixed Effects
- * (entity-demeaned with cluster-robust SE) on the 100% IDENTICAL level sample and
- * regressor set used by the Dynamic GMM model.
- */
 export function computeBondBenchmark(fitResult) {
-  const { terms, beta, params, spec, summary, internals } = fitResult;
+  const { terms, params, spec, internals } = fitResult;
   const { entityBlocks } = internals.transformed;
-  const K = terms.length;
   const hasConst = terms.some((t) => t.isConstant);
   const ciLevel = spec.ciLevel || 95;
 
-  // --- 1. Pooled OLS on identical allLevelRows (add intercept if absent) ---
+  // 1. Pooled OLS on identical allLevelRows
   const olsTermLabels = hasConst
     ? terms.map((t) => t.label)
     : ["(Intercept)", ...terms.map((t) => t.label)];
@@ -1358,10 +1392,9 @@ export function computeBondBenchmark(fitResult) {
       for (let b = 0; b < a; b++) XtX[a][b] = XtX[b][a];
     }
 
-    const { inv: XtXInv } = pinvSymmetric(XtX, 1e-11, true);
+    const { inv: XtXInv } = pinvSymmetricEquilibrated(XtX, 1e-11, true);
     const bOls = matVecMul(XtXInv, Xty);
 
-    // Residuals & Entity-Clustered CR1 VCE
     const resid = new Array(N_ols);
     let rss = 0;
     for (let i = 0; i < N_ols; i++) {
@@ -1419,7 +1452,7 @@ export function computeBondBenchmark(fitResult) {
     };
   }
 
-  // --- 2. Within Fixed Effects (Entity-Demeaned) on identical allLevelRows ---
+  // 2. Within Fixed Effects on identical allLevelRows
   const nonConstCols = [];
   terms.forEach((t, idx) => {
     if (!t.isConstant) nonConstCols.push(idx);
@@ -1480,7 +1513,7 @@ export function computeBondBenchmark(fitResult) {
         for (let b = 0; b < a; b++) XtX[a][b] = XtX[b][a];
       }
 
-      const { inv: XtXInv } = pinvSymmetric(XtX, 1e-11, true);
+      const { inv: XtXInv } = pinvSymmetricEquilibrated(XtX, 1e-11, true);
       const bFe = matVecMul(XtXInv, Xty);
 
       const resid = new Array(N_fe);
@@ -1509,7 +1542,6 @@ export function computeBondBenchmark(fitResult) {
         for (let b = 0; b < a; b++) meat[a][b] = meat[b][a];
       }
 
-      // STATA xtreg, fe vce(cluster id) small-sample factor (absorbed FE nested in cluster)
       const cr1FeScale =
         G_fe > 1 && N_fe > kFe
           ? (G_fe / (G_fe - 1)) * ((N_fe - 1) / (N_fe - kFe))
@@ -1543,7 +1575,6 @@ export function computeBondBenchmark(fitResult) {
     }
   }
 
-  // --- 3. Compare L1.Y and Total Persistence sum(alpha_p) ---
   const lagYTerms = terms.filter((t) => t.kind === "lag_y").sort((a, b) => a.lagOrder - b.lagOrder);
   const l1Term = lagYTerms[0];
   const gmmByKey = new Map();
@@ -1566,7 +1597,6 @@ export function computeBondBenchmark(fitResult) {
     else boundPosition = "Above Pooled OLS Bound";
   }
 
-  // Total persistence comparison if AR(p > 1)
   let persistenceBounds = null;
   if (lagYTerms.length > 1) {
     const sumGmm = lagYTerms.reduce((acc, t) => acc + (gmmByKey.get(t.key)?.estimate ?? NaN), 0);
@@ -1602,10 +1632,6 @@ export function computeBondBenchmark(fitResult) {
 // 8. PESARAN CD & RESIDUAL NORMALITY ON GMM LEVEL RESIDUALS + PANEL XTSUM
 // ============================================================================
 
-/**
- * Pesaran (2004, 2015) Cross-Sectional Dependence (CD) Test computed directly
- * on GMM idiosyncratic level residuals (entity-demeaned level residuals).
- */
 export function computeGmmPesaranCd(fitResult) {
   const idioByEntity = fitResult.residuals.levelIdiosyncraticByEntity;
   const N = idioByEntity.length;
@@ -1613,7 +1639,6 @@ export function computeGmmPesaranCd(fitResult) {
     return { available: false, reason: "Requires at least 2 cross-sectional entities." };
   }
 
-  // Convert each entity into a slot -> residual map
   const entityMaps = idioByEntity.map((rows) => {
     const m = new Map();
     for (const r of rows) m.set(r.slot, r.residual);
@@ -1693,10 +1718,6 @@ export function computeGmmPesaranCd(fitResult) {
   };
 }
 
-/**
- * Computes Jarque-Bera normality test, skewness, excess kurtosis, and SD
- * on GMM composite and idiosyncratic level residuals.
- */
 export function computeGmmResidualNormality(fitResult) {
   const analyzeSeries = (arr, label) => {
     const n = arr.length;
@@ -1755,10 +1776,6 @@ export function computeGmmResidualNormality(fitResult) {
   };
 }
 
-/**
- * Panel Variation Decomposition (STATA `xtsum` parity: Overall, Between, Within)
- * for Y and all continuous regressors in the specification.
- */
 export function computeDynamicPanelXtsum(panelData, spec) {
   const varList = [panelData.depVar];
   const seen = new Set([panelData.depVar]);
@@ -1832,15 +1849,9 @@ export function computeDynamicPanelXtsum(panelData, spec) {
 }
 
 // ============================================================================
-// 9. MULTI-MODEL GMM COMPARISON SUITE (DIFF/SYS x 1-STEP/2-STEP OR FD vs. FOD)
+// 9. MULTI-MODEL GMM COMPARISON SUITE
 // ============================================================================
 
-/**
- * Fits a side-by-side comparison suite of Dynamic GMM specifications on the same panelData.
- * Modes:
- * - "steps": Diff-GMM (1-Step), Diff-GMM (2-Step), Sys-GMM (1-Step), Sys-GMM (2-Step)
- * - "transforms": Diff-GMM (FD), Diff-GMM (FOD), Sys-GMM (FD), Sys-GMM (FOD)
- */
 export function computeGmmComparisonSuite(panelData, baseSpec, suiteMode = "steps") {
   const configs =
     suiteMode === "transforms"
