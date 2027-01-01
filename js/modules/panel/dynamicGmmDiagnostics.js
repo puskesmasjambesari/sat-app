@@ -2,8 +2,8 @@
  * js/modules/panel/dynamicGmmDiagnostics.js
  * Diagnostic Tests, Post-Estimation Multipliers, Marginal Effects & Model Suites
  * for SAT Dynamic Panel Data GMM Module.
- * Revision v1.1 — Equilibrated Diff-in-Hansen, non-positive C-stat guard,
- *                 consistent non-linear AME/moderator probing, moderated Turning Points.
+ * Revision v1.2 — Full AR(p) companion-root stability guard (max|lambda| < 1) for
+ *                 Long-Run Multipliers, Half-Life, Conditional LR & LR Elasticities.
  */
 
 import {
@@ -714,6 +714,8 @@ export function computeLongRunMultipliers(fitResult) {
     ciLevel: spec.ciLevel
   };
 
+  const stability = computeDynamicStability(fitResult);
+
   const lagYIdx = [];
   terms.forEach((t, idx) => {
     if (t.kind === "lag_y") lagYIdx.push(idx);
@@ -733,7 +735,7 @@ export function computeLongRunMultipliers(fitResult) {
   const soaInf = inferScalarDelta(speedOfAdj, gSoa, vcov, inferOpts);
 
   let halfLife = null;
-  if (sumAlpha > 1e-6 && sumAlpha < 1.0 - 1e-6) {
+  if (stability.isStable && sumAlpha > 1e-6 && sumAlpha < 1.0 - 1e-6) {
     const lnA = Math.log(sumAlpha);
     const hlVal = Math.log(0.5) / lnA;
     const deriv = -Math.log(0.5) / (sumAlpha * lnA * lnA);
@@ -748,14 +750,18 @@ export function computeLongRunMultipliers(fitResult) {
       applicable: false,
       estimate: NaN,
       se: NaN,
-      note:
-        sumAlpha <= 0
+      note: !stability.isStable
+        ? `Half-life undefined for non-stationary AR(${stability.arOrder}) roots (max |λ| = ${
+            Number.isFinite(stability.maxModulus) ? stability.maxModulus.toFixed(4) : "—"
+          } >= 1).`
+        : sumAlpha <= 0
           ? "Half-life requires positive persistence (0 < sum(alpha) < 1)."
           : "Half-life undefined for non-stationary persistence (sum(alpha) >= 1)."
     };
   }
 
-  const isNonStationary = speedOfAdj <= 1e-8;
+  // Long-run equilibrium exists ONLY if all AR(p) roots lie inside the unit circle AND 1 - sum(alpha) > 0
+  const isNonStationary = !stability.isStable || speedOfAdj <= 1e-8;
 
   const groups = [];
   const xBaseGroupMap = new Map();
@@ -838,6 +844,8 @@ export function computeLongRunMultipliers(fitResult) {
   return {
     sumAlpha,
     speedOfAdj,
+    maxModulus: stability.maxModulus,
+    isStable: stability.isStable,
     isNonStationary,
     persistence: persistenceInf,
     adjustment: soaInf,
@@ -867,6 +875,8 @@ export function computeDynamicMarginalEffects(fitResult, panelData, options = {}
     ciLevel: spec.ciLevel
   };
 
+  const stability = computeDynamicStability(fitResult);
+
   const lagYTerms = [];
   terms.forEach((t, idx) => {
     if (t.kind === "lag_y") lagYTerms.push({ order: t.lagOrder, idx });
@@ -876,9 +886,9 @@ export function computeDynamicMarginalEffects(fitResult, panelData, options = {}
   const p = lagYTerms.length;
   const sumAlpha = lagYTerms.reduce((acc, o) => acc + beta[o.idx], 0);
   const speedOfAdj = 1.0 - sumAlpha;
-  const isStationarySoa = speedOfAdj > 1e-8;
+  // Require full companion-matrix stability (max|lambda| < 1) for all Long-Run quantities
+  const isStationarySoa = stability.isStable && speedOfAdj > 1e-8;
 
-  // Map kept continuous regressors (including distributed lags)
   const xVarsMap = new Map();
   terms.forEach((t, idx) => {
     if (t.kind === "x" || t.kind === "x_lag") {
@@ -894,7 +904,6 @@ export function computeDynamicMarginalEffects(fitResult, panelData, options = {}
     .map((t, idx) => ({ t, idx }))
     .filter((o) => o.t.kind === "interaction");
 
-  // Estimation level sample rows for AME/MEM/stats
   const sampleRows = [];
   for (const blk of fitResult.internals.transformed.entityBlocks) {
     for (const lr of blk.allLevelRows) {
@@ -930,7 +939,6 @@ export function computeDynamicMarginalEffects(fitResult, panelData, options = {}
     return res;
   };
 
-  // Mean value of the "other" side of an interaction term across sampleRows
   const getInteractionOtherMean = (io, focal) => {
     const isFirst = io.t.interactVars[0] === focal;
     const otherVar = isFirst ? io.t.interactVars[1] : io.t.interactVars[0];
@@ -950,8 +958,6 @@ export function computeDynamicMarginalEffects(fitResult, panelData, options = {}
     return cnt > 0 ? sum / cnt : 0;
   };
 
-  // Builds the contemporaneous (h=0) non-linear AME derivative weights on beta for `varName`
-  // (includes polynomial derivatives deg * E[X^(deg-1)] and interaction derivatives E[M])
   const buildNonlinearAmeExtras = (varName) => {
     const extraW = new Array(K).fill(0);
     let hasNonlinear = false;
@@ -1069,8 +1075,6 @@ export function computeDynamicMarginalEffects(fitResult, panelData, options = {}
   const conditionalEffects = [];
   const turningPoints = [];
 
-  // Only treat variables whose main effect is KEPT in the estimated model as focal variables!
-  // (Prevents dropped time-invariant variables like Sector_Cat in Diff-GMM from producing invalid focal slopes.)
   const focalVars = new Set();
   polyTerms.forEach((o) => {
     if (xVarsMap.has(o.t.polyBaseVar)) focalVars.add(o.t.polyBaseVar);
@@ -1127,7 +1131,7 @@ export function computeDynamicMarginalEffects(fitResult, panelData, options = {}
       evalConditionalPair(focal, "AME (Sample Average)", wAme);
     }
 
-    // 2. Polynomial probing at Mean - 1SD, Mean, Mean + 1SD (holding all moderators at sample means)
+    // 2. Polynomial probing at Mean - 1SD, Mean, Mean + 1SD
     if (focalPolys.length > 0 && Number.isFinite(focalStats.mean) && Number.isFinite(focalStats.sd)) {
       const probes = [
         { lbl: `${focal} = Mean - 1 SD (${(focalStats.mean - focalStats.sd).toFixed(3)})`, val: focalStats.mean - focalStats.sd },
@@ -1146,7 +1150,7 @@ export function computeDynamicMarginalEffects(fitResult, panelData, options = {}
         evalConditionalPair(focal, pr.lbl, wP);
       }
 
-      // Turning Point for quadratic (works both with and without moderators, evaluated at moderator means)
+      // Turning Point for quadratic (works both with and without moderators)
       const quadTerm = focalPolys.find((o) => o.t.polyDegree === 2);
       const hasCubic = focalPolys.some((o) => o.t.polyDegree === 3);
       if (quadTerm && !hasCubic && baseEntries.length > 0) {
@@ -1189,7 +1193,7 @@ export function computeDynamicMarginalEffects(fitResult, panelData, options = {}
       }
     }
 
-    // 3. Moderator probing for interactions (ALWAYS includes focalPolys at mean(focal) & other inters at mean!)
+    // 3. Moderator probing for interactions
     const probedMods = new Set();
     for (const io of focalInters) {
       const isFirst = io.t.interactVars[0] === focal;
@@ -1252,7 +1256,6 @@ export function computeDynamicMarginalEffects(fitResult, panelData, options = {}
   }
 
   // --- C. Short-Run & Long-Run Elasticities (ey/ex) & Semi-Elasticities (ey/dx) ---
-  // Uses exact AME slope gradient so models with polynomials/interactions match STATA `margins, eyex`
   const yMean = panelData.yStats.mean;
   const elasticities = [];
   const canElast = Number.isFinite(yMean) && Math.abs(yMean) > 1e-10;
@@ -1345,7 +1348,6 @@ export function computeBondBenchmark(fitResult) {
   const hasConst = terms.some((t) => t.isConstant);
   const ciLevel = spec.ciLevel || 95;
 
-  // 1. Pooled OLS on identical allLevelRows
   const olsTermLabels = hasConst
     ? terms.map((t) => t.label)
     : ["(Intercept)", ...terms.map((t) => t.label)];
@@ -1452,7 +1454,6 @@ export function computeBondBenchmark(fitResult) {
     };
   }
 
-  // 2. Within Fixed Effects on identical allLevelRows
   const nonConstCols = [];
   terms.forEach((t, idx) => {
     if (!t.isConstant) nonConstCols.push(idx);
