@@ -9,7 +9,7 @@
  *  - fitBetweenEffects       : Between Effects (Entity or Time Means)
  *  - fitFirstDifferences     : Gap-Aware First Differences (with optional drift)
  *  - fitCreMundlak           : Correlated Random Effects (Mundlak-Allison Hybrid + Robust Mundlak Test)
- *  - fitPanelComparisonSuite : Side-by-Side CEM / FEM / REM Suite
+ *  - fitPanelComparisonSuite : Side-by-Side CEM / FEM / REM Suite with explicit per-model options & specs
  */
 
 import {
@@ -35,6 +35,28 @@ import { chiSquarePValue } from "../../core/math/distributions.js";
 /* ============================================================================
  * 1. SHARED PANEL METRICS, R-SQUARED DECOMPOSITION & PARAMETER BUILDERS
  * ========================================================================== */
+
+const EFFECT_LABEL_MAP = {
+  individual: "One-Way Entity",
+  time: "One-Way Time",
+  twoways: "Two-Way Entity & Time"
+};
+
+const REM_METHOD_LABEL_MAP = {
+  swar: "Swamy-Arora",
+  walhus: "Wallace-Hussain",
+  amemiya: "Amemiya (Wansbeek-Kapteyn)",
+  nerlove: "Nerlove",
+  mle: "Profile MLE"
+};
+
+export function formatPanelEffectLabel(effect) {
+  return EFFECT_LABEL_MAP[effect] || effect || "One-Way Entity";
+}
+
+export function formatRemMethodLabel(method) {
+  return REM_METHOD_LABEL_MAP[method] || method || "Swamy-Arora";
+}
 
 function squaredCorr(a, b, weights = null) {
   const n = a.length;
@@ -729,7 +751,6 @@ export function fitFixedEffects(panel, options = {}) {
     tssOverall += wi * dy * dy;
   }
   const r2Within = tssWithin > 0 ? Math.max(0, 1 - qr.rss / tssWithin) : 0;
-  // Exact R `plm` Adjusted R-Squared Within: 1 - (1 - R2_within) * ((N - 1) / dfResid)
   const adjR2Within =
     tssWithin > 0 ? 1 - (1 - r2Within) * (Math.max(1, N - 1) / dfResid) : 0;
   const r2Lsdv = tssOverall > 0 ? Math.max(0, 1 - qr.rss / tssOverall) : 0;
@@ -790,15 +811,9 @@ export function fitFixedEffects(panel, options = {}) {
     useF: vce.useT
   });
 
-  const effectNameMap = {
-    individual: "One-Way Entity",
-    time: "One-Way Time",
-    twoways: "Two-Way Entity & Time"
-  };
-
   return {
     estimator: "fe",
-    estimatorLabel: `Fixed Effects (Within — ${effectNameMap[effect] || effect})`,
+    estimatorLabel: `Fixed Effects (Within — ${formatPanelEffectLabel(effect)})`,
     effect,
     N,
     G,
@@ -907,7 +922,6 @@ export function fitBetweenEffects(panel, options = {}) {
   ];
 
   const computeHat = vceType === "hc2" || vceType === "hc3";
-  // lockFirstCol ensures (Intercept) is retained and entity-invariant/constant predictors are cleanly omitted
   const qr = qrSolveRankRevealing(XDesign, yBar, groupWeights, {
     relTol: 1e-7,
     computeHat,
@@ -1282,11 +1296,6 @@ export function fitFirstDifferences(panel, options = {}) {
  * 6. RANDOM EFFECTS VARIANCE COMPONENT ESTIMATORS (5 METHODS + 1D PROFILE MLE)
  * ========================================================================== */
 
-/**
- * Estimates one-way variance components (sigma_e^2, sigma_group^2) via Swamy-Arora,
- * Wallace-Hussain, Amemiya/Wansbeek-Kapteyn, or Nerlove.
- * Accepts optional `sigmaE2Override` (used for exact Two-Way Swamy-Arora / Amemiya parity with R `plm`).
- */
 function estimateOneWayVarianceComponents(
   y,
   X,
@@ -1304,7 +1313,6 @@ function estimateOneWayVarianceComponents(
 
   const warnings = [];
 
-  // Within regression
   const wTr = transformWithin(y, X, panel, effect, null);
   const wQr = qrSolveRankRevealing(wTr.XTilde, wTr.yTilde, null, { relTol: 1e-7 });
   const kWithin = wQr.rank;
@@ -1480,7 +1488,6 @@ function estimateOneWayVarianceComponents(
     return { sigmaE2: Math.max(1e-18, sigmaE2Within), sigmaU2, methodUsed: "amemiya", warnings };
   }
 
-  // Default: Swamy-Arora (1972) / Baltagi-Chang (1994) exact unbalanced trace formula
   const bt = transformBetween(y, X, panel, effect, null);
   const XBInt = prependIntercept(bt.XBar);
   const wB = Float64Array.from(groupSizes);
@@ -1719,7 +1726,6 @@ export function fitRandomEffects(panel, options = {}) {
     };
     thetaSummary = { min: thMin, median: thMed, max: thMax };
   } else {
-    // Two-Way Random Effects (Exact Two-Way sigma_e^2 parity with R `plm`)
     let effMethod = remMethod;
     if (remMethod === "mle") {
       warnings.push(
@@ -1735,7 +1741,6 @@ export function fitRandomEffects(panel, options = {}) {
 
     let sigmaE2Tw;
     if (effMethod === "walhus") {
-      // Exact Two-Way Wallace-Hussain idiosyncratic variance from Two-Way projected Pooled OLS residuals
       const olsTw = qrSolveRankRevealing(XInt, y, null, { relTol: 1e-7, lockFirstCol: true });
       const proj = createTwoWayProjector(panel, null);
       const eTw = proj.projectVector(olsTw.residuals).residual;
@@ -1749,7 +1754,6 @@ export function fitRandomEffects(panel, options = {}) {
       sigmaE2Tw = Math.max(1e-18, effMethod === "nerlove" ? twQr.rss / N : twQr.rss / dfTw);
     }
 
-    // Pass exact Two-Way sigmaE2Tw into both Entity and Time component estimators
     const vcE = estimateOneWayVarianceComponents(y, X, panel, "individual", effMethod, sigmaE2Tw);
     const vcT = estimateOneWayVarianceComponents(y, X, panel, "time", effMethod, sigmaE2Tw);
     sigmaE2 = sigmaE2Tw;
@@ -1812,9 +1816,6 @@ export function fitRandomEffects(panel, options = {}) {
   const dfResid = Math.max(1, N - r);
   const XKeptStar = sliceColumns(XStar, qr.keptCols);
 
-  // STATA `xtreg, re sa` & R `plm` parity:
-  // GLS conventional VCE uses rss / dfResid (even when z-distribution is used);
-  // Profile MLE conventional VCE uses rss / N (Gaussian ML information matrix).
   const convSigma2 =
     vceType === "conventional"
       ? methodUsed === "mle"
@@ -1917,17 +1918,9 @@ export function fitRandomEffects(panel, options = {}) {
 
   const parameters = buildParameterList(allMeta, qr.keptCols, qr.beta, inf, stdBetas);
 
-  const methodLabels = {
-    swar: "Swamy-Arora",
-    walhus: "Wallace-Hussain",
-    amemiya: "Amemiya (Wansbeek-Kapteyn)",
-    nerlove: "Nerlove",
-    mle: "Profile MLE"
-  };
-
   return {
     estimator: "re",
-    estimatorLabel: `Random Effects (${methodLabels[methodUsed] || methodUsed} — ${effect})`,
+    estimatorLabel: `Random Effects (${formatRemMethodLabel(methodUsed)} — ${formatPanelEffectLabel(effect)})`,
     effect,
     remMethod: methodUsed,
     N,
@@ -2228,41 +2221,72 @@ export function fitCreMundlak(panel, options = {}) {
 }
 
 /* ============================================================================
- * 9. SIDE-BY-SIDE COMPARISON SUITE (CEM vs FEM vs REM)
+ * 9. SIDE-BY-SIDE COMPARISON SUITE (CEM vs FEM vs REM WITH EXPLICIT SPECS)
  * ========================================================================== */
 
+/**
+ * Fits Pooled OLS (CEM), Fixed Effects (FEM), and Random Effects (REM) side-by-side.
+ * Supports explicit per-model options (`cemOpts`, `femOpts`, `remOpts`) and returns
+ * transparent specification summaries for APA footnotes.
+ */
 export function fitPanelComparisonSuite(panel, options = {}) {
-  const effect = options.effect || "individual";
-  const remMethod = options.remMethod || "swar";
-  const vceType = options.vceType || "conventional";
-  const ciLevel = options.ciLevel !== undefined ? Number(options.ciLevel) : 95;
-  const maxLag = options.maxLag !== undefined ? options.maxLag : null;
+  const defaultEffect = options.effect || "individual";
+  const defaultRemMethod = options.remMethod || "swar";
+  const defaultVce = options.vceType || "conventional";
+  const defaultCi = options.ciLevel !== undefined ? Number(options.ciLevel) : 95;
+  const defaultLag = options.maxLag !== undefined ? options.maxLag : null;
 
-  const cem = fitPooledOls(panel, {
-    includeIntercept: true,
-    vceType,
-    smallSample: options.smallSample !== undefined ? options.smallSample : true,
-    ciLevel,
-    maxLag,
-    effect
-  });
+  const cemIn = options.cemOpts || {};
+  const femIn = options.femOpts || {};
+  const remIn = options.remOpts || {};
 
-  const fem = fitFixedEffects(panel, {
-    effect,
-    vceType,
-    smallSample: options.smallSample !== undefined ? options.smallSample : true,
-    ciLevel,
-    maxLag
-  });
+  const femEffect = femIn.effect || defaultEffect;
+  const remEffect = remIn.effect || defaultEffect;
 
-  const rem = fitRandomEffects(panel, {
-    effect,
-    remMethod,
-    vceType,
-    smallSample: options.smallSample !== undefined ? options.smallSample : false,
-    ciLevel,
-    maxLag
-  });
+  const cemOpts = {
+    includeIntercept: cemIn.includeIntercept !== undefined ? Boolean(cemIn.includeIntercept) : true,
+    vceType: cemIn.vceType || defaultVce,
+    smallSample:
+      cemIn.smallSample !== undefined
+        ? Boolean(cemIn.smallSample)
+        : options.smallSample !== undefined
+        ? Boolean(options.smallSample)
+        : true,
+    ciLevel: cemIn.ciLevel !== undefined ? Number(cemIn.ciLevel) : defaultCi,
+    maxLag: cemIn.maxLag !== undefined ? cemIn.maxLag : defaultLag,
+    effect: femEffect
+  };
+
+  const femOpts = {
+    effect: femEffect,
+    vceType: femIn.vceType || defaultVce,
+    smallSample:
+      femIn.smallSample !== undefined
+        ? Boolean(femIn.smallSample)
+        : options.smallSample !== undefined
+        ? Boolean(options.smallSample)
+        : true,
+    ciLevel: femIn.ciLevel !== undefined ? Number(femIn.ciLevel) : defaultCi,
+    maxLag: femIn.maxLag !== undefined ? femIn.maxLag : defaultLag
+  };
+
+  const remOpts = {
+    effect: remEffect,
+    remMethod: remIn.remMethod || defaultRemMethod,
+    vceType: remIn.vceType || defaultVce,
+    smallSample:
+      remIn.smallSample !== undefined
+        ? Boolean(remIn.smallSample)
+        : options.smallSample !== undefined
+        ? Boolean(options.smallSample)
+        : false,
+    ciLevel: remIn.ciLevel !== undefined ? Number(remIn.ciLevel) : defaultCi,
+    maxLag: remIn.maxLag !== undefined ? remIn.maxLag : defaultLag
+  };
+
+  const cem = fitPooledOls(panel, cemOpts);
+  const fem = fitFixedEffects(panel, femOpts);
+  const rem = fitRandomEffects(panel, remOpts);
 
   const paramNames = ["(Intercept)", ...panel.colSpecs.map((c) => c.label)];
   const mapByLabel = (model) => {
@@ -2283,5 +2307,27 @@ export function fitPanelComparisonSuite(panel, options = {}) {
     rem: remMap.get(label) || null
   }));
 
-  return { cem, fem, rem, alignedRows };
+  const fmtDist = (m, fallbackSmall) => {
+    const useT = m?.vce?.useT !== undefined ? m.vce.useT : fallbackSmall;
+    return useT ? "t-dist" : "z-dist";
+  };
+  const fmtVce = (m, fallbackType) => {
+    const base = m?.vce?.vceLabel || fallbackType || "Conventional";
+    const lag = m?.vce?.lagUsed;
+    return lag !== null && lag !== undefined && lag > 0 ? `${base}, lag=${lag}` : base;
+  };
+
+  const actualRemMethod = rem && !rem.error ? rem.remMethod : remOpts.remMethod;
+
+  const specs = {
+    cem: `Pooled OLS (${cemOpts.includeIntercept ? "with intercept" : "no intercept"}, VCE: ${fmtVce(cem, cemOpts.vceType)}, ${fmtDist(cem, cemOpts.smallSample)})`,
+    fem: `Fixed Effects (${formatPanelEffectLabel(femOpts.effect)}, VCE: ${fmtVce(fem, femOpts.vceType)}, ${fmtDist(fem, femOpts.smallSample)})`,
+    rem: `Random Effects (${formatPanelEffectLabel(remOpts.effect)}, ${formatRemMethodLabel(actualRemMethod)}, VCE: ${fmtVce(rem, remOpts.vceType)}, ${fmtDist(rem, remOpts.smallSample)})`,
+    hasIndependentEffects: femOpts.effect !== remOpts.effect,
+    cemOpts,
+    femOpts,
+    remOpts
+  };
+
+  return { cem, fem, rem, alignedRows, specs };
 }
