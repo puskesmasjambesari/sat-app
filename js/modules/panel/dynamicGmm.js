@@ -1,10 +1,10 @@
 /**
  * js/modules/panel/dynamicGmm.js
  * SAT Module Controller: Dynamic Panel Data Regression (GMM)
+ * Revision v1.1 — Surfaces block-PCA details, time-dummy ref note, W2 singularity
+ *                 & non-positive Diff-in-Hansen warnings, moderated Turning Points.
  *
  * Engine: js-worker (100% Vanilla JS ES6+, zero WebR dependency)
- * Parity: STATA xtabond2 / xtdpd / xtdpdsys / xtdpdgmm, R plm::pgmm / pdynmc,
- *         Python pydynpd, EViews, SAS PROC PANEL
  */
 
 import {
@@ -115,7 +115,7 @@ function makeDefaultRegressorEntry(vMeta) {
 function makeDefaultExcludedEntry(vMeta) {
   return {
     name: vMeta.name,
-    type: "iv", // "iv" | "gmm"
+    type: "iv",
     gmmMinLag: 2,
     gmmMaxLag: "",
     lgmmMinLag: 1,
@@ -125,7 +125,7 @@ function makeDefaultExcludedEntry(vMeta) {
 }
 
 // ============================================================================
-// 3. SPEC NORMALIZER & LABEL FORMATTERS (SHARED BY validate & run)
+// 3. SPEC NORMALIZER & LABEL FORMATTERS
 // ============================================================================
 
 function parseOptionalInt(v, fallback = null) {
@@ -292,10 +292,15 @@ function buildInstrumentSpecFootnote(fitResult, spec) {
   const redParts = [];
   if (spec.collapse) redParts.push("Collapsed");
   if (instSys.pcaInfo && instSys.pcaInfo.pcaApplied) {
+    const pInfo = instSys.pcaInfo;
+    const blkDetail =
+      pInfo.pcaLevelRetained > 0
+        ? `diff:${pInfo.pcaDiffRetained}, level:${pInfo.pcaLevelRetained}`
+        : `diff:${pInfo.pcaDiffRetained}`;
     redParts.push(
-      `PCA (${instSys.pcaInfo.pcaOriginalGmmCols} -> ${instSys.pcaInfo.pcaRetainedCols} components, ${(
-        instSys.pcaInfo.pcaVarianceExplained * 100
-      ).toFixed(1)}% variance)`
+      `Block-PCA (${pInfo.pcaOriginalGmmCols} -> ${pInfo.pcaRetainedCols} [${blkDetail}], ${(
+        pInfo.pcaVarianceExplained * 100
+      ).toFixed(1)}% var)`
     );
   }
   const redTag = redParts.length > 0 ? ` [${redParts.join("; ")}]` : "";
@@ -316,7 +321,7 @@ export default {
     category: "panel",
     engine: "js-worker",
     requiresData: true,
-    version: "1.0.0",
+    version: "1.1.0",
     customPanel: true
   },
 
@@ -435,7 +440,7 @@ export default {
         {
           id: "usePca",
           type: "checkbox",
-          label: "PCA reduction on GMM instruments",
+          label: "PCA reduction on GMM instruments (block zero-preserving)",
           default: false
         },
         {
@@ -735,7 +740,7 @@ export default {
   },
 
   // ==========================================================================
-  // CUSTOM PANEL RENDERER (CHECKBOX-FIRST + SCALE BADGES + XTDPD CONTROLS)
+  // CUSTOM PANEL RENDERER
   // ==========================================================================
 
   renderCustomPanel(mountEl, { config, variables, rerender, clearErrors, toast }) {
@@ -746,7 +751,6 @@ export default {
     const vars = variables || [];
     const varMap = new Map(vars.map((v) => [v.name, v]));
 
-    // Track currently assigned variables so Available Variables shows only unassigned ones
     const usedSet = new Set();
     if (c.entityVar) usedSet.add(c.entityVar);
     if (c.timeVar) usedSet.add(c.timeVar);
@@ -755,7 +759,6 @@ export default {
     (c.excludedInstruments || []).forEach((e) => usedSet.add(e.name));
 
     const availVars = vars.filter((v) => !usedSet.has(v.name));
-    // Clean any selected var that is no longer available
     for (const sel of Array.from(uiState.selectedVars)) {
       if (usedSet.has(sel) || !varMap.has(sel)) uiState.selectedVars.delete(sel);
     }
@@ -842,7 +845,6 @@ export default {
         </div>`
       : "";
 
-    // Regressors list HTML
     const regRowsHtml =
       (c.regressors || []).length === 0
         ? `<div style="font-size:11px;color:#94a3b8;font-style:italic;padding:3px 2px;">Select regressor(s) above and click + Add (optional for pure AR(p))</div>`
@@ -925,7 +927,6 @@ export default {
             })
             .join("");
 
-    // Excluded Instruments HTML
     const exclRowsHtml =
       (c.excludedInstruments || []).length === 0
         ? `<div style="font-size:11px;color:#94a3b8;font-style:italic;padding:2px;">None (optional external instruments)</div>`
@@ -954,7 +955,6 @@ export default {
             })
             .join("");
 
-    // Nonlinear (Interactions & Polynomials) Builder HTML
     const regNames = (c.regressors || []).map((r) => r.name);
     const contRegNames = (c.regressors || []).filter((r) => !r.isFactor).map((r) => r.name);
     const totalNonlinear = (c.interactions || []).length + (c.polynomials || []).length;
@@ -1088,7 +1088,6 @@ export default {
       </div>
     `;
 
-    // Restore Available Variables scroll position
     const listEl = mountEl.querySelector("#dgmm-avail-list");
     if (listEl) {
       listEl.scrollTop = uiState.listScrollTop;
@@ -1097,7 +1096,6 @@ export default {
       });
     }
 
-    // Bind Checkbox selection
     mountEl.querySelectorAll(".dgmm-var-chk").forEach((chk) => {
       chk.addEventListener("change", () => {
         if (chk.checked) uiState.selectedVars.add(chk.value);
@@ -1114,7 +1112,6 @@ export default {
       });
     }
 
-    // Single slot Add / Remove
     mountEl.querySelectorAll(".dgmm-add-single").forEach((btn) => {
       btn.addEventListener("click", () => {
         if (selList.length !== 1) return;
@@ -1140,7 +1137,6 @@ export default {
       });
     });
 
-    // Dependent Y Lag & xtdpd controls
     const bindInput = (selector, handler, triggerRerender = false) => {
       const el = mountEl.querySelector(selector);
       if (el) {
@@ -1174,7 +1170,6 @@ export default {
       c.yLgmmMaxLag = Math.max(0, parseOptionalInt(el.value, 1));
     });
 
-    // Add / Remove / Edit Regressors
     const addRegsBtn = mountEl.querySelector("#dgmm-add-regs");
     if (addRegsBtn) {
       addRegsBtn.addEventListener("click", () => {
@@ -1276,7 +1271,6 @@ export default {
       });
     });
 
-    // Excluded Instruments bindings
     const addExclBtn = mountEl.querySelector("#dgmm-add-excl");
     if (addExclBtn) {
       addExclBtn.addEventListener("click", () => {
@@ -1329,7 +1323,6 @@ export default {
       });
     });
 
-    // Interactions & Polynomials bindings
     const nlToggle = mountEl.querySelector("#dgmm-toggle-nl");
     if (nlToggle) {
       nlToggle.addEventListener("click", () => {
@@ -1473,10 +1466,7 @@ export default {
       warnings.push("Anderson-Hsiao IV uses single-stage IV estimation; Two-Step/Iterated setting will be ignored.");
     }
 
-    if (
-      spec.method === DYNAMIC_GMM_METHODS.DIFFERENCE &&
-      spec.includeConstant
-    ) {
+    if (spec.method === DYNAMIC_GMM_METHODS.DIFFERENCE && spec.includeConstant) {
       warnings.push("Constant (_cons) is eliminated under Difference GMM transformation.");
     }
 
@@ -1506,7 +1496,6 @@ export default {
     const { summary, params, wald } = fit;
     const specFootnote = buildInstrumentSpecFootnote(fit, spec);
 
-    // Notices for dropped regressors / convergence / proliferation
     if (fit.droppedTerms.length > 0) {
       blocks.push({
         id: "notice_dropped_terms",
@@ -1527,6 +1516,16 @@ export default {
       });
     }
 
+    if (summary.w2Singular) {
+      blocks.push({
+        id: "notice_w2_singular",
+        type: "notice",
+        level: "warning",
+        message:
+          "Two-step estimated covariance matrix of moments (W2) is singular; generalized inverse was used and Difference-in-Hansen statistics may be negative."
+      });
+    }
+
     if (summary.nInstrumentsRank > summary.nGroups) {
       blocks.push({
         id: "notice_proliferation",
@@ -1536,8 +1535,18 @@ export default {
       });
     }
 
+    if (fit.spec.usePca && summary.overidDf === 0) {
+      blocks.push({
+        id: "notice_pca_exact",
+        type: "notice",
+        level: "warning",
+        message:
+          "PCA reduction yielded an exactly identified model (overid df = 0). Increase PCA components/variance threshold or disable PCA to preserve overidentifying restrictions."
+      });
+    }
+
     // ------------------------------------------------------------------------
-    // BLOCK 1: MODEL & INSTRUMENT SUMMARY (ALWAYS SHOWN)
+    // BLOCK 1: MODEL & INSTRUMENT SUMMARY
     // ------------------------------------------------------------------------
     const summaryRows = [
       { metric: "Estimator", value: formatMethodName(fit.spec.method) },
@@ -1593,7 +1602,7 @@ export default {
     });
 
     // ------------------------------------------------------------------------
-    // BLOCK 2: PARAMETER ESTIMATES (ALWAYS SHOWN)
+    // BLOCK 2: PARAMETER ESTIMATES
     // ------------------------------------------------------------------------
     const statColLabel = fit.spec.small && summary.dfDenom ? `t(${summary.dfDenom})` : "z";
     const ciLbl = `${spec.ciLevel}%`;
@@ -1627,6 +1636,11 @@ export default {
         fit.spec.small
       )}.`
     ];
+    if (summary.timeDummyRefLabel) {
+      paramFootnotes.push(
+        `Time dummies reference period (omitted base): ${summary.timeDummyRefLabel}.`
+      );
+    }
     if (wald.lagY) {
       paramFootnotes.push(
         `Joint Wald test on lagged dependent variable(s): ${
@@ -1684,7 +1698,7 @@ export default {
     });
 
     // ------------------------------------------------------------------------
-    // BLOCK 3: CORE GMM DIAGNOSTICS (AR(1..k), SARGAN, HANSEN J, MMSC)
+    // BLOCK 3: CORE GMM DIAGNOSTICS
     // ------------------------------------------------------------------------
     if (opt.showCoreDiagnostics !== false) {
       report("Running Arellano-Bond AR(k), Sargan, Hansen J & MMSC tests...");
@@ -1712,7 +1726,7 @@ export default {
         statistic: overid.sargan.applicable ? overid.sargan.statistic : null,
         df: overid.df,
         p: overid.sargan.applicable ? overid.sargan.pValue : null,
-        details: "Homoskedastic 1-step weighting (not robust, unaffected by instrument count)"
+        details: "Homoskedastic 1-step transformed weighting (xtabond2 parity)"
       });
 
       diagRows.push({
@@ -1756,7 +1770,7 @@ export default {
     }
 
     // ------------------------------------------------------------------------
-    // BLOCK 4: DIFFERENCE-IN-HANSEN (C-STATISTIC) EXOGENEITY TESTS
+    // BLOCK 4: DIFFERENCE-IN-HANSEN (C-STATISTIC)
     // ------------------------------------------------------------------------
     if (opt.showDiffInHansen) {
       report("Computing Difference-in-Hansen (C-statistic) subset tests...");
@@ -1769,6 +1783,15 @@ export default {
           message: dih.reason
         });
       } else {
+        const dihFootnotes = [
+          "Note. C-statistic equals J(full) - J(excluding subset) evaluated using the equilibrated submatrix of the full-model optimal weighting matrix (Roodman, 2009)."
+        ];
+        if (dih.hasNegativeC) {
+          dihFootnotes.push(
+            "One or more Difference-in-Hansen statistics are negative because W2 is singular (p-value omitted)."
+          );
+        }
+
         blocks.push({
           id: "tbl_diff_in_hansen",
           type: "table",
@@ -1784,24 +1807,26 @@ export default {
             { key: "pDiff", label: "p (Diff)", align: "right", format: "pvalue", decimals: 3 }
           ],
           rows: dih.tests.map((t) => ({
-            subset: t.available ? t.label : `${t.label} (${t.note})`,
+            subset: !t.available
+              ? `${t.label} (${t.note})`
+              : t.nonPositive
+                ? `${t.label} (${t.note})`
+                : t.label,
             cols: t.nColsTested,
             jExcl: t.available ? t.jExcl : null,
             dfExcl: t.available ? t.dfExcl : null,
-            pExcl: t.available ? t.exclP : null,
+            pExcl: t.available && Number.isFinite(t.exclP) ? t.exclP : null,
             cStat: t.available ? t.cStat : null,
             dfDiff: t.available ? t.dfDiff : null,
-            pDiff: t.available ? t.cP : null
+            pDiff: t.available && !t.nonPositive && Number.isFinite(t.cP) ? t.cP : null
           })),
-          footnotes: [
-            "Note. C-statistic equals J(full) - J(excluding subset) evaluated using the submatrix of the full-model optimal weighting matrix (Roodman, 2009)."
-          ]
+          footnotes: dihFootnotes
         });
       }
     }
 
     // ------------------------------------------------------------------------
-    // BLOCK 5: DYNAMIC STABILITY (COMPANION EIGENVALUES)
+    // BLOCK 5: DYNAMIC STABILITY
     // ------------------------------------------------------------------------
     if (opt.showStability) {
       const stab = computeDynamicStability(fit);
@@ -1828,7 +1853,7 @@ export default {
     }
 
     // ------------------------------------------------------------------------
-    // BLOCK 6: LONG-RUN MULTIPLIERS & SPEED OF ADJUSTMENT (DELTA METHOD)
+    // BLOCK 6: LONG-RUN MULTIPLIERS & SPEED OF ADJUSTMENT
     // ------------------------------------------------------------------------
     let longRunRes = null;
     if (opt.showLongRun || opt.plotSrLrForest) {
@@ -1935,13 +1960,12 @@ export default {
     }
 
     if (opt.showMarginalEffects && marginalRes) {
-      // 7A. Horizon-h & Cumulative Marginal Effects
       if (marginalRes.horizonPaths.length > 0) {
         const hRows = [];
         for (const path of marginalRes.horizonPaths) {
           for (const st of path.steps) {
             hRows.push({
-              variable: path.varName,
+              variable: path.hasNonlinear ? `${path.varName} (AME)` : path.varName,
               h: st.horizon,
               imp: st.impulse.estimate,
               impSe: st.impulse.se,
@@ -1970,12 +1994,13 @@ export default {
           ],
           rows: hRows,
           footnotes: [
-            "Note. Period effect equals ∂y_{i,t+h}/∂x_{i,t} for a 1-unit shock at h = 0; Cumulative effect equals Σ_{k=0}^h ∂y_{i,t+k}/∂x_{i,t}."
+            marginalRes.anyNonlinearInPath
+              ? "Note. Period effect equals ∂y_{i,t+h}/∂x_{i,t} for a 1-unit shock at h = 0; Cumulative effect equals Σ_{k=0}^h ∂y_{i,t+k}/∂x_{i,t}. Variables tagged (AME) include polynomial/interaction derivatives evaluated at sample averages."
+              : "Note. Period effect equals ∂y_{i,t+h}/∂x_{i,t} for a 1-unit shock at h = 0; Cumulative effect equals Σ_{k=0}^h ∂y_{i,t+k}/∂x_{i,t}."
           ]
         });
       }
 
-      // 7B. Conditional Marginal Effects (Interactions & Polynomials)
       if (marginalRes.conditionalEffects.length > 0) {
         blocks.push({
           id: "tbl_gmm_me_conditional",
@@ -2002,12 +2027,11 @@ export default {
             lrP: ce.longRun.pValue
           })),
           footnotes: [
-            "Note. SR = Short-Run conditional marginal effect; LR = Long-Run equilibrium marginal effect (Delta Method)."
+            "Note. SR = Short-Run conditional marginal effect; LR = Long-Run equilibrium marginal effect (Delta Method). Non-probed covariates/moderators are held at estimation sample means."
           ]
         });
       }
 
-      // 7C. Quadratic Turning Points
       if (marginalRes.turningPoints.length > 0) {
         blocks.push({
           id: "tbl_gmm_turning_points",
@@ -2016,6 +2040,7 @@ export default {
           columns: [
             { key: "varName", label: "Variable", align: "left", format: "text" },
             { key: "shape", label: "Curvature", align: "left", format: "text" },
+            { key: "cond", label: "Condition", align: "left", format: "text" },
             { key: "est", label: "Turning Point (X*)", align: "right", format: "number", decimals: 4 },
             { key: "se", label: "SE", align: "right", format: "number", decimals: 4 },
             { key: "ciLow", label: `${ciLbl} CI Low`, align: "right", format: "number", decimals: 4 },
@@ -2025,6 +2050,7 @@ export default {
           rows: marginalRes.turningPoints.map((tp) => ({
             varName: tp.varName,
             shape: tp.shape,
+            cond: tp.atCondition,
             est: tp.estimate,
             se: tp.se,
             ciLow: tp.ciLow,
@@ -2033,11 +2059,12 @@ export default {
               tp.inSampleRange ? "In-Sample" : "Out-of-Sample"
             })`
           })),
-          footnotes: ["Note. Turning point X* = −β₁ / (2β₂) with Delta-Method standard error."]
+          footnotes: [
+            "Note. Turning point X* = −(β₁ + Σ γ_m M̄_m) / (2β₂) with Delta-Method standard error."
+          ]
         });
       }
 
-      // 7D. Elasticities & Semi-Elasticities at Sample Means
       if (marginalRes.elasticities.length > 0 && marginalRes.canElasticity) {
         blocks.push({
           id: "tbl_gmm_elasticities",
@@ -2056,7 +2083,7 @@ export default {
           rows: marginalRes.elasticities
             .filter((e) => e.available)
             .map((e) => ({
-              varName: e.varName,
+              varName: e.hasNonlinear ? `${e.varName} (AME)` : e.varName,
               srEl: e.srElasticity.estimate,
               srElSe: e.srElasticity.se,
               srElP: e.srElasticity.pValue,
@@ -2069,14 +2096,14 @@ export default {
             `Note. Evaluated at estimation sample means (Mean ${spec.depVar} = ${fmtNumStr(
               marginalRes.yMean,
               4
-            )}). ey/ex = elasticity; ey/dx = semi-elasticity.`
+            )}). Variables tagged (AME) incorporate polynomial/interaction terms into the slope dy/dx. ey/ex = elasticity; ey/dx = semi-elasticity.`
           ]
         });
       }
     }
 
     // ------------------------------------------------------------------------
-    // BLOCK 8: BOND (2002) BENCHMARK (POOLED OLS vs. GMM vs. WITHIN FE)
+    // BLOCK 8: BOND (2002) BENCHMARK
     // ------------------------------------------------------------------------
     let bondRes = null;
     if (opt.showBondBenchmark || opt.plotBondBound) {
@@ -2155,7 +2182,7 @@ export default {
 
       const sRows = [];
       suite.termKeys.forEach((tKey, i) => {
-        if (tKey.startsWith("Time_")) return; // keep comparison table compact
+        if (tKey.startsWith("Time_")) return;
         const row = { term: suite.termLabels[i] };
         for (const m of suite.models) {
           if (!m.ok) {
@@ -2207,7 +2234,7 @@ export default {
     }
 
     // ------------------------------------------------------------------------
-    // BLOCK 10: PESARAN CD & NORMALITY ON GMM LEVEL RESIDUALS + XTSUM
+    // BLOCK 10: PESARAN CD, NORMALITY & XTSUM
     // ------------------------------------------------------------------------
     if (opt.showPesaranCd || opt.showNormality) {
       const extraRows = [];
