@@ -1,9 +1,12 @@
 /**
- * stationarity.js — SAT Stationarity & Unit Root Tests Module (v1.1 — EViews 13 Parity)
+ * stationarity.js — SAT Stationarity & Unit Root Tests Module (v1.2 — EViews 13 Parity)
  * -------------------------------------------------------------------------------------
- * Hierarchical 2-Level Architecture:
- *  - Time Series -> Standard Unit Root | Breakpoint Unit Root | Seasonal Unit Root (HEGY)
- *  - Panel Data  -> Cross-Sectionally Independent (1st Gen) | Cross-Sectionally Dependent (2nd Gen)
+ * Revisions (v1.2):
+ *  - Auto spectral LRV routing: Kernel LRV on DF(0) residuals for ERS P_T (12–14 digit
+ *    EViews parity) and AR GLS-detrended for Ng-Perron.
+ *  - Displays distinct Pesaran (2007) critical values for CIPS and Truncated CIPS*,
+ *    and adds Truncated CADF column to Intermediate 2nd-Gen Cross-Section Results.
+ *  - Displays maxLag metadata in HEGY Seasonal Unit Root footnotes.
  *
  * 100% Vanilla JS ES6+ (runs inside computeWorker.js; zero DOM access in run()).
  */
@@ -59,10 +62,6 @@ import {
   onStationarityDataMutated
 } from "./stationarityPanel.js";
 
-/* ============================================================================
- * FORMATTING HELPERS
- * ========================================================================== */
-
 function numOrNull(v) {
   return typeof v === "number" && Number.isFinite(v) ? v : null;
 }
@@ -112,10 +111,6 @@ function parseVrPeriods(str) {
     .map((s) => parseInt(s.trim(), 10))
     .filter((n) => Number.isFinite(n) && n >= 2);
 }
-
-/* ============================================================================
- * SHARED APA OUTPUT BLOCK BUILDERS (PURE COMPUTATION — ZERO NARRATIVE)
- * ========================================================================== */
 
 function buildAuxEquationTable(id, title, fit, extraNotes = []) {
   if (!fit?.ok) return null;
@@ -482,12 +477,27 @@ function buildPanelGen2Blocks(panel, panelLabel, c, prefixId) {
           { key: "nCross", label: "N", align: "right", format: "integer" }
         ],
         rows: [
-          { metric: "CIPS (Mean CADF t-stat)", stat: numOrNull(cipsRes.cips), cv1: numOrNull(cipsRes.cv1), cv5: numOrNull(cipsRes.cv5), cv10: numOrNull(cipsRes.cv10), nCross: cipsRes.nCross },
-          { metric: `Truncated CIPS* [-${cipsRes.truncationBounds.k1}, ${cipsRes.truncationBounds.k2}]`, stat: numOrNull(cipsRes.cipsTruncated), cv1: numOrNull(cipsRes.cv1), cv5: numOrNull(cipsRes.cv5), cv10: numOrNull(cipsRes.cv10), nCross: cipsRes.nCross }
+          {
+            metric: "CIPS (Mean CADF t-stat)",
+            stat: numOrNull(cipsRes.cips),
+            cv1: numOrNull(cipsRes.cv1),
+            cv5: numOrNull(cipsRes.cv5),
+            cv10: numOrNull(cipsRes.cv10),
+            nCross: cipsRes.nCross
+          },
+          {
+            metric: `Truncated CIPS* [-${cipsRes.truncationBounds.k1}, ${cipsRes.truncationBounds.k2}]`,
+            stat: numOrNull(cipsRes.cipsTruncated),
+            cv1: numOrNull(cipsRes.truncCv1),
+            cv5: numOrNull(cipsRes.truncCv5),
+            cv10: numOrNull(cipsRes.truncCv10),
+            nCross: cipsRes.nCross
+          }
         ],
         footnotes: [
           `Note. H0: Homogeneous non-stationary (unit root under cross-sectional dependence). Deterministic: ${detLabelFromOption(cipsRes.deterministic)}; ` +
-          `Avg. effective T = ${cipsRes.avgT.toFixed(1)}; total obs = ${cipsRes.totalObs}. Critical values bilinearly interpolated from Pesaran (2007, Tables IIa–IIc).`
+          `Balanced diff T = ${cipsRes.avgTBal.toFixed(1)} (avg. post-lag T = ${cipsRes.avgT.toFixed(1)}); total obs = ${cipsRes.totalObs}. ` +
+          "Critical values bilinearly interpolated from Pesaran (2007, Tables IIa–IIc); two-sided truncation follows Pesaran (2007, p. 280)."
         ]
       });
     } else {
@@ -630,8 +640,9 @@ function buildPanelGen2Blocks(panel, panelLabel, c, prefixId) {
     const cols = [{ key: "entity", label: "Cross-Section", align: "left", format: "text" }];
     if (cipsRes?.ok) {
       cols.push(
+        { key: "cadfLag", label: "CADF Lag", align: "right", format: "integer" },
         { key: "cadf", label: "CADF t-Stat", align: "right", format: "number", decimals: 3 },
-        { key: "cadfLag", label: "CADF Lag", align: "right", format: "integer" }
+        { key: "cadfTrunc", label: "Trunc. CADF", align: "right", format: "number", decimals: 3 }
       );
     }
     if (panicRes?.ok) {
@@ -651,8 +662,9 @@ function buildPanelGen2Blocks(panel, panelLabel, c, prefixId) {
         const pn = panicMap.get(r.entity);
         const row = { entity: r.entity, obs: r.obs };
         if (cipsRes?.ok) {
-          row.cadf = numOrNull(r.cadfStat);
           row.cadfLag = Number.isFinite(r.lag) ? r.lag : null;
+          row.cadf = numOrNull(r.cadfStat);
+          row.cadfTrunc = numOrNull(r.cadfTruncated);
         }
         if (panicRes?.ok) {
           row.panicT = numOrNull(pn?.tStat);
@@ -660,7 +672,7 @@ function buildPanelGen2Blocks(panel, panelLabel, c, prefixId) {
         }
         return row;
       }),
-      footnotes: ["Note. Individual CADF and PANIC idiosyncratic unit root statistics per cross-section."]
+      footnotes: ["Note. Individual CADF, two-sided truncated CADF* (Pesaran 2007), and PANIC idiosyncratic unit root statistics per cross-section."]
     });
   }
 
@@ -684,10 +696,6 @@ function buildPanelGen2Blocks(panel, panelLabel, c, prefixId) {
   return blocks;
 }
 
-/* ============================================================================
- * SAT MODULE EXPORT
- * ========================================================================== */
-
 export default {
   meta: {
     id: "stationarity",
@@ -695,7 +703,7 @@ export default {
     category: "timeseries",
     engine: "js-worker",
     requiresData: true,
-    version: "1.1.0",
+    version: "1.2.0",
     customPanel: true
   },
 
@@ -758,15 +766,16 @@ export default {
     const bwMethod = c.bandwidthMethod || "newey-west";
     const fixedBw = Number(c.fixedBandwidth) || 2;
     const prewhiten = Boolean(c.prewhiten);
-    const spectralArMethod = c.spectralArMethod || "ar-gls";
+
+    // Resolve "auto" spectral method: Kernel LRV for ERS P_T (EViews default), AR-GLS for Ng-Perron
+    const rawSp = c.spectralArMethod || "auto";
+    const ersSpectral = rawSp === "auto" ? "kernel" : rawSp;
+    const npSpectral = rawSp === "auto" ? "ar-gls" : rawSp;
 
     const blocks = [];
     let totalUsed = 0;
     let totalExcluded = 0;
 
-    /* ========================================================================
-     * BRANCH 1: TIME SERIES (STANDARD | BREAKPOINT | SEASONAL HEGY)
-     * ====================================================================== */
     if (mode === "timeseries") {
       const varNames = c.tsVars || [];
       const tsSub = c.tsSubMode || "standard";
@@ -808,9 +817,6 @@ export default {
         }
       }
 
-      /* ----------------------------------------------------------------------
-       * SUB-MODE 1A: STANDARD UNIT ROOT
-       * -------------------------------------------------------------------- */
       if (tsSub === "standard") {
         if (c.showDescriptives) {
           blocks.push({
@@ -924,21 +930,25 @@ export default {
 
           if (c.runErsPt) {
             const pt = runErsPointOptimalTest(s.values, {
-              deterministic: det, spectralMethod: spectralArMethod, lagSelection: lagSel, maxLag, fixedLag,
+              deterministic: det, spectralMethod: ersSpectral, lagSelection: lagSel, maxLag, fixedLag,
               kernel, bandwidthMethod: bwMethod, fixedBandwidth: fixedBw, prewhiten
             });
             if (pt.ok) {
               summaryRows.push({
                 series: s.name, test: "ERS Point-Optimal (P_T)", nullHyp: "Unit root",
                 stat: numOrNull(pt.stat), cv1: numOrNull(pt.cv1), cv5: numOrNull(pt.cv5), cv10: numOrNull(pt.cv10),
-                p: null, spec: spectralArMethod === "kernel" ? `Kernel BW ${pt.bandwidth.toFixed(1)}` : `AR-GLS lag ${pt.selectedLag}`, nEff: pt.nEff
+                p: null,
+                spec: ersSpectral === "kernel"
+                  ? `BW ${pt.bandwidth.toFixed(1)} (${kernel}, HAC=${pt.omega2.toFixed(2)})`
+                  : `AR-GLS lag ${pt.selectedLag}`,
+                nEff: pt.nEff
               });
             }
           }
 
           if (c.runNgPerron) {
             const np = runNgPerronTest(s.values, {
-              deterministic: det, spectralMethod: spectralArMethod, lagSelection: lagSel, maxLag, fixedLag,
+              deterministic: det, spectralMethod: npSpectral, lagSelection: lagSel, maxLag, fixedLag,
               kernel, bandwidthMethod: bwMethod, fixedBandwidth: fixedBw, prewhiten
             });
             if (np.ok) {
@@ -1047,7 +1057,6 @@ export default {
           });
         }
 
-        // All-Levels Matrix uses `s.baseForDiff` (consistent with ln & seasonal diff!)
         if (c.runAllLevels) {
           const matrixRows = [];
           for (const s of seriesList) {
@@ -1111,9 +1120,6 @@ export default {
         };
       }
 
-      /* ----------------------------------------------------------------------
-       * SUB-MODE 1B: BREAKPOINT UNIT ROOT (EVIEWS 13 IO & AO)
-       * -------------------------------------------------------------------- */
       if (tsSub === "breakpoint") {
         const bpSummaryRows = [];
         const auxBlocks = [];
@@ -1210,9 +1216,7 @@ export default {
         };
       }
 
-      /* ----------------------------------------------------------------------
-       * SUB-MODE 1C: SEASONAL UNIT ROOT (HEGY)
-       * -------------------------------------------------------------------- */
+      // Seasonal Unit Root (HEGY)
       const auxBlocks = [];
       const corrBlocks = [];
       const plotBlocks = [];
@@ -1245,7 +1249,10 @@ export default {
             rows: hegy.statistics.map((st) => ({
               name: st.name, stat: numOrNull(st.stat), cv1: numOrNull(st.cv1), cv5: numOrNull(st.cv5), cv10: numOrNull(st.cv10)
             })),
-            footnotes: [`Note. H0: Unit root at specified frequency. Deterministic: ${hegy.deterministic}; augmented lag = ${hegy.selectedLag}; effective n = ${hegy.nEff}.`]
+            footnotes: [
+              `Note. H0: Unit root at specified frequency. Deterministic: ${hegy.deterministic}; ` +
+              `augmented lag = ${hegy.selectedLag} (maxlag = ${hegy.maxLag}, ${lagSel.toUpperCase()}); effective n = ${hegy.nEff}.`
+            ]
           });
 
           if (c.showAuxEquations) {
@@ -1298,9 +1305,7 @@ export default {
       };
     }
 
-    /* ========================================================================
-     * BRANCH 2: PANEL DATA (INDEPENDENT 1ST-GEN | DEPENDENT 2ND-GEN)
-     * ====================================================================== */
+    // Branch 2: Panel Data
     const panelVars = c.panelVars || [];
     const pSub = c.panelSubMode === "dependent" ? "dependent" : "independent";
 
