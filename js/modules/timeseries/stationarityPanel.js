@@ -1,15 +1,12 @@
 /**
  * stationarityPanel.js — EViews 13 Hierarchical Custom Panel UI for SAT Stationarity
  * ----------------------------------------------------------------------------------
- * Level 1 (Data Structure):
- *   - Time Series
- *   - Panel Data
- * Level 2 (Test Category):
- *   - Time Series -> Standard Unit Root | Breakpoint Unit Root | Seasonal Unit Root (HEGY)
- *   - Panel Data  -> Cross-Sectionally Independent (1st Gen) | Cross-Sectionally Dependent (2nd Gen)
+ * Revisions (v1.2):
+ *  - Added signed EViews 13 Breakpoint selections (min/max intercept-t, min/max trend-t)
+ *    dynamically filtered by Trend & Break specification.
+ *  - Set `spectralArMethod` default to "auto" (Kernel LRV on DF(0) residuals for ERS P_T,
+ *    AR GLS-detrended for Ng-Perron — exact EViews 13 parity out of the box).
  *
- * Strictly hides irrelevant options per sub-mode while preserving all state inside
- * `config.custom` (100% compatible with SAT Edit Analysis, Reset, and computeWorker.js).
  * Zero DOM access at top-level (Web Worker import-safe).
  */
 
@@ -24,10 +21,6 @@ const uiState = {
     output: false
   }
 };
-
-/* ============================================================================
- * BADGE & HTML HELPERS (SAT v2.5 STANDARD)
- * ========================================================================== */
 
 function getMeasureBadgeSpec(v) {
   if (v.measure === "scale") {
@@ -50,27 +43,20 @@ function esc(str) {
     .replace(/"/g, "&quot;");
 }
 
-/* ============================================================================
- * DEFAULT CUSTOM CONFIGURATION (STRICT EVIEWS 13 & USER-CONFIRMED DEFAULTS)
- * ========================================================================== */
-
 export function getDefaultStationarityConfig() {
   return {
-    // Level 1 & Level 2 Mode Selectors
-    mode: "timeseries",          // "timeseries" | "panel"
-    tsSubMode: "standard",       // "standard" | "breakpoint" | "seasonal"
-    panelSubMode: "independent", // "independent" | "dependent"
+    mode: "timeseries",
+    tsSubMode: "standard",
+    panelSubMode: "independent",
 
-    // Variable Slots
     tsVars: [],
     tsTimeVar: null,
     panelEntityVar: null,
     panelTimeVar: null,
     panelVars: [],
 
-    // Common Transformation & Specification
-    testIn: "level",             // "level" | "diff1" | "diff2"
-    deterministic: "constant",   // "constant" | "trend" | "none"
+    testIn: "level",
+    deterministic: "constant",
     logTransform: false,
     seasonalDiff: false,
     seasonalPeriod: 4,
@@ -90,19 +76,19 @@ export function getDefaultStationarityConfig() {
     runGroupSummary: false,
 
     // Time Series -> Breakpoint Unit Root (EViews 13 defaults)
-    breakType: "io",             // "io" | "ao"
-    trendSpec: "constant",       // "constant" (Intercept only) | "trend" (Trend & Intercept)
-    breakSpec: "intercept",      // "intercept" | "trend" | "both"
-    breakSelection: "min-t",     // "min-t" | "max-abs-break-t" | "max-f"
-    breakTrim: 0.05,             // EViews default 0.05 (0.15 for classical Zivot-Andrews)
+    breakType: "io",
+    trendSpec: "constant",
+    breakSpec: "intercept",
+    breakSelection: "min-t",
+    breakTrim: 0.05,
 
     // Time Series -> Seasonal Unit Root (HEGY)
-    hegyPeriod: "4",             // "4" | "12"
+    hegyPeriod: "4",
     hegyDet: "constant+seasonal",
 
-    // Panel -> 1st-Gen Cross-Sectionally Independent (Defaults: CSD + LLC + IPS + ADF-F + PP-F)
+    // Panel -> 1st-Gen Cross-Sectionally Independent
     runPanelCsd: true,
-    csdBasis: "adf-residuals",   // "adf-residuals" | "series"
+    csdBasis: "adf-residuals",
     runPanelLlc: true,
     runPanelIps: true,
     runPanelAdfFisher: true,
@@ -112,26 +98,26 @@ export function getDefaultStationarityConfig() {
     runPanelHadri: false,
     panelDemean: false,
 
-    // Panel -> 2nd-Gen Cross-Sectionally Dependent (Defaults: CSD + Pesaran CIPS; PANIC optional)
+    // Panel -> 2nd-Gen Cross-Sectionally Dependent (Defaults: CSD + Pesaran CIPS)
     runPanelCips: true,
     runPanelPanic: false,
-    cipsLagSelection: "sic",     // "sic" | "aic" | "hqic" | "fixed"
+    cipsLagSelection: "sic",
     cipsCustomMaxLag: false,
     cipsMaxLagValue: 2,
     cipsFixedLagValue: 1,
 
     // Bai & Ng PANIC Settings (EViews 13 Dialog Parity)
-    panicAdfLagSel: "aic",       // "aic" | "sic" | "hqic" | "fixed"
+    panicAdfLagSel: "aic",
     panicAdfMaxLag: 2,
-    panicFactorMethod: "bai-ng", // "bai-ng" | "ahn-horenstein" | "fixed"
+    panicFactorMethod: "bai-ng",
     panicFactorCriterion: "average",
-    panicMaxFactorsMode: "schwert", // "schwert" | "fixed"
+    panicMaxFactorsMode: "schwert",
     panicMaxFactorsFixed: 4,
     panicTimeDemean: false,
     panicCrossDemean: false,
     panicTimeStandardize: false,
     panicCrossStandardize: false,
-    panicMqType: "mqc",          // "mqc" | "mqf"
+    panicMqType: "mqc",
     panicMqLagSel: "aic",
     panicMqMaxLag: 2,
     panicRunMc: false,
@@ -140,18 +126,18 @@ export function getDefaultStationarityConfig() {
     panicMcSeed: 12345,
 
     // Shared Lag Length & Spectral LRV Settings
-    lagSelection: "sic",         // "sic" | "aic" | "hqic" | "maic" | "msic" | "mhqic" | "tstat" | "fixed"
+    lagSelection: "sic",
     customMaxLag: false,
     maxLagValue: 4,
     fixedLagValue: 0,
-    lagSampleMode: "common",     // "common" (EViews/statsmodels default) | "available"
-    kernel: "bartlett",          // "bartlett" | "parzen" | "qs"
-    bandwidthMethod: "newey-west", // "newey-west" | "newey-west-fixed" | "andrews" | "fixed"
+    lagSampleMode: "common",
+    kernel: "bartlett",
+    bandwidthMethod: "newey-west",
     fixedBandwidth: 2,
     prewhiten: false,
-    spectralArMethod: "ar-gls",  // "ar-gls" | "kernel"
+    spectralArMethod: "auto", // "auto" (Kernel for ERS P_T, AR-GLS for Ng-Perron) | "kernel" | "ar-gls"
 
-    // Diagnostics, Detail Tables & SVG Plots (all unchecked by default)
+    // Diagnostics, Detail Tables & SVG Plots
     showDescriptives: false,
     showAuxEquations: false,
     showResidualDiag: false,
@@ -197,10 +183,6 @@ export function onStationarityDataMutated(config, variables) {
     if (!varMap.has(s)) uiState.selectedVars.delete(s);
   }
 }
-
-/* ============================================================================
- * MICRO-COMPONENT RENDERERS
- * ========================================================================== */
 
 function renderSection(secKey, title, bodyHtml) {
   const isOpen = uiState.openSections[secKey] !== false;
@@ -248,9 +230,30 @@ function renderNumber(key, label, value, { min = "", max = "", step = "1", inden
     </div>`;
 }
 
-/* ============================================================================
- * CONTEXTUAL OPTION BUILDERS PER EVIEWS 13 SUB-MODE
- * ========================================================================== */
+function getBreakpointSelectionChoices(trendSpec, breakSpec) {
+  const effBreak = trendSpec === "constant" ? "intercept" : breakSpec;
+  const hasIncpt = effBreak === "intercept" || effBreak === "both";
+  const hasTrend = trendSpec === "trend" && (effBreak === "trend" || effBreak === "both");
+
+  const choices = [{ value: "min-t", label: "Minimize Dickey-Fuller t-statistic" }];
+  if (hasIncpt) {
+    choices.push(
+      { value: "min-intercept-t", label: "Minimize intercept break t-statistic" },
+      { value: "max-intercept-t", label: "Maximize intercept break t-statistic" }
+    );
+  }
+  if (hasTrend) {
+    choices.push(
+      { value: "min-trend-t", label: "Minimize trend break t-statistic" },
+      { value: "max-trend-t", label: "Maximize trend break t-statistic" }
+    );
+  }
+  choices.push(
+    { value: "max-abs-break-t", label: "Maximize |Break t-statistic|" },
+    { value: "max-f", label: "Maximize Break F-statistic" }
+  );
+  return choices;
+}
 
 function buildContextualOptionsHtml(c) {
   const sections = [];
@@ -258,9 +261,6 @@ function buildContextualOptionsHtml(c) {
   const tsSub = c.tsSubMode || "standard";
   const pSub = c.panelSubMode || "independent";
 
-  // --------------------------------------------------------------------------
-  // A. TIME SERIES -> STANDARD UNIT ROOT
-  // --------------------------------------------------------------------------
   if (!isPanel && tsSub === "standard") {
     sections.push(renderSection("spec", "1. Series & Equation Specification", [
       renderSelect("testIn", "Test for unit root in", c.testIn, [
@@ -327,7 +327,7 @@ function buildContextualOptionsHtml(c) {
           ])
         : "",
       `<div style="border-top:1px solid #e2e8f0;margin:2px 0;"></div>`,
-      renderSelect("kernel", "Spectral kernel (PP / KPSS / Group)", c.kernel, [
+      renderSelect("kernel", "Spectral kernel (PP / KPSS / ERS P_T)", c.kernel, [
         { value: "bartlett", label: "Bartlett (Newey-West)" },
         { value: "parzen", label: "Parzen" },
         { value: "qs", label: "Quadratic Spectral (QS)" }
@@ -344,8 +344,9 @@ function buildContextualOptionsHtml(c) {
       renderCheckbox("prewhiten", "AR(1) Prewhitening (Andrews-Monahan)", c.prewhiten),
       (c.runErsPt || c.runNgPerron)
         ? renderSelect("spectralArMethod", "ERS / Ng-Perron spectral LRV", c.spectralArMethod, [
-            { value: "ar-gls", label: "AR GLS-detrended (EViews default)" },
-            { value: "kernel", label: "Non-parametric Kernel LRV" }
+            { value: "auto", label: "Auto (EViews: Kernel ERS P_T, AR-GLS NP)" },
+            { value: "kernel", label: "Kernel LRV on DF(0) residuals" },
+            { value: "ar-gls", label: "AR GLS-detrended spectral" }
           ])
         : ""
     ].join("")));
@@ -365,9 +366,6 @@ function buildContextualOptionsHtml(c) {
     ].join("")));
   }
 
-  // --------------------------------------------------------------------------
-  // B. TIME SERIES -> BREAKPOINT UNIT ROOT (EVIEWS 13 PARITY)
-  // --------------------------------------------------------------------------
   else if (!isPanel && tsSub === "breakpoint") {
     const breakChoices = c.trendSpec === "trend"
       ? [
@@ -376,6 +374,9 @@ function buildContextualOptionsHtml(c) {
           { value: "both", label: "Trend and Intercept (Model C)" }
         ]
       : [{ value: "intercept", label: "Intercept only (Vogelsang 1993)" }];
+
+    const selChoices = getBreakpointSelectionChoices(c.trendSpec, c.breakSpec);
+    const activeSel = selChoices.some((x) => x.value === c.breakSelection) ? c.breakSelection : "min-t";
 
     sections.push(renderSection("spec", "1. Breakpoint Specification (EViews 13)", [
       renderSelect("testIn", "Test for unit root in", c.testIn, [
@@ -391,12 +392,8 @@ function buildContextualOptionsHtml(c) {
         { value: "constant", label: "Intercept only (No Trend)" },
         { value: "trend", label: "Trend and Intercept" }
       ], true),
-      renderSelect("breakSpec", "Break specification", c.trendSpec === "constant" ? "intercept" : c.breakSpec, breakChoices),
-      renderSelect("breakSelection", "Break date selection", c.breakSelection, [
-        { value: "min-t", label: "Minimize Dickey-Fuller t-statistic" },
-        { value: "max-abs-break-t", label: "Maximize |Break t-statistic|" },
-        { value: "max-f", label: "Maximize Break F-statistic" }
-      ]),
+      renderSelect("breakSpec", "Break specification", c.trendSpec === "constant" ? "intercept" : c.breakSpec, breakChoices, true),
+      renderSelect("breakSelection", "Break date selection", activeSel, selChoices),
       renderNumber("breakTrim", "Trimming fraction", c.breakTrim, { min: 0.03, max: 0.25, step: "0.01" }),
       renderCheckbox("logTransform", "Natural log transformation (ln)", c.logTransform)
     ].join("")));
@@ -424,14 +421,11 @@ function buildContextualOptionsHtml(c) {
     ].join("")));
   }
 
-  // --------------------------------------------------------------------------
-  // C. TIME SERIES -> SEASONAL UNIT ROOT (HEGY)
-  // --------------------------------------------------------------------------
   else if (!isPanel && tsSub === "seasonal") {
     sections.push(renderSection("spec", "1. HEGY Seasonal Specification", [
       renderSelect("hegyPeriod", "Seasonal frequency", c.hegyPeriod, [
         { value: "4", label: "Quarterly (s = 4 — HEGY 1990)" },
-        { value: "12", label: "Monthly (s = 12 — Beaulieu-Miron 1993)" }
+        { value: "12", label: "Monthly (s = 12 — Traditional HEGY)" }
       ]),
       renderSelect("hegyDet", "Deterministic terms", c.hegyDet, [
         { value: "constant+seasonal", label: "Constant + Seasonal dummies" },
@@ -446,14 +440,14 @@ function buildContextualOptionsHtml(c) {
     sections.push(renderSection("lagLrv", "2. Augmented Lag Selection", [
       renderSelect("lagSelection", "Lag selection criterion", ["sic", "aic", "fixed"].includes(c.lagSelection) ? c.lagSelection : "sic", [
         { value: "sic", label: "Schwarz info criterion (SIC)" },
-        { value: "aic", label: "Akaike info criterion (AIC)" },
+        { value: "aic", label: "Akaike info criterion (AIC — EViews default)" },
         { value: "fixed", label: "User specified (Fixed lag)" }
       ], true),
       c.lagSelection === "fixed"
-        ? renderNumber("fixedLagValue", "Fixed lag length", c.fixedLagValue, { min: 0, max: 12, indent: true })
-        : renderCheckbox("customMaxLag", "Override automatic max lag", c.customMaxLag, true),
+        ? renderNumber("fixedLagValue", "Fixed lag length", c.fixedLagValue, { min: 0, max: 24, indent: true })
+        : renderCheckbox("customMaxLag", "Override automatic max lag (default = s)", c.customMaxLag, true),
       c.lagSelection !== "fixed" && c.customMaxLag
-        ? renderNumber("maxLagValue", "Maximum lag length", c.maxLagValue, { min: 0, max: 12, indent: true })
+        ? renderNumber("maxLagValue", "Maximum lag length", c.maxLagValue, { min: 0, max: 24, indent: true })
         : ""
     ].join("")));
 
@@ -466,9 +460,6 @@ function buildContextualOptionsHtml(c) {
     ].join("")));
   }
 
-  // --------------------------------------------------------------------------
-  // D. PANEL DATA -> CROSS-SECTIONALLY INDEPENDENT (1ST GEN)
-  // --------------------------------------------------------------------------
   else if (isPanel && pSub === "independent") {
     sections.push(renderSection("spec", "1. Panel Specification", [
       renderSelect("testIn", "Test for unit root in", c.testIn, [
@@ -545,9 +536,6 @@ function buildContextualOptionsHtml(c) {
     ].join("")));
   }
 
-  // --------------------------------------------------------------------------
-  // E. PANEL DATA -> CROSS-SECTIONALLY DEPENDENT (2ND GEN — EVIEWS 13 PARITY)
-  // --------------------------------------------------------------------------
   else {
     sections.push(renderSection("spec", "1. Panel Specification (2nd Generation)", [
       renderSelect("testIn", "Test for unit root in", c.testIn, [
@@ -592,7 +580,6 @@ function buildContextualOptionsHtml(c) {
     ].join("")));
 
     if (c.runPanelPanic) {
-      // Dynamically filter Factor Criterion choices to match selected Factor Method (100% EViews parity)
       const critChoices = c.panicFactorMethod === "ahn-horenstein"
         ? [
             { value: "er", label: "Eigenvalue Ratio (ER)" },
@@ -683,7 +670,7 @@ function buildContextualOptionsHtml(c) {
 
     sections.push(renderSection("output", `${c.runPanelPanic ? "4" : "3"}. Detail Tables & Plots`, [
       renderCheckbox("showDescriptives", "Panel series summary statistics", c.showDescriptives),
-      renderCheckbox("showIntermediate", "Intermediate CADF / PANIC results", c.showIntermediate),
+      renderCheckbox("showIntermediate", "Intermediate CADF / Truncated CADF / PANIC results", c.showIntermediate),
       renderCheckbox("plotPanelDist", "Cross-section CADF t-statistic plot (SVG)", c.plotPanelDist)
     ].join("")));
   }
@@ -691,13 +678,8 @@ function buildContextualOptionsHtml(c) {
   return sections.join("");
 }
 
-/* ============================================================================
- * MAIN RENDERER & EVENT BINDING
- * ========================================================================== */
-
 export function renderStationarityCustomPanel(mountEl, { config, variables, rerender, clearErrors, toast }) {
   if (!config.custom) config.custom = getDefaultStationarityConfig();
-  // Merge defaults safely in case of saved snapshot from v1.0
   const defaults = getDefaultStationarityConfig();
   for (const k of Object.keys(defaults)) {
     if (config.custom[k] === undefined) config.custom[k] = defaults[k];
@@ -792,48 +774,13 @@ export function renderStationarityCustomPanel(mountEl, { config, variables, rere
 
   const slotsHtml = c.mode === "panel"
     ? [
-        renderSlotBox(
-          "panelEntityVar",
-          "Entity / Cross-Section ID (Required)",
-          "Check 1 variable and click + Add",
-          c.panelEntityVar ? [c.panelEntityVar] : [],
-          selCount === 1 && !c.panelEntityVar,
-          false
-        ),
-        renderSlotBox(
-          "panelTimeVar",
-          "Time / Period ID (Required)",
-          "Check 1 time index variable and click + Add",
-          c.panelTimeVar ? [c.panelTimeVar] : [],
-          selCount === 1 && !c.panelTimeVar,
-          false
-        ),
-        renderSlotBox(
-          "panelVars",
-          "Panel Series to Test (Scale, Required)",
-          "Check 1 or more Scale variables and click + Add",
-          c.panelVars || [],
-          selScale.length > 0,
-          true
-        )
+        renderSlotBox("panelEntityVar", "Entity / Cross-Section ID (Required)", "Check 1 variable and click + Add", c.panelEntityVar ? [c.panelEntityVar] : [], selCount === 1 && !c.panelEntityVar, false),
+        renderSlotBox("panelTimeVar", "Time / Period ID (Required)", "Check 1 time index variable and click + Add", c.panelTimeVar ? [c.panelTimeVar] : [], selCount === 1 && !c.panelTimeVar, false),
+        renderSlotBox("panelVars", "Panel Series to Test (Scale, Required)", "Check 1 or more Scale variables and click + Add", c.panelVars || [], selScale.length > 0, true)
       ].join("")
     : [
-        renderSlotBox(
-          "tsVars",
-          "Series to Test (Scale, Required)",
-          "Check 1 or more Scale variables and click + Add",
-          c.tsVars || [],
-          selScale.length > 0,
-          true
-        ),
-        renderSlotBox(
-          "tsTimeVar",
-          "Time / Period Index (Optional)",
-          "Leave empty to preserve row order, or add 1 time column",
-          c.tsTimeVar ? [c.tsTimeVar] : [],
-          selCount === 1 && !c.tsTimeVar,
-          false
-        )
+        renderSlotBox("tsVars", "Series to Test (Scale, Required)", "Check 1 or more Scale variables and click + Add", c.tsVars || [], selScale.length > 0, true),
+        renderSlotBox("tsTimeVar", "Time / Period Index (Optional)", "Leave empty to preserve row order, or add 1 time column", c.tsTimeVar ? [c.tsTimeVar] : [], selCount === 1 && !c.tsTimeVar, false)
       ].join("");
 
   mountEl.innerHTML = `
@@ -863,7 +810,6 @@ export function renderStationarityCustomPanel(mountEl, { config, variables, rere
     ${buildContextualOptionsHtml(c)}
   `;
 
-  // Restore Available Variables scroll
   const availListEl = mountEl.querySelector("[data-avail-list]");
   if (availListEl) {
     availListEl.scrollTop = uiState.availScrollTop;
@@ -872,7 +818,6 @@ export function renderStationarityCustomPanel(mountEl, { config, variables, rere
     });
   }
 
-  // Level 1 switch
   mountEl.querySelectorAll("[data-mode-switch]").forEach((btn) => {
     btn.addEventListener("click", () => {
       const next = btn.getAttribute("data-mode-switch");
@@ -885,7 +830,6 @@ export function renderStationarityCustomPanel(mountEl, { config, variables, rere
     });
   });
 
-  // Level 2 switch
   mountEl.querySelectorAll("[data-sub-switch]").forEach((btn) => {
     btn.addEventListener("click", () => {
       const nextSub = btn.getAttribute("data-sub-switch");
@@ -903,7 +847,6 @@ export function renderStationarityCustomPanel(mountEl, { config, variables, rere
     });
   });
 
-  // Collapsible section toggles
   mountEl.querySelectorAll("[data-toggle-sec]").forEach((btn) => {
     btn.addEventListener("click", () => {
       const k = btn.getAttribute("data-toggle-sec");
@@ -912,7 +855,6 @@ export function renderStationarityCustomPanel(mountEl, { config, variables, rere
     });
   });
 
-  // Variable selection checkboxes
   mountEl.querySelectorAll("[data-avail-chk]").forEach((chk) => {
     chk.addEventListener("change", () => {
       const vName = chk.getAttribute("data-avail-chk");
@@ -930,7 +872,6 @@ export function renderStationarityCustomPanel(mountEl, { config, variables, rere
     });
   }
 
-  // Slot add/remove
   mountEl.querySelectorAll("[data-add-slot]").forEach((btn) => {
     btn.addEventListener("click", () => {
       const slotKey = btn.getAttribute("data-add-slot");
@@ -972,7 +913,6 @@ export function renderStationarityCustomPanel(mountEl, { config, variables, rere
     });
   });
 
-  // Contextual option bindings (checkbox, select, number)
   mountEl.querySelectorAll("[data-opt-chk]").forEach((el) => {
     el.addEventListener("change", () => {
       const k = el.getAttribute("data-opt-chk");
@@ -986,9 +926,12 @@ export function renderStationarityCustomPanel(mountEl, { config, variables, rere
     el.addEventListener("change", () => {
       const k = el.getAttribute("data-opt-sel");
       c[k] = el.value;
-      // Synchronize dependent criteria automatically
       if (k === "trendSpec" && el.value === "constant") {
         c.breakSpec = "intercept";
+      }
+      if (k === "trendSpec" || k === "breakSpec") {
+        const validSels = getBreakpointSelectionChoices(c.trendSpec, c.breakSpec).map((x) => x.value);
+        if (!validSels.includes(c.breakSelection)) c.breakSelection = "min-t";
       }
       if (k === "panicFactorMethod") {
         if (el.value === "ahn-horenstein" && !["er", "gr"].includes(c.panicFactorCriterion)) {
