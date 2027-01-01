@@ -1,6 +1,7 @@
 /**
  * js/modules/panel/dynamicGmmCore.js
  * Core Vanilla JS Dynamic Panel Data GMM Engine for SAT (Statistikian Analytic Tools)
+ * Revision v1.1 — Full STATA xtabond2 / xtdpd / ivregress & R plm parity
  *
  * Supports:
  * - Difference GMM (Arellano-Bond, 1991)
@@ -10,8 +11,8 @@
  * - Steps: One-Step, Two-Step, Iterated GMM (igmm)
  * - Initial Weighting Matrix H: Auto (xtabond2), h(2) (STATA xtdpd/xtdpdsys/plm), h(3), h(1)
  * - VCE: Conventional, Arellano Cluster-Robust, Windmeijer (2005), Iterated Windmeijer
- * - Instrument Controls: Per-equation dgmmiv/lgmmiv/div/liv (xtdpd parity), Collapse, PCA
- * - Regressors: AR(1..3) Y lags, distributed X lags, 7 SPSS factor contrasts, interactions, polynomials
+ * - Instrument Controls: Per-equation dgmmiv/lgmmiv/div/liv (xtdpd parity), Collapse, Block Zero-Preserving PCA
+ * - Scale-Invariant Diagonal Equilibration for high-order polynomials (X^2, X^3)
  */
 
 import {
@@ -94,16 +95,13 @@ export const CONTRAST_SCHEMES = Object.freeze([
 const MAX_RAW_INSTRUMENT_COLS = 500;
 
 // ============================================================================
-// 2. FAST NUMERICAL LINEAR ALGEBRA (HOUSEHOLDER-QL, PINV, MGS2 QR, WALD)
+// 2. FAST NUMERICAL LINEAR ALGEBRA (HOUSEHOLDER-QL, EQUILIBRATED PINV, QR)
 // ============================================================================
 
 /**
  * Symmetric eigendecomposition via Householder tridiagonalization (tred2)
  * and implicit QL shift (tql2). Guaranteed machine-precision orthonormal
  * eigenvectors stored as columns: vectors[row][col], sorted descending by eigenvalue.
- *
- * @param {number[][]} A - Symmetric n x n matrix
- * @returns {{ values: number[], vectors: number[][] }}
  */
 export function symmetricEigenDecomp(A) {
   const n = A.length;
@@ -121,7 +119,6 @@ export function symmetricEigenDecomp(A) {
   const d = new Float64Array(n);
   const e = new Float64Array(n);
 
-  // --- tred2: Householder reduction to tridiagonal form ---
   for (let j = 0; j < n; j++) {
     d[j] = V[n - 1][j];
   }
@@ -189,7 +186,6 @@ export function symmetricEigenDecomp(A) {
     d[i] = h;
   }
 
-  // Accumulate transformations
   for (let i = 0; i < n - 1; i++) {
     V[n - 1][i] = V[i][i];
     V[i][i] = 1.0;
@@ -220,7 +216,6 @@ export function symmetricEigenDecomp(A) {
   V[n - 1][n - 1] = 1.0;
   e[0] = 0.0;
 
-  // --- tql2: Symmetric tridiagonal QL algorithm ---
   for (let i = 1; i < n; i++) {
     e[i - 1] = e[i];
   }
@@ -294,7 +289,6 @@ export function symmetricEigenDecomp(A) {
     e[l] = 0.0;
   }
 
-  // Sort eigenvalues descending
   const order = Array.from({ length: n }, (_, idx) => idx);
   order.sort((a, b) => d[b] - d[a]);
 
@@ -312,13 +306,7 @@ export function symmetricEigenDecomp(A) {
 }
 
 /**
- * Moore-Penrose generalized inverse for symmetric positive semi-definite
- * (or symmetric indefinite) matrices. Mirrors STATA Mata pinv()/invsym().
- *
- * @param {number[][]} A
- * @param {number} [tol=1e-11]
- * @param {boolean} [psdOnly=true] - If true, clips negative eigenvalues to 0
- * @returns {{ inv: number[][], rank: number, maxEig: number, minPosEig: number, isSingular: boolean }}
+ * Moore-Penrose generalized inverse for symmetric matrices (raw unscaled).
  */
 export function pinvSymmetric(A, tol = 1e-11, psdOnly = true) {
   const n = A.length;
@@ -370,11 +358,71 @@ export function pinvSymmetric(A, tol = 1e-11, psdOnly = true) {
 }
 
 /**
+ * Scale-invariant symmetric generalized inverse via diagonal equilibration:
+ * S = D^-1 A D^-1 (unit positive diagonal), inv(A) = D^-1 pinv(S) D^-1.
+ * Prevents false rank deficiency when predictors/instruments have vastly
+ * different magnitudes (e.g., cubic terms X^3 alongside 0/1 time dummies).
+ */
+export function pinvSymmetricEquilibrated(A, tol = 1e-11, psdOnly = true) {
+  const n = A.length;
+  if (n === 0) {
+    return { inv: [], rank: 0, maxEig: 0, minPosEig: 0, isSingular: false };
+  }
+
+  const d = new Float64Array(n);
+  const active = new Uint8Array(n);
+  let activeCount = 0;
+  for (let i = 0; i < n; i++) {
+    const diagAbs = Math.abs(A[i][i]);
+    if (diagAbs > 1e-24 && Number.isFinite(diagAbs)) {
+      d[i] = Math.sqrt(diagAbs);
+      active[i] = 1;
+      activeCount++;
+    } else {
+      d[i] = 1.0;
+      active[i] = 0;
+    }
+  }
+
+  if (activeCount === 0) {
+    return { inv: zeros(n, n), rank: 0, maxEig: 0, minPosEig: 0, isSingular: true };
+  }
+
+  const S = zeros(n, n);
+  for (let i = 0; i < n; i++) {
+    if (!active[i]) continue;
+    for (let j = i; j < n; j++) {
+      if (!active[j]) continue;
+      const val = (0.5 * (A[i][j] + A[j][i])) / (d[i] * d[j]);
+      S[i][j] = val;
+      S[j][i] = val;
+    }
+  }
+
+  const res = pinvSymmetric(S, tol, psdOnly);
+  const inv = zeros(n, n);
+  for (let i = 0; i < n; i++) {
+    if (!active[i]) continue;
+    for (let j = i; j < n; j++) {
+      if (!active[j]) continue;
+      const val = res.inv[i][j] / (d[i] * d[j]);
+      inv[i][j] = val;
+      inv[j][i] = val;
+    }
+  }
+
+  return {
+    inv,
+    rank: res.rank,
+    maxEig: res.maxEig,
+    minPosEig: res.minPosEig,
+    isSingular: res.rank < n
+  };
+}
+
+/**
  * Enforces positive semi-definiteness of a symmetric covariance matrix
  * by clipping tiny numerical negative eigenvalues to zero.
- *
- * @param {number[][]} V
- * @returns {{ matrix: number[][], clipped: boolean }}
  */
 export function enforcePsdSymmetric(V) {
   const n = V.length;
@@ -407,12 +455,7 @@ export function enforcePsdSymmetric(V) {
 
 /**
  * 2-Pass Modified Gram-Schmidt rank-revealing column screener.
- * Scale-invariant (normalizes each column before orthogonalization) so
- * large-scale variables are never spuriously flagged as collinear.
- *
- * @param {number[][]} X - m x K matrix
- * @param {number} [tol=1e-9]
- * @returns {{ keepIndices: number[], dropIndices: number[], rank: number }}
+ * Scale-invariant so high-magnitude variables are never falsely dropped.
  */
 export function qrColumnRankScreen(X, tol = 1e-9) {
   const m = X.length;
@@ -440,7 +483,6 @@ export function qrColumnRankScreen(X, tol = 1e-9) {
 
     for (let i = 0; i < m; i++) u[i] /= colNorm;
 
-    // Two-pass MGS orthogonalization
     for (let pass = 0; pass < 2; pass++) {
       for (let q = 0; q < Q.length; q++) {
         const qVec = Q[q];
@@ -468,6 +510,7 @@ export function qrColumnRankScreen(X, tol = 1e-9) {
 
 /**
  * General Linear Contrast Wald Test: H0: R * beta = r
+ * Uses equilibrated symmetric inverse to stay invariant to regressor scale.
  */
 export function computeLinearContrastWald(beta, vcov, R, r = null, options = {}) {
   const { small = false, dfDenom = null } = options;
@@ -484,7 +527,7 @@ export function computeLinearContrastWald(beta, vcov, R, r = null, options = {})
 
   const RV = matMul(R, vcov);
   const RVRt = matMul(RV, transpose(R));
-  const { inv: RVRtInv, rank } = pinvSymmetric(RVRt, 1e-11, true);
+  const { inv: RVRtInv, rank } = pinvSymmetricEquilibrated(RVRt, 1e-11, true);
   if (rank === 0) return null;
 
   const tmp = matVecMul(RVRtInv, diff);
@@ -562,9 +605,6 @@ export function computeParamInference(beta, vcov, options = {}) {
 // 3. SPSS 7-SCHEME FACTOR CONTRAST CODING
 // ============================================================================
 
-/**
- * Builds K x (K - 1) coding matrix for 7 standard SPSS contrast schemes.
- */
 export function buildSpssContrastMatrix(levels, scheme = "indicator", refCategory = "last") {
   const K = levels.length;
   if (K <= 1) return { matrix: [], colLabels: [], refIndex: 0 };
@@ -629,7 +669,6 @@ export function buildSpssContrastMatrix(levels, scheme = "indicator", refCategor
       colLabels.push(`${levels[c].label} vs ${levels[c + 1].label}`);
     }
   } else if (scheme === "polynomial") {
-    // Orthogonal polynomial contrasts via Gram-Schmidt on centered indices
     const x = levels.map((_, i) => i - (K - 1) / 2);
     const basis = [new Array(K).fill(1 / Math.sqrt(K))];
     const polyNames = ["Linear", "Quadratic", "Cubic", "Order 4", "Order 5"];
@@ -663,7 +702,6 @@ function computeNumericTimeStep(sortedTimes) {
   }
   if (diffs.length === 0) return 1;
 
-  // Check if all diffs are near integers
   const allInt = diffs.every((d) => Math.abs(d - Math.round(d)) < 1e-6);
   if (allInt) {
     const gcd = (a, b) => (b === 0 ? a : gcd(b, a % b));
@@ -674,7 +712,6 @@ function computeNumericTimeStep(sortedTimes) {
     return g > 0 ? g : 1;
   }
 
-  // Fallback to minimum positive step
   return Math.min(...diffs);
 }
 
@@ -693,10 +730,8 @@ function toFiniteNumber(v) {
 
 /**
  * Builds the gap-aware dynamic panel dataset, regressor term registry,
- * factor encodings, interactions/polynomials, and complete level sample.
- *
- * @param {object} dataContext - SAT DataContext (js-sync / computeWorker)
- * @param {object} spec - Dynamic GMM model specification
+ * factor encodings, interactions/polynomials, active-sample time dummies,
+ * and complete level sample.
  */
 export function buildDynamicPanelDataset(dataContext, spec) {
   const {
@@ -719,10 +754,8 @@ export function buildDynamicPanelDataset(dataContext, spec) {
 
   const entCol = dataContext.getColumn(entityVar);
   const timeCol = dataContext.getColumn(timeVar);
-  const yCol = dataContext.getColumn(depVar);
   const totalRows = entCol.length;
 
-  // Collect all referenced variable columns
   const neededVars = new Set([depVar]);
   regressors.forEach((r) => neededVars.add(r.name));
   excludedInstruments.forEach((e) => neededVars.add(e.name));
@@ -888,7 +921,6 @@ export function buildDynamicPanelDataset(dataContext, spec) {
     });
   }
 
-  // Helper to evaluate a continuous or encoded variable at (entity, slot)
   const getVarNumericAt = (ent, varName, slot) => {
     const rIdx = ent.slotToRow.get(slot);
     if (rIdx === undefined) return NaN;
@@ -906,7 +938,7 @@ export function buildDynamicPanelDataset(dataContext, spec) {
     return fInfo.matrix[lvIdx][colIdx];
   };
 
-  // --- Build Structural Regressor Term Registry ---
+  // --- Build Structural Regressor Term Registry (Non-Time-Dummy first) ---
   const terms = [];
   const evalFns = [];
 
@@ -926,7 +958,7 @@ export function buildDynamicPanelDataset(dataContext, spec) {
     evalFns.push((ent, slot) => getVarNumericAt(ent, depVar, slot - j));
   }
 
-  // 2. Main Regressors X (Continuous with optional distributed lags, or Factor contrasts)
+  // 2. Main Regressors X
   for (const reg of regressors) {
     const role = reg.role || REGRESSOR_ROLES.EXOGENOUS;
     if (factorInfoMap.has(reg.name)) {
@@ -977,7 +1009,7 @@ export function buildDynamicPanelDataset(dataContext, spec) {
     }
   }
 
-  // 3. Polynomial Terms (Quadratic / Cubic)
+  // 3. Polynomial Terms
   for (const poly of polynomials) {
     const deg = Math.max(2, Math.min(3, Math.floor(poly.degree || 2)));
     const role = poly.role || REGRESSOR_ROLES.EXOGENOUS;
@@ -1004,7 +1036,7 @@ export function buildDynamicPanelDataset(dataContext, spec) {
     });
   }
 
-  // 4. Interaction Terms (Continuous*Continuous, Continuous*Factor, Factor*Factor)
+  // 4. Interaction Terms
   for (const inter of interactions) {
     const v1 = inter.var1;
     const v2 = inter.var2;
@@ -1057,24 +1089,48 @@ export function buildDynamicPanelDataset(dataContext, spec) {
     }
   }
 
-  // 5. Time Dummies (Two-Ways Effect) — skip first global period as reference
-  if (includeTimeDummies && allSlotsSorted.length > 1) {
-    for (let idx = 1; idx < allSlotsSorted.length; idx++) {
-      const targetSlot = allSlotsSorted[idx];
-      const tLbl = timeIndexToLabel.get(targetSlot);
-      terms.push({
-        key: `Time_${targetSlot}`,
-        label: `Time (${tLbl})`,
-        kind: "time_dummy",
-        baseVar: timeVar,
-        timeSlot: targetSlot,
-        lagOrder: 0,
-        role: REGRESSOR_ROLES.EXOGENOUS,
-        eq: INSTRUMENT_EQUATIONS.BOTH,
-        isConstant: false,
-        isTimeDummy: true
-      });
-      evalFns.push((_ent, slot) => (slot === targetSlot ? 1.0 : 0.0));
+  // 5. Time Dummies (Two-Ways Effect)
+  // Identify slots that actually appear in the valid estimation level sample so the
+  // reference period is the FIRST ACTIVE estimation period (preserving _cons in System GMM
+  // and full rank in Diff-GMM, matching STATA `i.Year`).
+  let timeDummyRefLabel = null;
+  if (includeTimeDummies) {
+    const activeSlotSet = new Set();
+    const kBase = evalFns.length;
+    for (const ent of entities) {
+      for (const slot of ent.slots) {
+        const yVal = getVarNumericAt(ent, depVar, slot);
+        if (!Number.isFinite(yVal)) continue;
+        let ok = true;
+        for (let k = 0; k < kBase; k++) {
+          if (!Number.isFinite(evalFns[k](ent, slot))) {
+            ok = false;
+            break;
+          }
+        }
+        if (ok) activeSlotSet.add(slot);
+      }
+    }
+    const activeSlots = Array.from(activeSlotSet).sort((a, b) => a - b);
+    if (activeSlots.length > 1) {
+      timeDummyRefLabel = timeIndexToLabel.get(activeSlots[0]);
+      for (let idx = 1; idx < activeSlots.length; idx++) {
+        const targetSlot = activeSlots[idx];
+        const tLbl = timeIndexToLabel.get(targetSlot);
+        terms.push({
+          key: `Time_${targetSlot}`,
+          label: `Time (${tLbl})`,
+          kind: "time_dummy",
+          baseVar: timeVar,
+          timeSlot: targetSlot,
+          lagOrder: 0,
+          role: REGRESSOR_ROLES.EXOGENOUS,
+          eq: INSTRUMENT_EQUATIONS.BOTH,
+          isConstant: false,
+          isTimeDummy: true
+        });
+        evalFns.push((_ent, slot) => (slot === targetSlot ? 1.0 : 0.0));
+      }
     }
   }
 
@@ -1099,7 +1155,6 @@ export function buildDynamicPanelDataset(dataContext, spec) {
   const levelSampleByEntity = new Map();
   let totalLevelRows = 0;
 
-  // Compute sample means/SDs of Y and continuous regressors on levelSample
   const yValsLevel = [];
   const xSums = new Float64Array(K);
   const xSumSq = new Float64Array(K);
@@ -1171,7 +1226,6 @@ export function buildDynamicPanelDataset(dataContext, spec) {
     terms[k].sd = Number.isFinite(variance) ? Math.sqrt(variance) : NaN;
   }
 
-  // Raw evaluator map for instrument generation (works on ANY slot even outside levelSample)
   const getTermRawAt = (ent, termOrVar, slot) => {
     if (typeof termOrVar === "string") {
       return getVarNumericAt(ent, termOrVar, slot);
@@ -1202,6 +1256,7 @@ export function buildDynamicPanelDataset(dataContext, spec) {
     timeStep,
     allSlotsSorted,
     timeIndexToLabel,
+    timeDummyRefLabel,
     entities,
     nGroupsTotal: entities.length,
     totalRows,
@@ -1223,10 +1278,6 @@ export function buildDynamicPanelDataset(dataContext, spec) {
 // 5. TRANSFORMATION (FD / FOD / ANDERSON-HSIAO) & SYSTEM STACKING
 // ============================================================================
 
-/**
- * Transforms panel observations into FD, FOD, System-stacked, or Anderson-Hsiao rows,
- * and screens out exact collinear regressors (e.g., constant / time-invariant in FD).
- */
 export function buildTransformedPanel(panelData, spec) {
   const {
     method = DYNAMIC_GMM_METHODS.SYSTEM,
@@ -1241,7 +1292,6 @@ export function buildTransformedPanel(panelData, spec) {
   const useFod = !isAH && transform === DYNAMIC_TRANSFORMS.FOD;
   const K = panelData.terms.length;
 
-  // For Anderson-Hsiao, check which endogenous X also need lag-2 instruments
   const ahEndogX = isAH
     ? regressors.filter(
         (r) =>
@@ -1261,13 +1311,12 @@ export function buildTransformedPanel(panelData, spec) {
     const lvlRows = lvlInfo ? lvlInfo.rows : [];
     const slotMap = lvlInfo ? lvlInfo.slotToLevelRow : new Map();
 
-    // 1. Build FD rows (also always stored for Arellano-Bond AR(k) test!)
+    // 1. FD rows (always built for Arellano-Bond AR(k) tests)
     const fdRows = [];
     for (const cur of lvlRows) {
       const prev = slotMap.get(cur.slot - 1);
       if (!prev) continue;
 
-      // For Anderson-Hsiao, require non-missing AH instruments
       if (isAH) {
         let ahOk = true;
         for (let j = 1; j <= depLags; j++) {
@@ -1310,10 +1359,7 @@ export function buildTransformedPanel(panelData, spec) {
       });
     }
 
-    // 2. Build FOD rows (Arellano-Bover / Roodman 2009)
-    // For observed periods s_0 < s_1 < ... < s_{m-1}, transform r = 0..m-2:
-    // y_r^perp = sqrt(n_future / (n_future + 1)) * (y_r - mean(y_{r+1..m-1}))
-    // Indexed conceptually at slot = s_r + 1 so lag L looks up s_r - (L - 1).
+    // 2. FOD rows (Arellano-Bover / Roodman 2009)
     let transRows = fdRows;
     if (useFod) {
       const fodRows = [];
@@ -1338,7 +1384,7 @@ export function buildTransformedPanel(panelData, spec) {
 
         fodRows.push({
           eqType: "fod",
-          slot: cur.slot + 1, // Roodman (2009) conceptual slot alignment
+          slot: cur.slot + 1,
           baseSlot: cur.slot,
           timeLabel: cur.timeLabel,
           cWeight,
@@ -1385,7 +1431,7 @@ export function buildTransformedPanel(panelData, spec) {
     );
   }
 
-  // Screen collinear / zero-variance columns (e.g., constant or time-invariant in Diff-GMM)
+  // Screen collinear / zero-variance columns
   const { keepIndices, dropIndices } = qrColumnRankScreen(stackedXAll, 1e-9);
   if (keepIndices.length === 0) {
     throw new Error("All regressors were dropped due to collinearity or zero variance after transformation.");
@@ -1399,7 +1445,6 @@ export function buildTransformedPanel(panelData, spec) {
       : "Omitted due to collinearity or time-invariance"
   }));
 
-  // Project rows to kept columns
   const projectVec = (vec) => keepIndices.map((idx) => vec[idx]);
   let nTransRows = 0;
   let nLevelRows = 0;
@@ -1460,13 +1505,9 @@ export function buildTransformedPanel(panelData, spec) {
 }
 
 // ============================================================================
-// 6. INSTRUMENT MATRIX ENGINE (GMM-STYLE, IV-STYLE, COLLAPSE, PCA, XTDPD)
+// 6. INSTRUMENT MATRIX ENGINE (GMM-STYLE, IV-STYLE, COLLAPSE, BLOCK ZERO-PRESERVING PCA)
 // ============================================================================
 
-/**
- * Helper to compute the value of a variable (or derived term) in FOD form
- * for strictly exogenous IV instruments under FOD transformation.
- */
 function computeIvFodValue(ent, rawGetter, baseSlot, futureSlots, cWeight) {
   const cur = rawGetter(ent, baseSlot);
   if (!Number.isFinite(cur)) return 0;
@@ -1484,130 +1525,231 @@ function computeIvFodValue(ent, rawGetter, baseSlot, futureSlots, cWeight) {
 }
 
 /**
- * Applies PCA reduction exclusively to the GMM-style instrument columns
- * (Roodman, 2009 / STATA `xtabond2 ..., pca`), preserving IV-style columns untouched.
+ * Extracts zero-preserving principal components from a single equation block
+ * (Diff block or Level block) using uncentered RMS scaling so structural zeroes
+ * in the complementary equation remain identically 0 (preserving moment validity).
  */
-function applyPcaToGmmColumns(Z_byEntity, gmmColIndices, ivColIndices, pcaOptions, minRequiredCols) {
-  const J_gmm = gmmColIndices.length;
-  if (J_gmm <= 1) {
+function extractBlockPca(Z_byEntity, entityBlocks, colIndices, isLevelBlock, pcaOptions, minKeep = 1) {
+  const J_b = colIndices.length;
+  if (J_b <= 1) {
     return {
-      Z_byEntity,
-      pcaApplied: false,
-      pcaOriginalGmmCols: J_gmm,
-      pcaRetainedCols: J_gmm,
-      pcaVarianceExplained: 1.0
+      nKeep: J_b,
+      explainedSum: J_b,
+      totalEig: J_b,
+      projectEntity: (Zi, blk) => {
+        const m = Zi.length;
+        const out = Array.from({ length: m }, () => new Array(J_b).fill(0));
+        if (J_b === 0) return out;
+        const rStart = isLevelBlock ? blk.transRows.length : 0;
+        const rEnd = isLevelBlock ? m : blk.transRows.length;
+        for (let r = rStart; r < rEnd; r++) {
+          for (let j = 0; j < J_b; j++) out[r][j] = Zi[r][colIndices[j]];
+        }
+        return out;
+      }
     };
   }
 
-  // Gather stacked GMM matrix (N_rows x J_gmm)
-  let totalRows = 0;
-  for (const Zi of Z_byEntity) totalRows += Zi.length;
+  let activeRows = 0;
+  const sumSq = new Float64Array(J_b);
 
-  const mean = new Float64Array(J_gmm);
-  for (const Zi of Z_byEntity) {
-    for (let r = 0; r < Zi.length; r++) {
-      for (let j = 0; j < J_gmm; j++) {
-        mean[j] += Zi[r][gmmColIndices[j]];
+  for (let i = 0; i < Z_byEntity.length; i++) {
+    const Zi = Z_byEntity[i];
+    const blk = entityBlocks[i];
+    const rStart = isLevelBlock ? blk.transRows.length : 0;
+    const rEnd = isLevelBlock ? Zi.length : blk.transRows.length;
+    for (let r = rStart; r < rEnd; r++) {
+      activeRows++;
+      const row = Zi[r];
+      for (let j = 0; j < J_b; j++) {
+        const v = row[colIndices[j]];
+        sumSq[j] += v * v;
       }
     }
   }
-  for (let j = 0; j < J_gmm; j++) mean[j] /= totalRows;
 
-  const sd = new Float64Array(J_gmm);
-  for (const Zi of Z_byEntity) {
-    for (let r = 0; r < Zi.length; r++) {
-      for (let j = 0; j < J_gmm; j++) {
-        const diff = Zi[r][gmmColIndices[j]] - mean[j];
-        sd[j] += diff * diff;
+  const rms = new Float64Array(J_b);
+  for (let j = 0; j < J_b; j++) {
+    const val = Math.sqrt(sumSq[j] / Math.max(1, activeRows));
+    rms[j] = val > 1e-12 ? val : 1.0;
+  }
+
+  // Uncentered normalized cross-product matrix R (diagonals = 1, trace = J_b)
+  const R = zeros(J_b, J_b);
+  const denom = Math.max(1, activeRows);
+  for (let i = 0; i < Z_byEntity.length; i++) {
+    const Zi = Z_byEntity[i];
+    const blk = entityBlocks[i];
+    const rStart = isLevelBlock ? blk.transRows.length : 0;
+    const rEnd = isLevelBlock ? Zi.length : blk.transRows.length;
+    for (let r = rStart; r < rEnd; r++) {
+      const row = Zi[r];
+      const zScaled = new Float64Array(J_b);
+      for (let j = 0; j < J_b; j++) zScaled[j] = row[colIndices[j]] / rms[j];
+      for (let a = 0; a < J_b; a++) {
+        const za = zScaled[a];
+        if (za === 0) continue;
+        for (let b = a; b < J_b; b++) R[a][b] += za * zScaled[b];
       }
     }
   }
-  for (let j = 0; j < J_gmm; j++) {
-    sd[j] = Math.sqrt(sd[j] / Math.max(1, totalRows - 1));
-    if (sd[j] < 1e-12) sd[j] = 1;
-  }
-
-  // Correlation matrix R (J_gmm x J_gmm)
-  const R = zeros(J_gmm, J_gmm);
-  const denom = Math.max(1, totalRows - 1);
-  for (const Zi of Z_byEntity) {
-    for (let r = 0; r < Zi.length; r++) {
-      const zStd = new Float64Array(J_gmm);
-      for (let j = 0; j < J_gmm; j++) {
-        zStd[j] = (Zi[r][gmmColIndices[j]] - mean[j]) / sd[j];
-      }
-      for (let j = 0; j < J_gmm; j++) {
-        const zj = zStd[j];
-        if (zj === 0) continue;
-        for (let k = j; k < J_gmm; k++) {
-          R[j][k] += zj * zStd[k];
-        }
-      }
-    }
-  }
-  for (let j = 0; j < J_gmm; j++) {
-    for (let k = j; k < J_gmm; k++) {
-      R[j][k] /= denom;
-      R[k][j] = R[j][k];
+  for (let a = 0; a < J_b; a++) {
+    for (let b = a; b < J_b; b++) {
+      R[a][b] /= denom;
+      R[b][a] = R[a][b];
     }
   }
 
   const { values, vectors } = symmetricEigenDecomp(R);
   const totalEig = values.reduce((acc, v) => acc + Math.max(0, v), 0) || 1;
+  let posEigs = 0;
+  for (let k = 0; k < J_b; k++) if (values[k] > 1e-10) posEigs++;
 
-  // Determine number of components to retain
-  const mode = pcaOptions.mode || "kaiser"; // "kaiser" | "variance" | "count"
+  const mode = pcaOptions.mode || "kaiser";
   const targetVar = Math.min(0.999, Math.max(0.5, (pcaOptions.variancePct || 90) / 100));
   const requestedCount = Math.max(1, Math.floor(pcaOptions.components || 5));
 
   let nKeep = 0;
   if (mode === "count") {
-    nKeep = Math.min(J_gmm, requestedCount);
+    nKeep = Math.min(J_b, requestedCount);
   } else if (mode === "variance") {
     let cum = 0;
-    for (let k = 0; k < J_gmm; k++) {
+    for (let k = 0; k < J_b; k++) {
       if (values[k] <= 1e-10) break;
       cum += values[k];
       nKeep++;
       if (cum / totalEig >= targetVar) break;
     }
   } else {
-    // Kaiser criterion (eigenvalue >= 1.0), matching xtabond2 default
-    for (let k = 0; k < J_gmm; k++) {
+    for (let k = 0; k < J_b; k++) {
       if (values[k] >= 1.0) nKeep++;
     }
   }
 
-  // Ensure model remains identified (at least enough GMM components + IV >= K)
-  const minGmmNeeded = Math.max(1, minRequiredCols - ivColIndices.length);
-  nKeep = Math.max(nKeep, minGmmNeeded);
-  nKeep = Math.min(nKeep, J_gmm);
-  // Also cap at count of positive eigenvalues
-  let posEigs = 0;
-  for (let k = 0; k < J_gmm; k++) if (values[k] > 1e-10) posEigs++;
+  nKeep = Math.max(nKeep, minKeep);
   nKeep = Math.min(nKeep, Math.max(1, posEigs));
 
   let explainedSum = 0;
   for (let k = 0; k < nKeep; k++) explainedSum += Math.max(0, values[k]);
-  const pcaVarianceExplained = explainedSum / totalEig;
 
-  // Project GMM columns -> nKeep principal component scores, append untouched IV columns
-  const newZ = Z_byEntity.map((Zi) => {
-    return Zi.map((row) => {
-      const zStd = new Float64Array(J_gmm);
-      for (let j = 0; j < J_gmm; j++) {
-        zStd[j] = (row[gmmColIndices[j]] - mean[j]) / sd[j];
-      }
-      const outRow = new Array(nKeep + ivColIndices.length);
-      for (let c = 0; c < nKeep; c++) {
-        let score = 0;
-        for (let j = 0; j < J_gmm; j++) {
-          score += zStd[j] * vectors[j][c];
+  return {
+    nKeep,
+    explainedSum,
+    totalEig,
+    projectEntity: (Zi, blk) => {
+      const m = Zi.length;
+      const out = Array.from({ length: m }, () => new Array(nKeep).fill(0));
+      const rStart = isLevelBlock ? blk.transRows.length : 0;
+      const rEnd = isLevelBlock ? m : blk.transRows.length;
+      for (let r = rStart; r < rEnd; r++) {
+        const row = Zi[r];
+        const zScaled = new Float64Array(J_b);
+        for (let j = 0; j < J_b; j++) zScaled[j] = row[colIndices[j]] / rms[j];
+        for (let c = 0; c < nKeep; c++) {
+          let score = 0;
+          for (let j = 0; j < J_b; j++) score += zScaled[j] * vectors[j][c];
+          out[r][c] = score;
         }
-        outRow[c] = score;
+      }
+      return out;
+    }
+  };
+}
+
+/**
+ * Applies zero-preserving block-separated PCA to GMM-style instrument columns
+ * (Diff block and Level block reduced separately), leaving IV-style columns intact.
+ */
+function applyPcaToGmmColumns(
+  Z_byEntity,
+  entityBlocks,
+  gmmDiffCols,
+  gmmLevelCols,
+  ivColIndices,
+  pcaOptions,
+  minRequiredCols
+) {
+  const totalGmm = gmmDiffCols.length + gmmLevelCols.length;
+  if (totalGmm <= 1) {
+    return {
+      Z_byEntity,
+      pcaApplied: false,
+      pcaOriginalGmmCols: totalGmm,
+      pcaRetainedCols: totalGmm,
+      pcaDiffRetained: gmmDiffCols.length,
+      pcaLevelRetained: gmmLevelCols.length,
+      pcaVarianceExplained: 1.0
+    };
+  }
+
+  // Allocate component targets proportionally if user chose fixed count across both blocks
+  let diffOpts = { ...pcaOptions };
+  let levelOpts = { ...pcaOptions };
+  if (pcaOptions.mode === "count" && gmmDiffCols.length > 0 && gmmLevelCols.length > 0) {
+    const reqTot = Math.max(2, Math.floor(pcaOptions.components || 5));
+    const shareDiff = Math.max(
+      1,
+      Math.min(gmmDiffCols.length, Math.round((reqTot * gmmDiffCols.length) / totalGmm))
+    );
+    const shareLvl = Math.max(1, Math.min(gmmLevelCols.length, reqTot - shareDiff));
+    diffOpts.components = shareDiff;
+    levelOpts.components = shareLvl;
+  }
+
+  const minGmmTotal = Math.max(1, minRequiredCols - ivColIndices.length);
+  const minDiff =
+    gmmDiffCols.length > 0
+      ? Math.min(gmmDiffCols.length, gmmLevelCols.length > 0 ? Math.max(1, minGmmTotal - gmmLevelCols.length) : minGmmTotal)
+      : 0;
+  const minLevel =
+    gmmLevelCols.length > 0 ? Math.min(gmmLevelCols.length, Math.max(1, minGmmTotal - Math.max(minDiff, 1))) : 0;
+
+  let diffBlock =
+    gmmDiffCols.length > 0
+      ? extractBlockPca(Z_byEntity, entityBlocks, gmmDiffCols, false, diffOpts, minDiff)
+      : null;
+  let levelBlock =
+    gmmLevelCols.length > 0
+      ? extractBlockPca(Z_byEntity, entityBlocks, gmmLevelCols, true, levelOpts, minLevel)
+      : null;
+
+  // Guarantee identification: retained GMM + IV >= K
+  const curGmmKept = (diffBlock ? diffBlock.nKeep : 0) + (levelBlock ? levelBlock.nKeep : 0);
+  if (curGmmKept < minGmmTotal) {
+    const shortfall = minGmmTotal - curGmmKept;
+    if (diffBlock && diffBlock.nKeep < gmmDiffCols.length) {
+      const targetD = Math.min(gmmDiffCols.length, diffBlock.nKeep + shortfall);
+      diffBlock = extractBlockPca(Z_byEntity, entityBlocks, gmmDiffCols, false, diffOpts, targetD);
+    }
+    const afterD = (diffBlock ? diffBlock.nKeep : 0) + (levelBlock ? levelBlock.nKeep : 0);
+    if (afterD < minGmmTotal && levelBlock && levelBlock.nKeep < gmmLevelCols.length) {
+      const targetL = Math.min(gmmLevelCols.length, levelBlock.nKeep + (minGmmTotal - afterD));
+      levelBlock = extractBlockPca(Z_byEntity, entityBlocks, gmmLevelCols, true, levelOpts, targetL);
+    }
+  }
+
+  const nDiff = diffBlock ? diffBlock.nKeep : 0;
+  const nLevel = levelBlock ? levelBlock.nKeep : 0;
+  const nRetained = nDiff + nLevel;
+  const totalEig = (diffBlock ? diffBlock.totalEig : 0) + (levelBlock ? levelBlock.totalEig : 0);
+  const explainedSum =
+    (diffBlock ? diffBlock.explainedSum : 0) + (levelBlock ? levelBlock.explainedSum : 0);
+
+  const newZ = Z_byEntity.map((Zi, eIdx) => {
+    const blk = entityBlocks[eIdx];
+    const pDiff = diffBlock ? diffBlock.projectEntity(Zi, blk) : null;
+    const pLvl = levelBlock ? levelBlock.projectEntity(Zi, blk) : null;
+    return Zi.map((row, r) => {
+      const outRow = new Array(nRetained + ivColIndices.length);
+      let pos = 0;
+      if (pDiff) {
+        for (let c = 0; c < nDiff; c++) outRow[pos++] = pDiff[r][c];
+      }
+      if (pLvl) {
+        for (let c = 0; c < nLevel; c++) outRow[pos++] = pLvl[r][c];
       }
       for (let v = 0; v < ivColIndices.length; v++) {
-        outRow[nKeep + v] = row[ivColIndices[v]];
+        outRow[pos++] = row[ivColIndices[v]];
       }
       return outRow;
     });
@@ -1616,16 +1758,16 @@ function applyPcaToGmmColumns(Z_byEntity, gmmColIndices, ivColIndices, pcaOption
   return {
     Z_byEntity: newZ,
     pcaApplied: true,
-    pcaOriginalGmmCols: J_gmm,
-    pcaRetainedCols: nKeep,
-    pcaVarianceExplained
+    pcaOriginalGmmCols: totalGmm,
+    pcaRetainedCols: nRetained,
+    pcaDiffRetained: nDiff,
+    pcaLevelRetained: nLevel,
+    pcaVarianceExplained: totalEig > 0 ? explainedSum / totalEig : 1.0
   };
 }
 
 /**
  * Constructs per-entity instrument matrices Z_i and full group metadata.
- * `subsetFilter` (optional Set<string> of excluded group IDs) enables fast
- * Difference-in-Hansen (C-statistic) subset re-estimation in Stage 2.
  */
 export function buildInstrumentSystem(transformedPanel, panelData, spec, subsetFilter = null) {
   const {
@@ -1636,10 +1778,7 @@ export function buildInstrumentSystem(transformedPanel, panelData, spec, subsetF
     yLgmmMinLag = 1,
     yLgmmMaxLag = 1,
     yInstrumentEq = INSTRUMENT_EQUATIONS.BOTH,
-    regressors = [],
     excludedInstruments = [],
-    interactions = [],
-    polynomials = [],
     collapse = false,
     usePca = false,
     pcaOptions = {},
@@ -1654,12 +1793,10 @@ export function buildInstrumentSystem(transformedPanel, panelData, spec, subsetF
     return subsetFilter.has(groupId) || subsetFilter.has(category);
   };
 
-  // Column builder: each column stores { groupId, category, isGmm, label, valuesByEntity }
   const rawColumns = [];
   const groupRegistry = new Map();
 
   const registerColumn = (groupId, category, isGmm, label, valuesByEntity) => {
-    // Discard all-zero columns (prevents empty instrument slots)
     let hasNonZero = false;
     for (let i = 0; i < valuesByEntity.length; i++) {
       const vec = valuesByEntity[i];
@@ -1688,13 +1825,10 @@ export function buildInstrumentSystem(transformedPanel, panelData, spec, subsetF
     groupRegistry.get(groupId).colIndices.push(colIdx);
   };
 
-  // --------------------------------------------------------------------------
-  // CASE A: ANDERSON-HSIAO (1981 / 1982) EXACT IV MATRIX
-  // --------------------------------------------------------------------------
+  // CASE A: ANDERSON-HSIAO IV
   if (isAH) {
     const useLevelInst = method === DYNAMIC_GMM_METHODS.AH_LEVEL;
 
-    // 1. Instruments for lagged Y: L2.y (AH-level) or D.L2.y (AH-diff)
     for (let j = 1; j <= depLags; j++) {
       const vals = entityBlocks.map((blk) =>
         blk.transRows.map((row) => {
@@ -1714,7 +1848,6 @@ export function buildInstrumentSystem(transformedPanel, panelData, spec, subsetF
       );
     }
 
-    // 2. Instruments for remaining regressors in `terms`
     for (let k = 0; k < terms.length; k++) {
       const t = terms[k];
       if (t.kind === "lag_y") continue;
@@ -1749,7 +1882,6 @@ export function buildInstrumentSystem(transformedPanel, panelData, spec, subsetF
       }
     }
 
-    // 3. Excluded external IVs (first-differenced)
     for (const ex of excludedInstruments) {
       const vals = entityBlocks.map((blk) =>
         blk.transRows.map((row) => {
@@ -1761,17 +1893,13 @@ export function buildInstrumentSystem(transformedPanel, panelData, spec, subsetF
       registerColumn("iv_excluded", "iv_excluded", false, `D.${ex.name}`, vals);
     }
   } else {
-    // ------------------------------------------------------------------------
-    // CASE B: DIFFERENCE GMM & SYSTEM GMM (xtabond2 + xtdpd PARITY)
-    // ------------------------------------------------------------------------
-
+    // CASE B: DIFFERENCE GMM & SYSTEM GMM
     const maxGlobalSpan =
       panelData.allSlotsSorted.length > 1
         ? panelData.allSlotsSorted[panelData.allSlotsSorted.length - 1] -
           panelData.allSlotsSorted[0]
         : 1;
 
-    // Helper: add GMM-style columns for the Transformed (FD or FOD) equation
     const addGmmDiffBlock = (groupId, labelPrefix, rawGetter, minLag, maxLag) => {
       if (isExcludedGroup(groupId, "gmm_diff")) return;
       const lo = Math.max(1, Math.floor(minLag ?? 2));
@@ -1781,14 +1909,11 @@ export function buildInstrumentSystem(transformedPanel, panelData, spec, subsetF
           : maxGlobalSpan;
 
       if (collapse) {
-        // Collapsed: 1 column per lag depth across all periods
         for (let lag = lo; lag <= hi; lag++) {
           const vals = entityBlocks.map((blk) => {
             const out = new Float64Array(blk.stackedRows.length);
             for (let r = 0; r < blk.transRows.length; r++) {
-              const row = blk.transRows[r];
-              // In FD: row.slot - lag; in FOD: row.baseSlot - (lag - 1) === row.slot - lag!
-              const targetSlot = row.slot - lag;
+              const targetSlot = blk.transRows[r].slot - lag;
               const v = rawGetter(blk.entity, targetSlot);
               out[r] = Number.isFinite(v) ? v : 0;
             }
@@ -1797,7 +1922,6 @@ export function buildInstrumentSystem(transformedPanel, panelData, spec, subsetF
           registerColumn(groupId, "gmm_diff", true, `${labelPrefix} [L${lag}, collapsed]`, vals);
         }
       } else {
-        // Standard Uncollapsed: block-diagonal by transformed period t
         for (const tSlot of activeDiffSlots) {
           for (let lag = lo; lag <= hi; lag++) {
             const targetSlot = tSlot - lag;
@@ -1819,7 +1943,6 @@ export function buildInstrumentSystem(transformedPanel, panelData, spec, subsetF
       }
     };
 
-    // Helper: add GMM-style columns for the Level equation (System GMM only)
     const addGmmLevelBlock = (groupId, labelPrefix, rawGetter, lMinLag, lMaxLag) => {
       if (!isSystem || isExcludedGroup(groupId, "gmm_level")) return;
       const lo = Math.max(0, Math.floor(lMinLag ?? 1));
@@ -1872,7 +1995,6 @@ export function buildInstrumentSystem(transformedPanel, panelData, spec, subsetF
       }
     };
 
-    // Helper: add IV-style column(s) according to eq mode ("both" | "diff" | "level" | "split")
     const addIvBlock = (groupId, category, label, termColIdx, rawGetter, eqMode) => {
       if (isExcludedGroup(groupId, category)) return;
       const mode = isSystem ? eqMode || ivEqDefault : INSTRUMENT_EQUATIONS.DIFF;
@@ -1920,7 +2042,6 @@ export function buildInstrumentSystem(transformedPanel, panelData, spec, subsetF
         });
         registerColumn(groupId, category, false, `${label} (level)`, vals);
       } else if (mode === INSTRUMENT_EQUATIONS.SPLIT) {
-        // xtdpd div() + liv() style: separate column for diff and level
         const valsD = entityBlocks.map((blk) => {
           const out = new Float64Array(blk.stackedRows.length);
           for (let r = 0; r < blk.transRows.length; r++) out[r] = evalTransIv(blk, r);
@@ -1940,7 +2061,7 @@ export function buildInstrumentSystem(transformedPanel, panelData, spec, subsetF
       }
     };
 
-    // 1. GMM-style instruments for Dependent Variable Y
+    // 1. GMM-style instruments for Y
     const yGetter = (ent, slot) => panelData.getVarNumericAt(ent, panelData.depVar, slot);
     if (yInstrumentEq !== INSTRUMENT_EQUATIONS.LEVEL) {
       addGmmDiffBlock("gmm_diff_y", panelData.depVar, yGetter, yGmmMinLag, yGmmMaxLag);
@@ -1949,9 +2070,7 @@ export function buildInstrumentSystem(transformedPanel, panelData, spec, subsetF
       addGmmLevelBlock("gmm_level_y", panelData.depVar, yGetter, yLgmmMinLag, yLgmmMaxLag);
     }
 
-    // 2. Instruments for Structural Regressors (X, Factors, Polynomials, Interactions)
-    // Track which continuous base variables have already generated a GMM block so
-    // distributed lags (e.g. X and L1.X) don't duplicate identical GMM lag pyramids.
+    // 2. Instruments for Structural Regressors
     const gmmBaseAdded = new Set();
 
     for (let k = 0; k < terms.length; k++) {
@@ -1973,7 +2092,6 @@ export function buildInstrumentSystem(transformedPanel, panelData, spec, subsetF
         continue;
       }
 
-      // Endogenous or Predetermined -> GMM-style instruments
       const dedupKey = t.kind === "x" || t.kind === "x_lag" ? `x:${t.baseVar}` : t.key;
       if (gmmBaseAdded.has(dedupKey)) continue;
       gmmBaseAdded.add(dedupKey);
@@ -2029,7 +2147,6 @@ export function buildInstrumentSystem(transformedPanel, panelData, spec, subsetF
     );
   }
 
-  // Assemble dense per-entity Z_i (m_i x J_raw)
   let Z_byEntity = entityBlocks.map((blk, eIdx) => {
     const m = blk.stackedRows.length;
     const Zi = new Array(m);
@@ -2043,25 +2160,35 @@ export function buildInstrumentSystem(transformedPanel, panelData, spec, subsetF
     return Zi;
   });
 
-  // Optional PCA Reduction on GMM-style columns
-  const gmmColIndices = [];
+  // Optional Zero-Preserving Block-Separated PCA on GMM columns
+  const gmmDiffCols = [];
+  const gmmLevelCols = [];
   const ivColIndices = [];
   rawColumns.forEach((col, idx) => {
-    if (col.isGmm) gmmColIndices.push(idx);
-    else ivColIndices.push(idx);
+    if (col.isGmm) {
+      if (col.category === "gmm_level") gmmLevelCols.push(idx);
+      else gmmDiffCols.push(idx);
+    } else {
+      ivColIndices.push(idx);
+    }
   });
 
+  const totalGmmCols = gmmDiffCols.length + gmmLevelCols.length;
   let pcaInfo = {
     pcaApplied: false,
-    pcaOriginalGmmCols: gmmColIndices.length,
-    pcaRetainedCols: gmmColIndices.length,
+    pcaOriginalGmmCols: totalGmmCols,
+    pcaRetainedCols: totalGmmCols,
+    pcaDiffRetained: gmmDiffCols.length,
+    pcaLevelRetained: gmmLevelCols.length,
     pcaVarianceExplained: null
   };
 
-  if (usePca && !isAH && gmmColIndices.length > 1) {
+  if (usePca && !isAH && totalGmmCols > 1) {
     const pcaRes = applyPcaToGmmColumns(
       Z_byEntity,
-      gmmColIndices,
+      entityBlocks,
+      gmmDiffCols,
+      gmmLevelCols,
       ivColIndices,
       pcaOptions,
       terms.length
@@ -2071,13 +2198,15 @@ export function buildInstrumentSystem(transformedPanel, panelData, spec, subsetF
       pcaApplied: pcaRes.pcaApplied,
       pcaOriginalGmmCols: pcaRes.pcaOriginalGmmCols,
       pcaRetainedCols: pcaRes.pcaRetainedCols,
+      pcaDiffRetained: pcaRes.pcaDiffRetained,
+      pcaLevelRetained: pcaRes.pcaLevelRetained,
       pcaVarianceExplained: pcaRes.pcaVarianceExplained
     };
   }
 
   const finalJ = Z_byEntity[0] ? Z_byEntity[0][0].length : 0;
 
-  // Compute exact column rank of Z via Z'Z eigendecomposition
+  // Compute exact scale-invariant column rank of Z via equilibrated Z'Z
   const ZtZ = zeros(finalJ, finalJ);
   for (const Zi of Z_byEntity) {
     for (let r = 0; r < Zi.length; r++) {
@@ -2094,14 +2223,14 @@ export function buildInstrumentSystem(transformedPanel, panelData, spec, subsetF
   for (let a = 0; a < finalJ; a++) {
     for (let b = 0; b < a; b++) ZtZ[a][b] = ZtZ[b][a];
   }
-  const { rank: instrumentRank } = pinvSymmetric(ZtZ, 1e-11, true);
+  const { rank: instrumentRank } = pinvSymmetricEquilibrated(ZtZ, 1e-11, true);
 
   return {
     Z_byEntity,
     nInstrumentsRaw: rawColsCount,
     nInstrumentsFinal: finalJ,
     nInstrumentsRank: instrumentRank,
-    nGmmCols: gmmColIndices.length,
+    nGmmCols: totalGmmCols,
     nIvCols: ivColIndices.length,
     groups: Array.from(groupRegistry.values()),
     pcaInfo
@@ -2114,29 +2243,26 @@ export function buildInstrumentSystem(transformedPanel, panelData, spec, subsetF
 
 /**
  * Resolves effective H matrix type based on method, transform, and user selection.
+ * Normalizes h(3) -> h(2) on Difference GMM (no level equation).
  */
 export function resolveHMode(method, transform, hMode = DYNAMIC_H_MODES.AUTO) {
   if (method === DYNAMIC_GMM_METHODS.AH_LEVEL || method === DYNAMIC_GMM_METHODS.AH_DIFF) {
     return DYNAMIC_H_MODES.H1;
   }
   if (transform === DYNAMIC_TRANSFORMS.FOD) {
-    // Under FOD, transformed errors are orthogonal -> identity block is exact
     return DYNAMIC_H_MODES.H1;
   }
   if (hMode === DYNAMIC_H_MODES.AUTO) {
     return method === DYNAMIC_GMM_METHODS.SYSTEM
-      ? DYNAMIC_H_MODES.H3 // xtabond2 default for System GMM FD
-      : DYNAMIC_H_MODES.H2; // xtabond2 / xtdpd default for Difference GMM FD
+      ? DYNAMIC_H_MODES.H3
+      : DYNAMIC_H_MODES.H2;
+  }
+  if (method === DYNAMIC_GMM_METHODS.DIFFERENCE && hMode === DYNAMIC_H_MODES.H3) {
+    return DYNAMIC_H_MODES.H2;
   }
   return hMode;
 }
 
-/**
- * Builds entity-level gap-aware initial weighting matrix H_i.
- * - h(1): I
- * - h(2): block-diagonal [G_i, 0; 0, I] (STATA xtdpd / xtdpdsys / R plm parity)
- * - h(3): [G_i, D_i; D_i', I] (STATA xtabond2 System GMM FD default)
- */
 export function buildEntityHMatrix(blk, isSystem, useFod, hResolved) {
   const mD = blk.transRows.length;
   const mL = blk.levelRows.length;
@@ -2148,7 +2274,6 @@ export function buildEntityHMatrix(blk, isSystem, useFod, hResolved) {
 
   const H = zeros(m, m);
 
-  // Difference-Difference block G_i: 2 on diag, -1 on consecutive time slots (gap-aware)
   for (let a = 0; a < mD; a++) {
     H[a][a] = 2.0;
     const ta = blk.transRows[a].slot;
@@ -2162,12 +2287,10 @@ export function buildEntityHMatrix(blk, isSystem, useFod, hResolved) {
   }
 
   if (isSystem && mL > 0) {
-    // Level-Level block: Identity
     for (let a = 0; a < mL; a++) {
       H[mD + a][mD + a] = 1.0;
     }
 
-    // Off-diagonal Diff-Level block for h(3): Cov(eps_t - eps_{t-1}, eps_s) / sigma^2
     if (hResolved === DYNAMIC_H_MODES.H3) {
       for (let a = 0; a < mD; a++) {
         const td = blk.transRows[a].slot;
@@ -2192,9 +2315,6 @@ export function buildEntityHMatrix(blk, isSystem, useFod, hResolved) {
 // 8. CORE GMM ESTIMATOR (1-STEP, 2-STEP, ITERATED, WINDMEIJER 2005, AH-IV)
 // ============================================================================
 
-/**
- * Computes W = sum_i (Z_i' * e_i) * (Z_i' * e_i)' efficiently in O(N * (m_i*J + J^2)).
- */
 function computeOptimalWeightDenominator(Z_byEntity, e_byEntity, J) {
   const W = zeros(J, J);
   for (let i = 0; i < Z_byEntity.length; i++) {
@@ -2224,9 +2344,6 @@ function computeOptimalWeightDenominator(Z_byEntity, e_byEntity, J) {
   return W;
 }
 
-/**
- * Computes moment vector g = sum_i Z_i' * e_i (J x 1).
- */
 function computeMomentVector(Z_byEntity, e_byEntity, J) {
   const g = new Array(J).fill(0);
   for (let i = 0; i < Z_byEntity.length; i++) {
@@ -2243,30 +2360,22 @@ function computeMomentVector(Z_byEntity, e_byEntity, J) {
 }
 
 /**
- * Solves linear GMM step: beta = (S_ZX' A S_ZX)^+ S_ZX' A S_Zy
+ * Solves linear GMM step with scale-invariant diagonal equilibration:
+ * beta = (S_ZX' A S_ZX)^+ S_ZX' A S_Zy
  */
 function solveGmmStep(S_ZX, S_Zy, A) {
   const S_ZX_t = transpose(S_ZX);
-  const S_ZX_t_A = matMul(S_ZX_t, A); // K x J
-  const M = matMul(S_ZX_t_A, S_ZX); // K x K
-  const { inv: MInv, rank, isSingular } = pinvSymmetric(M, 1e-11, true);
-  const rhs = matVecMul(S_ZX_t_A, S_Zy); // K x 1
+  const S_ZX_t_A = matMul(S_ZX_t, A);
+  const M = matMul(S_ZX_t_A, S_ZX);
+  const { inv: MInv, rank, isSingular } = pinvSymmetricEquilibrated(M, 1e-11, true);
+  const rhs = matVecMul(S_ZX_t_A, S_Zy);
   const beta = matVecMul(MInv, rhs);
   return { beta, M, MInv, S_ZX_t_A, rank, isSingular };
 }
 
-/**
- * Computes Windmeijer (2005) derivative matrix D (K x K) using the fast
- * O(K * N * m_i * J) formulation (avoids forming K full J x J matrices).
- *
- * d_k = + M2^+ S_ZX' A2 * (sum_i Z_i' (x_{i,k} (e1_i' q_i) + e1_i (x_{i,k}' q_i)))
- * where q_i = Z_i * (A2 * g2).
- */
 function computeWindmeijerD(entityBlocks, Z_byEntity, ePrev_byEntity, gCurr, A_curr, MInv_curr, S_ZX_t_A_curr, K, J) {
-  const aVec = matVecMul(A_curr, gCurr); // J x 1
+  const aVec = matVecMul(A_curr, gCurr);
   const N = entityBlocks.length;
-
-  // Accumulate B_k * aVec for all k = 0..K-1 simultaneously
   const Ba = Array.from({ length: K }, () => new Float64Array(J));
 
   for (let i = 0; i < N; i++) {
@@ -2275,7 +2384,6 @@ function computeWindmeijerD(entityBlocks, Z_byEntity, ePrev_byEntity, gCurr, A_c
     const ei = ePrev_byEntity[i];
     const m = Zi.length;
 
-    // q_i = Z_i * aVec (m x 1) and s_i = e1_i' * q_i (scalar)
     const qi = new Float64Array(m);
     let si = 0;
     for (let r = 0; r < m; r++) {
@@ -2303,8 +2411,7 @@ function computeWindmeijerD(entityBlocks, Z_byEntity, ePrev_byEntity, gCurr, A_c
     }
   }
 
-  // D[:, k] = MInv_curr * S_ZX_t_A_curr * Ba[k]
-  const P = matMul(MInv_curr, S_ZX_t_A_curr); // K x J
+  const P = matMul(MInv_curr, S_ZX_t_A_curr);
   const D = zeros(K, K);
   for (let k = 0; k < K; k++) {
     const baK = Ba[k];
@@ -2317,13 +2424,6 @@ function computeWindmeijerD(entityBlocks, Z_byEntity, ePrev_byEntity, gCurr, A_c
   return D;
 }
 
-/**
- * Computes residual arrays from a given beta:
- * - stacked residuals e_i (matching Z_i)
- * - separated diff/trans and level residuals
- * - FD residuals specifically for Arellano-Bond AR(k) testing (works for FOD too!)
- * - full level composite & entity-demeaned idiosyncratic residuals (for CD / Normality / Plots)
- */
 function computeResidualsBundle(entityBlocks, beta) {
   const K = beta.length;
   const stackedByEntity = [];
@@ -2336,14 +2436,12 @@ function computeResidualsBundle(entityBlocks, beta) {
   let nTrans = 0;
   let nLevel = 0;
 
-  // For level pseudo-R^2 = Corr(y, yHat)^2
   const yAll = [];
   const yHatAll = [];
 
   for (let i = 0; i < entityBlocks.length; i++) {
     const blk = entityBlocks[i];
 
-    // Stacked residuals
     const eStack = new Array(blk.X.length);
     for (let r = 0; r < blk.X.length; r++) {
       let yh = 0;
@@ -2361,7 +2459,6 @@ function computeResidualsBundle(entityBlocks, beta) {
     }
     stackedByEntity.push(eStack);
 
-    // FD residuals for Arellano-Bond AR(k) test
     const fdRes = new Array(blk.X_fd.length);
     for (let r = 0; r < blk.X_fd.length; r++) {
       let yh = 0;
@@ -2376,7 +2473,6 @@ function computeResidualsBundle(entityBlocks, beta) {
       X_fd: blk.X_fd
     });
 
-    // Level composite & entity-demeaned idiosyncratic residuals across allLevelRows
     const comp = [];
     let meanE = 0;
     for (let r = 0; r < blk.X_allLevel.length; r++) {
@@ -2408,7 +2504,6 @@ function computeResidualsBundle(entityBlocks, beta) {
     );
   }
 
-  // Compute Level Pseudo-R^2 = Corr(y, yHat)^2
   let levelPseudoR2 = NaN;
   if (yAll.length > 2) {
     const n = yAll.length;
@@ -2451,8 +2546,6 @@ function computeResidualsBundle(entityBlocks, beta) {
 
 /**
  * Core Dynamic Panel GMM estimation routine.
- * Accepts either prebuilt `transformedPanel` (fast path for subset/comparison runs)
- * or builds it directly from `panelData` + `spec`.
  */
 export function fitDynamicGmmCore(panelData, spec, options = {}) {
   const {
@@ -2484,8 +2577,6 @@ export function fitDynamicGmmCore(panelData, spec, options = {}) {
   const hResolved = resolveHMode(method, transform, hMode);
   const effectiveStep = isAH ? DYNAMIC_STEPS.ONESTEP : step;
 
-  // Compute S_ZX = sum_i Z_i' X_i (J x K), S_Zy = sum_i Z_i' y_i (J x 1),
-  // and ZhZ = sum_i Z_i' H_i Z_i (J x J)
   const S_ZX = zeros(J, K);
   const S_Zy = new Array(J).fill(0);
   const ZhZ = zeros(J, J);
@@ -2501,7 +2592,6 @@ export function fitDynamicGmmCore(panelData, spec, options = {}) {
     const Hi = buildEntityHMatrix(blk, isSystem, useFod, hResolved);
     H_byEntity[i] = Hi;
 
-    // Accumulate S_ZX and S_Zy
     for (let r = 0; r < m; r++) {
       const zRow = Zi[r];
       const xRow = Xi[r];
@@ -2516,8 +2606,7 @@ export function fitDynamicGmmCore(panelData, spec, options = {}) {
       }
     }
 
-    // Accumulate Z_i' H_i Z_i
-    const HZi = matMul(Hi, Zi); // m x J
+    const HZi = matMul(Hi, Zi);
     for (let r = 0; r < m; r++) {
       const zRow = Zi[r];
       const hzRow = HZi[r];
@@ -2535,24 +2624,31 @@ export function fitDynamicGmmCore(panelData, spec, options = {}) {
   }
 
   // ---------------- STEP 1: ONE-STEP GMM ----------------
-  const { inv: A1, rank: rankA1 } = pinvSymmetric(ZhZ, 1e-11, true);
+  const { inv: A1, rank: rankA1 } = pinvSymmetricEquilibrated(ZhZ, 1e-11, true);
   const step1Solve = solveGmmStep(S_ZX, S_Zy, A1);
   const res1 = computeResidualsBundle(entityBlocks, step1Solve.beta);
   const g1 = computeMomentVector(Z_byEntity, res1.stackedByEntity, J);
 
-  // One-step homoskedastic residual variance sigma_1^2 (xtabond2 parity)
-  const denom1 = small ? Math.max(1, nObs - K) : Math.max(1, nObs);
-  let sigma1Sq;
+  // Separate sigma_1^2 for:
+  // (a) 1-Step Conventional VCE (uses nObs - K when small)
+  // (b) Sargan Overid Test (STATA xtabond2 exact formula: transformed residual variance, divisor N_trans)
+  const usesFdFactor2 = !useFod && hResolved !== DYNAMIC_H_MODES.H1;
+  const denomVce = small ? Math.max(1, nObs - K) : Math.max(1, nObs);
+  let sigma1SqVce;
   if (isSystem) {
-    sigma1Sq = res1.sumSqLevel / denom1;
-  } else if (!useFod && hResolved !== DYNAMIC_H_MODES.H1) {
-    // Diff-GMM FD with G_i (diag = 2) -> Var(Delta e) = 2 * sigma_eps^2
-    sigma1Sq = res1.sumSqTrans / (2.0 * denom1);
+    sigma1SqVce = res1.sumSqLevel / denomVce;
+  } else if (usesFdFactor2) {
+    sigma1SqVce = res1.sumSqTrans / (2.0 * denomVce);
   } else {
-    sigma1Sq = res1.sumSqTrans / denom1;
+    sigma1SqVce = res1.sumSqTrans / denomVce;
   }
 
-  const vcov1Conv = scaleMat(step1Solve.MInv, sigma1Sq);
+  const denomSargan = Math.max(1, res1.nTrans);
+  const sigma1SqSargan = usesFdFactor2
+    ? res1.sumSqTrans / (2.0 * denomSargan)
+    : res1.sumSqTrans / denomSargan;
+
+  const vcov1Conv = scaleMat(step1Solve.MInv, sigma1SqVce);
 
   // One-step Arellano (1987) Cluster-Robust VCE
   const W2 = computeOptimalWeightDenominator(Z_byEntity, res1.stackedByEntity, J);
@@ -2560,8 +2656,9 @@ export function fitDynamicGmmCore(panelData, spec, options = {}) {
   const vcov1RobRaw = matMul(matMul(step1Solve.MInv, meat1), step1Solve.MInv);
   const vcov1Rob = enforcePsdSymmetric(vcov1RobRaw).matrix;
 
-  // Compute Two-Step solution (always evaluated as well for Hansen J even in 1-step robust!)
-  const { inv: A2, rank: rankA2 } = pinvSymmetric(W2, 1e-11, true);
+  // Two-Step solution (always computed so Hansen J is also available in 1-step)
+  const { inv: A2, rank: rankA2 } = pinvSymmetricEquilibrated(W2, 1e-11, true);
+  const w2Singular = rankA2 < J;
   const step2Solve = solveGmmStep(S_ZX, S_Zy, A2);
   const res2 = computeResidualsBundle(entityBlocks, step2Solve.beta);
   const g2 = computeMomentVector(Z_byEntity, res2.stackedByEntity, J);
@@ -2594,6 +2691,7 @@ export function fitDynamicGmmCore(panelData, spec, options = {}) {
   let finalG = g2;
   let finalVcovUncorrected = step2Solve.MInv;
   let finalVcovRobust = vcov2Wc;
+  let finalWSingular = w2Singular;
   let iterations = 2;
   let converged = true;
   let iterWindmeijerFallback = false;
@@ -2617,12 +2715,13 @@ export function fitDynamicGmmCore(panelData, spec, options = {}) {
     let currW = W2;
     let currG = g2;
     let currRes = res2;
+    let currRankW = rankA2;
     converged = false;
     iterations = 2;
 
     for (let iter = 3; iter <= maxIter; iter++) {
       const Wk = computeOptimalWeightDenominator(Z_byEntity, prevRes.stackedByEntity, J);
-      const { inv: Ak } = pinvSymmetric(Wk, 1e-11, true);
+      const { inv: Ak, rank: rankWk } = pinvSymmetricEquilibrated(Wk, 1e-11, true);
       const solveK = solveGmmStep(S_ZX, S_Zy, Ak);
       const resK = computeResidualsBundle(entityBlocks, solveK.beta);
       const gK = computeMomentVector(Z_byEntity, resK.stackedByEntity, J);
@@ -2640,6 +2739,7 @@ export function fitDynamicGmmCore(panelData, spec, options = {}) {
       currW = Wk;
       currG = gK;
       currRes = resK;
+      currRankW = rankWk;
       prevBeta = solveK.beta;
 
       if (maxRelDiff < iterTol) {
@@ -2656,8 +2756,8 @@ export function fitDynamicGmmCore(panelData, spec, options = {}) {
     finalSZXtA = currSolve.S_ZX_t_A;
     finalG = currG;
     finalVcovUncorrected = currSolve.MInv;
+    finalWSingular = currRankW < J;
 
-    // Iterated Windmeijer VCE: (I - D)^-1 * M^+ * (I - D')^-1 (Hansen & Lee, 2021 / xtdpdgmm)
     const Dinf = computeWindmeijerD(
       entityBlocks,
       Z_byEntity,
@@ -2674,9 +2774,8 @@ export function fitDynamicGmmCore(panelData, spec, options = {}) {
       for (let c = 0; c < K; c++) IminusD[r][c] -= Dinf[r][c];
     }
 
-    // Solve (I - D)^-1 via SVD/normal equation if well-conditioned; else fallback to 2-step WC form
     const idtId = matMul(transpose(IminusD), IminusD);
-    const { inv: idtIdInv, rank: rankID } = pinvSymmetric(idtId, 1e-10, true);
+    const { inv: idtIdInv, rank: rankID } = pinvSymmetricEquilibrated(idtId, 1e-10, true);
     if (rankID === K) {
       const invIminusD = matMul(idtIdInv, transpose(IminusD));
       const vIterRaw = matMul(matMul(invIminusD, currSolve.MInv), transpose(invIminusD));
@@ -2692,21 +2791,22 @@ export function fitDynamicGmmCore(panelData, spec, options = {}) {
     }
   }
 
-  // Select active VCE & apply STATA xtabond2 small-sample scaling if requested
+  // Select active VCE & apply exact STATA xtabond2 / ivregress small-sample adjustment
   const isRobust = vce === DYNAMIC_VCE_MODES.ROBUST;
+  const hasConstant = terms.some((t) => t.isConstant);
   let activeVcov = isRobust ? finalVcovRobust : finalVcovUncorrected;
   let smallScaleFactor = 1.0;
   let dfDenom = null;
 
   if (small) {
     if (isRobust && nGroups > 1 && nObs > K) {
-      // Exact STATA xtabond2 small-sample robust adjustment
-      smallScaleFactor = (nObs / (nObs - K)) * (nGroups / (nGroups - 1));
+      // Exact STATA xtabond2 & ivregress small-sample cluster-robust scaling
+      smallScaleFactor = ((nObs - 1) / (nObs - K)) * (nGroups / (nGroups - 1));
       activeVcov = scaleMat(activeVcov, smallScaleFactor);
-      dfDenom = nGroups - 1;
+      // STATA xtabond2 uses df = G when noconstant, G - 1 when constant present; ivregress uses G - 1
+      dfDenom = hasConstant || isAH ? nGroups - 1 : nGroups;
     } else if (!isRobust && nObs > K) {
       dfDenom = nObs - K;
-      // Note: 1-step conventional sigma1Sq already used (nObs - K); 2-step/iterated scale by N/(N-K)
       if (effectiveStep !== DYNAMIC_STEPS.ONESTEP) {
         smallScaleFactor = nObs / (nObs - K);
         activeVcov = scaleMat(activeVcov, smallScaleFactor);
@@ -2714,7 +2814,6 @@ export function fitDynamicGmmCore(panelData, spec, options = {}) {
     }
   }
 
-  // Parameter inference
   const params = computeParamInference(finalBeta, activeVcov, {
     small,
     dfDenom,
@@ -2731,7 +2830,6 @@ export function fitDynamicGmmCore(panelData, spec, options = {}) {
     isTimeDummy: terms[idx].isTimeDummy
   }));
 
-  // Joint Wald tests (All non-constant regressors, Lagged Y only, Time Dummies only)
   const nonConstIndices = [];
   const lagYIndices = [];
   const timeDummyIndices = [];
@@ -2748,7 +2846,6 @@ export function fitDynamicGmmCore(panelData, spec, options = {}) {
       ? computeWaldTest(finalBeta, activeVcov, timeDummyIndices, { small, dfDenom })
       : null;
 
-  // Test H0: sum(alpha_p) = 1 (Unit-root / Non-stationarity persistence test)
   let waldPersistenceUnit = null;
   if (lagYIndices.length > 0) {
     const Runit = zeros(1, K);
@@ -2759,10 +2856,10 @@ export function fitDynamicGmmCore(panelData, spec, options = {}) {
     });
   }
 
-  // Overidentification objective values (used directly by Stage 2 Sargan / Hansen / Diff-in-Hansen)
+  // Overidentification objective values (exact STATA xtabond2 Sargan & Hansen J)
   const overidDf = Math.max(0, nInstrumentsRank - K);
   const sarganRaw =
-    sigma1Sq > 1e-18 ? Math.max(0, dot(g1, matVecMul(A1, g1)) / sigma1Sq) : NaN;
+    sigma1SqSargan > 1e-18 ? Math.max(0, dot(g1, matVecMul(A1, g1)) / sigma1SqSargan) : NaN;
   const hansenStep2Raw = Math.max(0, dot(g2, matVecMul(A2, g2)));
   const hansenFinalRaw =
     effectiveStep === DYNAMIC_STEPS.ITERATED
@@ -2801,8 +2898,10 @@ export function fitDynamicGmmCore(panelData, spec, options = {}) {
       iterations,
       converged,
       iterWindmeijerFallback,
+      w2Singular: finalWSingular,
       smallScaleFactor,
       dfDenom,
+      timeDummyRefLabel: panelData.timeDummyRefLabel,
       levelPseudoR2: finalRes.levelPseudoR2
     },
     beta: finalBeta,
@@ -2824,9 +2923,12 @@ export function fitDynamicGmmCore(panelData, spec, options = {}) {
       sarganStat: sarganRaw,
       hansenStat: hansenFinalRaw,
       hansenStep2Stat: hansenStep2Raw,
-      sigma1Sq,
+      sigma1Sq: sigma1SqVce,
+      sigma1SqVce,
+      sigma1SqSargan,
       rankA1,
-      rankA2
+      rankA2,
+      w2Singular: finalWSingular
     },
     residuals: finalRes,
     step1: {
@@ -2834,10 +2936,10 @@ export function fitDynamicGmmCore(panelData, spec, options = {}) {
       A1,
       M1Inv: step1Solve.MInv,
       g1,
-      sigma1Sq,
+      sigma1Sq: sigma1SqVce,
+      sigma1SqSargan,
       residuals: res1
     },
-    // Internal matrices exposed for Stage 2 diagnostics (AR(k), Diff-in-Hansen, Marginal Effects)
     internals: {
       transformed,
       instSys,
