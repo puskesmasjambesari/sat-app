@@ -13,7 +13,7 @@ export const RIBBON_CATEGORIES = [
       { id: "descriptive-stats", name: "Descriptive Statistics", engine: "js-sync", status: "ready", path: "../modules/descriptives/descriptiveStats.js" },
       { id: "normality", name: "Normality Tests", engine: "js-sync", status: "ready", path: "../modules/descriptives/normality.js" },
       { id: "validity", name: "Reliability & Agreement", engine: "js-sync", status: "ready", path: "../modules/descriptives/validity.js" },
-      { id: "viz-trend-plots", name: "Trend & Data Visualization", engine: "js-sync", status: "planned", path: "../modules/descriptives/vizTrendPlots.js" },
+      { id: "viz-trend-plots", name: "Trend & Data Visualization", engine: "js-sync", status: "ready", path: "../modules/descriptives/vizTrendPlots.js" },
       { id: "outlier-missing", name: "Outlier & Missing Data Diagnostics", engine: "js-sync", status: "planned", path: "../modules/descriptives/outlierMissing.js" }
     ]
   },
