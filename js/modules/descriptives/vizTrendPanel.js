@@ -1,11 +1,13 @@
 /**
  * js/modules/descriptives/vizTrendPanel.js
- * EViews-Style Hierarchical 2-Level Custom Panel for Trend & Data Visualization
+ * EViews-Style Hierarchical 2-Level Custom Panel for Trend & Data Visualization (v1.1)
  * Fully aligned with ConfigPanelUI (configPanel.js):
  *   - Reads/mutates config.custom ({ slots, options, custom })
- *   - Consumes { config, variables, rerender, clearErrors, toast }
- *   - High-specificity CSS guards for single-select dropdown height
- *   - 100% English UI, Checkbox-First with Color-Coded Scale Badges
+ *   - Dual-Box Variable Selection: Available Numeric Variables + Selected Series to Analyze
+ *     with order controls (↑/↓), quick remove (×), inline Dual Y-Axis [L|R] toggle,
+ *     and live Active Analysis Mapping summary card
+ *   - Explicit transformScope ('y-only' default | 'xy')
+ *   - High-specificity CSS guards against global .config-panel select/button rules
  */
 
 import { CHART_PALETTES } from '../../core/charts/chartCore.js';
@@ -66,11 +68,15 @@ export const GRAPH_FAMILIES = [
     }
 ];
 
-const STYLE_ID = 'sat-viz-trend-panel-style-v3';
+const STYLE_ID = 'sat-viz-trend-panel-style-v4';
 
 function injectPanelStyles() {
     if (typeof document === 'undefined' || document.getElementById(STYLE_ID)) return;
-    ['sat-viz-trend-panel-style', 'sat-viz-trend-panel-style-v2'].forEach((id) => {
+    [
+        'sat-viz-trend-panel-style',
+        'sat-viz-trend-panel-style-v2',
+        'sat-viz-trend-panel-style-v3'
+    ].forEach((id) => {
         const old = document.getElementById(id);
         if (old) old.remove();
     });
@@ -95,7 +101,7 @@ function injectPanelStyles() {
         .vtp-row { display:grid; grid-template-columns:1fr 1fr; gap:7px; align-items:end; }
         .vtp-row-3 { display:grid; grid-template-columns:1fr 1fr 1fr; gap:6px; align-items:end; }
 
-        /* High-specificity guards against global .config-panel select height overrides */
+        /* High-specificity guards against global .config-panel select/input height overrides */
         #config-panel .vtp-root select.vtp-select,
         .vtp-root select.vtp-select {
             display:block !important;
@@ -140,8 +146,9 @@ function injectPanelStyles() {
             box-shadow:0 0 0 2px rgba(37,99,235,0.12) !important;
         }
 
+        /* Available Variable Pool */
         .vtp-varbox {
-            max-height:156px; overflow-y:auto; border:1px solid #cbd5e1; border-radius:4px;
+            max-height:132px; overflow-y:auto; border:1px solid #cbd5e1; border-radius:4px;
             background:#ffffff; padding:3px; display:flex; flex-direction:column; gap:2px;
         }
         .vtp-varitem {
@@ -149,8 +156,65 @@ function injectPanelStyles() {
             cursor:pointer; user-select:none; min-width:0;
         }
         .vtp-varitem:hover { background:#f1f5f9; }
+        .vtp-varitem.is-checked { background:#eff6ff; }
         .vtp-varitem input[type="checkbox"] { margin:0; flex-shrink:0; width:auto !important; height:auto !important; }
         .vtp-varname { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-size:11.5px; }
+
+        /* Selected Series to Analyze Box */
+        .vtp-selected-box {
+            min-height:42px; max-height:132px; overflow-y:auto;
+            border:1px solid #93c5fd; border-radius:4px; background:#f8fbff;
+            padding:4px; display:flex; flex-direction:column; gap:3px;
+        }
+        .vtp-selected-empty {
+            font-size:11px; color:#64748b; text-align:center; padding:8px 6px; font-style:italic;
+        }
+        .vtp-sel-row {
+            display:flex; align-items:center; gap:5px; padding:3px 5px;
+            background:#ffffff; border:1px solid #dbeafe; border-radius:4px; min-width:0;
+        }
+        .vtp-sel-idx {
+            font-size:10px; font-weight:700; color:#1d4ed8; background:#dbeafe;
+            border-radius:3px; padding:1px 4px; flex-shrink:0; min-width:18px; text-align:center;
+        }
+        .vtp-sel-name {
+            flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;
+            font-size:11.5px; font-weight:600; color:#0f172a;
+        }
+        .vtp-sel-actions { display:flex; align-items:center; gap:2px; flex-shrink:0; }
+        .vtp-icon-btn {
+            width:20px !important; height:20px !important; min-width:20px !important; padding:0 !important;
+            display:inline-flex; align-items:center; justify-content:center;
+            border:1px solid #cbd5e1; border-radius:3px; background:#f8fafc; color:#334155;
+            font-size:10px; font-weight:700; cursor:pointer; line-height:1;
+        }
+        .vtp-icon-btn:hover:not(:disabled) { background:#e2e8f0; color:#0f172a; }
+        .vtp-icon-btn:disabled { opacity:0.35; cursor:not-allowed; }
+        .vtp-icon-btn.danger:hover { background:#fee2e2; border-color:#fca5a5; color:#b91c1c; }
+        .vtp-axis-btn {
+            height:20px !important; padding:0 5px !important; width:auto !important;
+            display:inline-flex; align-items:center; justify-content:center;
+            border:1px solid #93c5fd; border-radius:3px; background:#eff6ff; color:#1d4ed8;
+            font-size:9.5px; font-weight:700; cursor:pointer; line-height:1;
+        }
+        .vtp-axis-btn.right {
+            border-color:#fca5a5; background:#fef2f2; color:#b91c1c;
+        }
+
+        /* Active Analysis Mapping Summary Box */
+        .vtp-summary-box {
+            border:1px solid #cbd5e1; border-left:3px solid #1d4ed8; border-radius:4px;
+            background:#f8fafc; padding:6px 8px; display:flex; flex-direction:column; gap:3px;
+        }
+        .vtp-summary-title {
+            font-size:10.5px; font-weight:700; color:#1e3a8a; text-transform:uppercase; letter-spacing:0.3px;
+        }
+        .vtp-summary-grid {
+            display:grid; grid-template-columns:auto 1fr; gap:2px 8px; font-size:11px; line-height:1.35;
+        }
+        .vtp-summary-k { color:#64748b; font-weight:600; white-space:nowrap; }
+        .vtp-summary-v { color:#0f172a; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+
         .vtp-badge {
             font-size:9.5px; font-weight:700; padding:1px 5px; border-radius:3px;
             border:1px solid transparent; flex-shrink:0; line-height:1.25;
@@ -161,7 +225,7 @@ function injectPanelStyles() {
         .vtp-badge-mult { background:#fef3c7; color:#b45309; border-color:#fcd34d; }
         .vtp-btn-mini {
             background:#f1f5f9; border:1px solid #cbd5e1; border-radius:3px; color:#334155;
-            font-size:10px; font-weight:600; padding:2px 6px; cursor:pointer;
+            font-size:10px; font-weight:600; padding:2px 6px; cursor:pointer; width:auto !important;
         }
         .vtp-btn-mini:hover { background:#e2e8f0; }
         .vtp-check { display:flex; align-items:center; gap:6px; font-size:11.5px; color:#1e293b; cursor:pointer; }
@@ -170,7 +234,7 @@ function injectPanelStyles() {
         .vtp-pill-row { display:flex; flex-wrap:wrap; gap:4px; }
         .vtp-pill {
             padding:3px 7px; border-radius:4px; border:1px solid #cbd5e1; background:#f8fafc;
-            font-size:10.5px; font-weight:600; color:#334155; cursor:pointer;
+            font-size:10.5px; font-weight:600; color:#334155; cursor:pointer; width:auto !important;
         }
         .vtp-pill.active { background:#1d4ed8; border-color:#1d4ed8; color:#ffffff; }
         .vtp-hint { font-size:10.5px; color:#64748b; line-height:1.35; }
@@ -200,6 +264,7 @@ export function getDefaultCustomConfig() {
 
         // Series Transformation (Non-destructive)
         transform: 'level',
+        transformScope: 'y-only',  // 'y-only' (default) | 'xy'
         seasonalPeriod: 4,
         sortByX: true,
         aggMethod: 'mean',
@@ -270,14 +335,10 @@ export function getDefaultCustomConfig() {
     };
 }
 
-/**
- * Returns mutable reference to config.custom (aligns with ConfigPanelUI's { slots, options, custom }).
- */
 function resolveCustomState(rootConfig) {
     if (!rootConfig || typeof rootConfig !== 'object') {
         return getDefaultCustomConfig();
     }
-    // ConfigPanelUI wraps custom panel config under rootConfig.custom
     if ('slots' in rootConfig || 'options' in rootConfig || 'custom' in rootConfig) {
         if (!rootConfig.custom || typeof rootConfig.custom !== 'object') {
             rootConfig.custom = getDefaultCustomConfig();
@@ -301,8 +362,8 @@ function ensureConfigDefaults(cfg) {
 }
 
 function getVarBadgeInfo(v) {
-    const type = String(v.type || '').toLowerCase();
-    const measure = String(v.measure || '').toLowerCase();
+    const type = String(v?.type || '').toLowerCase();
+    const measure = String(v?.measure || '').toLowerCase();
     if (measure === 'ordinal' || measure === 'ord') return { text: 'Ord', cls: 'vtp-badge-ord' };
     if (measure === 'nominal' || measure === 'nom' || type === 'string' || type === 'text') return { text: 'Nom', cls: 'vtp-badge-nom' };
     if (measure === 'multiple' || measure === 'mult') return { text: 'Mult', cls: 'vtp-badge-mult' };
@@ -310,10 +371,10 @@ function getVarBadgeInfo(v) {
 }
 
 function isNumericVar(v) {
-    const t = String(v.type || '').toLowerCase();
+    const t = String(v?.type || '').toLowerCase();
     if (t === 'string' || t === 'text' || t === 'char' || t === 'boolean') return false;
     if (t === 'numeric' || t === 'number' || t === 'float' || t === 'integer') return true;
-    const m = String(v.measure || '').toLowerCase();
+    const m = String(v?.measure || '').toLowerCase();
     return m !== 'nominal';
 }
 
@@ -324,6 +385,7 @@ function createEl(tag, attrs = {}, children = []) {
         if (k === 'className') el.className = v;
         else if (k === 'textContent') el.textContent = v;
         else if (k === 'checked') el.checked = Boolean(v);
+        else if (k === 'disabled') el.disabled = Boolean(v);
         else if (k === 'value') el.value = v;
         else if (k.startsWith('on') && typeof v === 'function') el.addEventListener(k.slice(2).toLowerCase(), v);
         else el.setAttribute(k, String(v));
@@ -371,6 +433,7 @@ export function renderCustomPanel(container, ctx = {}) {
     const variables = Array.isArray(ctx.variables)
         ? ctx.variables
         : (Array.isArray(ctx.dataContext?.variables) ? ctx.dataContext.variables : []);
+    const varMetaMap = new Map(variables.map((v) => [v.name, v]));
     const cfg = resolveCustomState(ctx.config);
     const clearErrors = typeof ctx.clearErrors === 'function' ? ctx.clearErrors : (() => {});
 
@@ -397,23 +460,28 @@ export function renderCustomPanel(container, ctx = {}) {
         if (!activeFamilyObj.subTypes.some((st) => st.id === cfg.subType)) {
             cfg.subType = activeFamilyObj.subTypes[0].id;
         }
+        const activeSubObj = activeFamilyObj.subTypes.find((st) => st.id === cfg.subType) || activeFamilyObj.subTypes[0];
 
         const fam = cfg.graphFamily;
         const sub = cfg.subType;
+        const canDualY = fam === 'time-trend'
+            && cfg.multiSeriesMode === 'single'
+            && cfg.yVars.length > 1
+            && !['area-band', 'seasonal-subseries', 'panel-spaghetti'].includes(sub);
+
         const root = createEl('div', { className: 'vtp-root' });
 
         // =====================================================================
-        // SECTION 1: VARIABLE ROLES & DATA STRUCTURE (CHECKBOX-FIRST)
+        // SECTION 1: VARIABLE ROLES & SELECTED VARIABLES BOX
         // =====================================================================
         const searchInput = createEl('input', {
             type: 'text',
             className: 'vtp-input',
-            placeholder: 'Filter numeric series...',
+            placeholder: 'Filter available numeric variables...',
             value: cfg._searchVar || ''
         });
 
         const varListBox = createEl('div', { className: 'vtp-varbox' });
-        const countLabel = createEl('span', { textContent: `${cfg.yVars.length} selected`, className: 'vtp-hint' });
 
         const renderVarCheckboxes = () => {
             varListBox.innerHTML = '';
@@ -437,10 +505,12 @@ export function renderCustomPanel(container, ctx = {}) {
                         cfg.yVars = cfg.yVars.filter((n) => n !== v.name);
                         cfg.rightAxisVars = cfg.rightAxisVars.filter((n) => n !== v.name);
                     }
-                    countLabel.textContent = `${cfg.yVars.length} selected`;
                     notify(true);
                 });
-                varListBox.appendChild(createEl('label', { className: 'vtp-varitem', title: v.name }, [
+                varListBox.appendChild(createEl('label', {
+                    className: `vtp-varitem ${checked ? 'is-checked' : ''}`,
+                    title: v.name
+                }, [
                     cb,
                     createEl('span', { className: 'vtp-varname', textContent: v.name }),
                     createEl('span', { className: `vtp-badge ${badge.cls}`, textContent: badge.text })
@@ -453,10 +523,94 @@ export function renderCustomPanel(container, ctx = {}) {
             renderVarCheckboxes();
         });
 
+        // Dedicated Selected Variables to Analyze Box
+        const selectedBox = createEl('div', { className: 'vtp-selected-box' });
+        if (cfg.yVars.length === 0) {
+            selectedBox.appendChild(createEl('div', {
+                className: 'vtp-selected-empty',
+                textContent: 'No variables selected yet. Check variables above to add them here.'
+            }));
+        } else {
+            cfg.yVars.forEach((vName, idx) => {
+                const meta = varMetaMap.get(vName);
+                const badge = getVarBadgeInfo(meta);
+                const isRight = cfg.rightAxisVars.includes(vName);
+
+                const actions = [];
+                if (canDualY) {
+                    actions.push(createEl('button', {
+                        type: 'button',
+                        className: `vtp-axis-btn ${isRight ? 'right' : ''}`,
+                        title: isRight ? 'Assigned to Right Y-Axis (click to move Left)' : 'Assigned to Left Y-Axis (click to move Right)',
+                        textContent: isRight ? 'R-Y' : 'L-Y',
+                        onClick: () => {
+                            if (isRight) {
+                                cfg.rightAxisVars = cfg.rightAxisVars.filter((n) => n !== vName);
+                            } else {
+                                cfg.rightAxisVars.push(vName);
+                            }
+                            notify(true);
+                        }
+                    }));
+                }
+
+                actions.push(createEl('button', {
+                    type: 'button',
+                    className: 'vtp-icon-btn',
+                    title: 'Move up',
+                    disabled: idx === 0,
+                    textContent: '↑',
+                    onClick: () => {
+                        if (idx > 0) {
+                            const tmp = cfg.yVars[idx - 1];
+                            cfg.yVars[idx - 1] = cfg.yVars[idx];
+                            cfg.yVars[idx] = tmp;
+                            notify(true);
+                        }
+                    }
+                }));
+
+                actions.push(createEl('button', {
+                    type: 'button',
+                    className: 'vtp-icon-btn',
+                    title: 'Move down',
+                    disabled: idx === cfg.yVars.length - 1,
+                    textContent: '↓',
+                    onClick: () => {
+                        if (idx < cfg.yVars.length - 1) {
+                            const tmp = cfg.yVars[idx + 1];
+                            cfg.yVars[idx + 1] = cfg.yVars[idx];
+                            cfg.yVars[idx] = tmp;
+                            notify(true);
+                        }
+                    }
+                }));
+
+                actions.push(createEl('button', {
+                    type: 'button',
+                    className: 'vtp-icon-btn danger',
+                    title: `Remove ${vName}`,
+                    textContent: '×',
+                    onClick: () => {
+                        cfg.yVars = cfg.yVars.filter((n) => n !== vName);
+                        cfg.rightAxisVars = cfg.rightAxisVars.filter((n) => n !== vName);
+                        notify(true);
+                    }
+                }));
+
+                selectedBox.appendChild(createEl('div', { className: 'vtp-sel-row', title: vName }, [
+                    createEl('span', { className: 'vtp-sel-idx', textContent: `#${idx + 1}` }),
+                    createEl('span', { className: 'vtp-sel-name', textContent: vName }),
+                    createEl('span', { className: `vtp-badge ${badge.cls}`, textContent: badge.text }),
+                    createEl('div', { className: 'vtp-sel-actions' }, actions)
+                ]));
+            });
+        }
+
         const clearBtn = createEl('button', {
             type: 'button',
             className: 'vtp-btn-mini',
-            textContent: 'Clear',
+            textContent: 'Clear All',
             onClick: () => {
                 cfg.yVars = [];
                 cfg.rightAxisVars = [];
@@ -467,11 +621,21 @@ export function renderCustomPanel(container, ctx = {}) {
         const varSectionNodes = [
             createEl('div', { className: 'vtp-field' }, [
                 createEl('div', { className: 'vtp-label' }, [
-                    createEl('span', { textContent: 'Series / Y Variables (Numeric)' }),
-                    createEl('span', { style: 'display:flex;align-items:center;gap:6px;' }, [countLabel, clearBtn])
+                    createEl('span', { textContent: 'Available Numeric Variables' }),
+                    createEl('span', { className: 'vtp-hint', textContent: `${numericVars.length} available` })
                 ]),
                 searchInput,
                 varListBox
+            ]),
+            createEl('div', { className: 'vtp-field' }, [
+                createEl('div', { className: 'vtp-label' }, [
+                    createEl('span', { textContent: `Selected Series to Analyze (${cfg.yVars.length})` }),
+                    clearBtn
+                ]),
+                selectedBox,
+                canDualY
+                    ? createEl('span', { className: 'vtp-hint', textContent: 'Tip: Click [L-Y / R-Y] to assign Dual Y-Axis, or ↑/↓ to reorder.' })
+                    : null
             ])
         ];
 
@@ -491,7 +655,7 @@ export function renderCustomPanel(container, ctx = {}) {
 
         const grpTitle = (fam === 'time-trend' && sub === 'panel-spaghetti')
             ? 'Entity / Panel ID (Required)'
-            : 'Group / Color (Hue)';
+            : 'Group / Panel ID / Hue';
 
         varSectionNodes.push(createEl('div', { className: 'vtp-row' }, [
             createEl('div', { className: 'vtp-field' }, [
@@ -500,16 +664,43 @@ export function renderCustomPanel(container, ctx = {}) {
             ]),
             createEl('div', { className: 'vtp-field' }, [
                 createEl('span', { className: 'vtp-label', textContent: 'Facet / Small Multiples' }),
-                buildSelect(allVarOptions, cfg.facetVar, (val) => { cfg.facetVar = val; notify(false); })
+                buildSelect(allVarOptions, cfg.facetVar, (val) => { cfg.facetVar = val; notify(true); })
             ])
         ]));
 
         if (fam === 'xy-rel' && sub === 'bubble') {
             varSectionNodes.push(createEl('div', { className: 'vtp-field' }, [
                 createEl('span', { className: 'vtp-label', textContent: 'Bubble Size Variable (Positive Numeric)' }),
-                buildSelect(numVarOptions, cfg.sizeVar, (val) => { cfg.sizeVar = val; notify(false); })
+                buildSelect(numVarOptions, cfg.sizeVar, (val) => { cfg.sizeVar = val; notify(true); })
             ]));
         }
+
+        // Live Active Analysis Mapping Summary Box
+        const ySummaryTxt = cfg.yVars.length > 0
+            ? cfg.yVars.map((v) => (canDualY && cfg.rightAxisVars.includes(v) ? `${v} [R]` : v)).join(', ')
+            : '— (Select at least 1 numeric variable)';
+        const trSummaryTxt = cfg.transform === 'level'
+            ? 'Level (Raw)'
+            : `${cfg.transform.toUpperCase()} (${cfg.transformScope === 'xy' ? 'X & Y' : 'Y Only'}${cfg.groupVar ? ', Panel-Aware' : ''})`;
+
+        const summaryRows = [
+            ['Graph', `${activeFamilyObj.label} → ${activeSubObj.label}`],
+            ['Y Series', ySummaryTxt],
+            ['X / Time', cfg.xVar || (fam === 'xy-rel' && !cfg.xVar && cfg.yVars.length >= 2 ? `${cfg.yVars[0]} (auto from Y#1)` : 'Auto Index (1…N)')],
+            ['Group / ID', cfg.groupVar || '—'],
+            ['Facet By', cfg.facetVar || '—'],
+            ...(fam === 'xy-rel' && sub === 'bubble' ? [['Size', cfg.sizeVar || '— (Required)']] : []),
+            ['Transform', trSummaryTxt]
+        ];
+        const summaryGrid = createEl('div', { className: 'vtp-summary-grid' });
+        for (const [k, v] of summaryRows) {
+            summaryGrid.appendChild(createEl('span', { className: 'vtp-summary-k', textContent: `${k}:` }));
+            summaryGrid.appendChild(createEl('span', { className: 'vtp-summary-v', textContent: v, title: v }));
+        }
+        varSectionNodes.push(createEl('div', { className: 'vtp-summary-box' }, [
+            createEl('div', { className: 'vtp-summary-title', textContent: 'Active Analysis Mapping' }),
+            summaryGrid
+        ]));
 
         root.appendChild(buildCard('1. Variable Roles & Data Structure', true, varSectionNodes));
 
@@ -542,7 +733,7 @@ export function renderCustomPanel(container, ctx = {}) {
             ])
         ];
 
-        if (fam === 'time-trend' && cfg.yVars.length > 1 && sub !== 'area-band' && sub !== 'seasonal-subseries' && sub !== 'panel-spaghetti') {
+        if (fam === 'time-trend' && cfg.yVars.length > 1 && !['area-band', 'seasonal-subseries', 'panel-spaghetti'].includes(sub)) {
             graphNodes.push(createEl('div', { className: 'vtp-subbox' }, [
                 createEl('div', { className: 'vtp-row' }, [
                     createEl('div', { className: 'vtp-field' }, [
@@ -554,28 +745,9 @@ export function renderCustomPanel(container, ctx = {}) {
                     ]),
                     cfg.multiSeriesMode === 'small-multiples'
                         ? buildCheckbox('Shared Y-Axis Scale', cfg.sharedYScale, (v) => { cfg.sharedYScale = v; notify(false); })
-                        : createEl('span', { className: 'vtp-hint', textContent: 'Assign Right Y-Axis below if units differ.' })
+                        : createEl('span', { className: 'vtp-hint', textContent: 'Use [L-Y / R-Y] in Section 1 for Dual Y-Axis.' })
                 ])
             ]));
-
-            if (cfg.multiSeriesMode === 'single') {
-                const rightChecks = cfg.yVars.map((vName) => buildCheckbox(
-                    `${vName} → Right Y`,
-                    cfg.rightAxisVars.includes(vName),
-                    (checked) => {
-                        if (checked) {
-                            if (!cfg.rightAxisVars.includes(vName)) cfg.rightAxisVars.push(vName);
-                        } else {
-                            cfg.rightAxisVars = cfg.rightAxisVars.filter((n) => n !== vName);
-                        }
-                        notify(false);
-                    }
-                ));
-                graphNodes.push(createEl('div', { className: 'vtp-subbox' }, [
-                    createEl('span', { className: 'vtp-label', textContent: 'Dual Y-Axis Assignment (EViews)' }),
-                    createEl('div', { className: 'vtp-check-grid' }, rightChecks)
-                ]));
-            }
         }
 
         if (fam === 'multi-structure' && ['clustered-bar', 'stacked-bar', 'stacked-bar-100', 'stacked-area'].includes(sub)) {
@@ -614,7 +786,7 @@ export function renderCustomPanel(container, ctx = {}) {
         root.appendChild(buildCard('2. Graph Type & Layout (EViews Mode)', true, graphNodes));
 
         // =====================================================================
-        // SECTION 3: SERIES TRANSFORMATION (NON-DESTRUCTIVE, EVIEWS-STYLE)
+        // SECTION 3: SERIES TRANSFORMATION (NON-DESTRUCTIVE, PANEL-AWARE)
         // =====================================================================
         const needsSeason = cfg.transform === 'ds' || cfg.transform === 'yoy' || (fam === 'time-trend' && sub === 'seasonal-subseries');
         const transformNodes = [
@@ -648,6 +820,24 @@ export function renderCustomPanel(container, ctx = {}) {
                         : createEl('span', { className: 'vtp-hint', textContent: 'Non-destructive; DataStore unchanged.' }))
             ])
         ];
+
+        if (cfg.transform !== 'level' && fam === 'xy-rel') {
+            transformNodes.push(createEl('div', { className: 'vtp-field' }, [
+                createEl('span', { className: 'vtp-label', textContent: 'Apply Transform To' }),
+                buildSelect([
+                    { value: 'y-only', label: 'Y Series Only (Keep X Raw — Default)' },
+                    { value: 'xy', label: 'Both X and Y Variables' }
+                ], cfg.transformScope, (val) => { cfg.transformScope = val; notify(true); })
+            ]));
+        }
+
+        if (cfg.transform !== 'level' && cfg.groupVar && ['d1', 'd2', 'ds', 'pct', 'yoy', 'index100'].includes(cfg.transform)) {
+            transformNodes.push(createEl('span', {
+                className: 'vtp-hint',
+                textContent: `Panel-aware mode active: ${cfg.transform.toUpperCase()} is computed strictly within each "${cfg.groupVar}" entity.`
+            }));
+        }
+
         root.appendChild(buildCard('3. Series Transformation', false, transformNodes));
 
         // =====================================================================
