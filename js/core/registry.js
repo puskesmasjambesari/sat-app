@@ -1,520 +1,192 @@
 /**
- * registry.js — SAT v3.0 Module & Ribbon Taxonomy Registry
- * --------------------------------------------------------
- * Registers 10 Ribbon categories and 53 analytical modules with Lazy Loading.
- * All module paths are strictly relative to this file (safe for GitHub Pages & sub-directories).
+ * Module Registry — SAT v3.0 (100% English Taxonomy)
+ * Maps 10 Top Ribbon categories covering 53 statistical & econometric modules
+ * (22 ready, 31 planned) with lazy loading via dynamic ES module imports.
  */
-
 export const RIBBON_CATEGORIES = [
   {
     id: "descriptives",
     label: "Descriptives",
     requiresData: true,
+    icon: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="12" width="4" height="9"/><rect x="10" y="7" width="4" height="14"/><rect x="17" y="3" width="4" height="18"/></svg>`,
     modules: [
-      {
-        id: "descriptive-stats",
-        name: "Descriptive Statistics",
-        modulePath: "../modules/descriptives/descriptiveStats.js",
-        engine: "js-sync",
-        status: "ready"
-      },
-      {
-        id: "normality",
-        name: "Normality Tests",
-        modulePath: "../modules/descriptives/normality.js",
-        engine: "js-sync",
-        status: "ready"
-      },
-      {
-        id: "validity",
-        name: "Reliability & Agreement",
-        modulePath: "../modules/descriptives/validity.js",
-        engine: "js-sync",
-        status: "ready"
-      },
-      {
-        id: "viz-trend-plots",
-        name: "Trend & Data Visualization",
-        modulePath: "../modules/descriptives/vizTrendPlots.js",
-        engine: "js-sync",
-        status: "planned"
-      },
-      {
-        id: "outlier-missing",
-        name: "Outlier & Missing Data Diagnostics",
-        modulePath: "../modules/descriptives/outlierMissing.js",
-        engine: "js-sync",
-        status: "planned"
-      }
+      { id: "descriptive-stats", name: "Descriptive Statistics", engine: "js-sync", status: "ready", path: "../modules/descriptives/descriptiveStats.js" },
+      { id: "normality", name: "Normality Tests", engine: "js-sync", status: "ready", path: "../modules/descriptives/normality.js" },
+      { id: "validity", name: "Reliability & Agreement", engine: "js-sync", status: "ready", path: "../modules/descriptives/validity.js" },
+      { id: "viz-trend-plots", name: "Trend & Data Visualization", engine: "js-sync", status: "planned", path: "../modules/descriptives/vizTrendPlots.js" },
+      { id: "outlier-missing", name: "Outlier & Missing Data Diagnostics", engine: "js-sync", status: "planned", path: "../modules/descriptives/outlierMissing.js" }
     ]
   },
   {
     id: "hypothesis",
     label: "Hypothesis",
     requiresData: true,
+    icon: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 18c4 0 5-12 9-12s5 12 9 12"/><line x1="12" y1="6" x2="12" y2="18" stroke-dasharray="2 2"/></svg>`,
     modules: [
-      {
-        id: "one-sample-tests",
-        name: "One-Sample & Proportion Tests",
-        modulePath: "../modules/hypothesis/oneSampleTests.js",
-        engine: "js-sync",
-        status: "planned"
-      },
-      {
-        id: "independent-t-mw",
-        name: "Independent T-Test & Mann-Whitney",
-        modulePath: "../modules/hypothesis/independentTMW.js",
-        engine: "js-sync",
-        status: "ready"
-      },
-      {
-        id: "paired-t-wilcoxon",
-        name: "Paired T-Test & Wilcoxon",
-        modulePath: "../modules/hypothesis/pairedTWilcoxon.js",
-        engine: "js-sync",
-        status: "ready"
-      },
-      {
-        id: "anova-manova",
-        name: "ANOVA, MANOVA, ANCOVA & MANCOVA",
-        modulePath: "../modules/hypothesis/anovaManova.js",
-        engine: "js-sync",
-        status: "ready"
-      },
-      {
-        id: "rm-anova-manova",
-        name: "Repeated Measures ANOVA & MANOVA",
-        modulePath: "../modules/hypothesis/rmAnovaManova.js",
-        engine: "js-sync",
-        status: "ready"
-      },
-      {
-        id: "chi-square",
-        name: "Chi-Square & Crosstabs",
-        modulePath: "../modules/hypothesis/chiSquare.js",
-        engine: "js-sync",
-        status: "ready"
-      },
-      {
-        id: "pearson-partial-corr",
-        name: "Pearson & Partial Correlation",
-        modulePath: "../modules/hypothesis/pearsonPartialCorr.js",
-        engine: "js-sync",
-        status: "planned"
-      },
-      {
-        id: "spearman-kendall",
-        name: "Spearman & Kendall's Tau",
-        modulePath: "../modules/hypothesis/spearmanKendall.js",
-        engine: "js-sync",
-        status: "ready"
-      }
+      { id: "one-sample-tests", name: "One-Sample & Proportion Tests", group: "Mean & Proportion", engine: "js-sync", status: "planned", path: "../modules/hypothesis/oneSampleTests.js" },
+      { id: "independent-t-mw", name: "Independent T-Test & Mann-Whitney", group: "Mean & Proportion", engine: "js-sync", status: "ready", path: "../modules/hypothesis/independentTMW.js" },
+      { id: "paired-t-wilcoxon", name: "Paired T-Test & Wilcoxon", group: "Mean & Proportion", engine: "js-sync", status: "ready", path: "../modules/hypothesis/pairedTWilcoxon.js" },
+
+      { id: "anova-manova", name: "ANOVA, MANOVA, ANCOVA & MANCOVA", group: "Variance Models", engine: "js-sync", status: "ready", path: "../modules/hypothesis/anovaManova.js" },
+      { id: "rm-anova-manova", name: "Repeated Measures ANOVA & MANOVA", group: "Variance Models", engine: "js-sync", status: "ready", path: "../modules/hypothesis/rmAnovaManova.js" },
+
+      { id: "chi-square", name: "Chi-Square & Crosstabs", group: "Association & Correlation", engine: "js-sync", status: "ready", path: "../modules/hypothesis/chiSquare.js" },
+      { id: "pearson-partial-corr", name: "Pearson & Partial Correlation", group: "Association & Correlation", engine: "js-sync", status: "planned", path: "../modules/hypothesis/pearsonPartialCorr.js" },
+      { id: "spearman-kendall", name: "Spearman & Kendall's Tau", group: "Association & Correlation", engine: "js-sync", status: "ready", path: "../modules/hypothesis/spearmanKendall.js" }
     ]
   },
   {
     id: "regression",
     label: "Regression",
     requiresData: true,
+    icon: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="3" y1="20" x2="21" y2="4"/><circle cx="7" cy="14" r="1.5" fill="currentColor"/><circle cx="12" cy="13" r="1.5" fill="currentColor"/><circle cx="16" cy="7" r="1.5" fill="currentColor"/></svg>`,
     modules: [
-      {
-        id: "simple-linear-regression",
-        name: "Simple Linear Regression",
-        group: "Linear & IV",
-        modulePath: "../modules/regression/simpleLinear.js",
-        engine: "js-sync",
-        status: "ready"
-      },
-      {
-        id: "multiple-linear-regression",
-        name: "Multiple Linear Regression",
-        group: "Linear & IV",
-        modulePath: "../modules/regression/multipleLinear.js",
-        engine: "js-sync",
-        status: "ready"
-      },
-      {
-        id: "curve-estimation",
-        name: "Curve Estimation",
-        group: "Linear & IV",
-        modulePath: "../modules/regression/curveEstimation.js",
-        engine: "js-sync",
-        status: "ready"
-      },
-      {
-        id: "tsls-2sls",
-        name: "Two-Stage Least Squares (2SLS)",
-        group: "Linear & IV",
-        modulePath: "../modules/regression/tsls2sls.js",
-        engine: "js-sync",
-        status: "ready"
-      },
-      {
-        id: "quantile-robust-reg",
-        name: "Quantile & Robust Regression",
-        group: "Linear & IV",
-        modulePath: "../modules/regression/quantileRobustReg.js",
-        engine: "js-worker",
-        status: "planned"
-      },
-      {
-        id: "binary-logistic",
-        name: "Binary Logistic Regression",
-        group: "Categorical & Limited",
-        modulePath: "../modules/regression/binaryLogistic.js",
-        engine: "js-sync",
-        status: "ready"
-      },
-      {
-        id: "ordinal-regression",
-        name: "Ordinal Regression",
-        group: "Categorical & Limited",
-        modulePath: "../modules/regression/ordinalRegression.js",
-        engine: "js-worker",
-        status: "ready"
-      },
-      {
-        id: "multinomial-regression",
-        name: "Multinomial Regression",
-        group: "Categorical & Limited",
-        modulePath: "../modules/regression/multinomialRegression.js",
-        engine: "js-worker",
-        status: "ready"
-      },
-      {
-        id: "probit-tobit",
-        name: "Probit & Tobit Regression",
-        group: "Categorical & Limited",
-        modulePath: "../modules/regression/probitTobit.js",
-        engine: "js-worker",
-        status: "ready"
-      },
-      {
-        id: "glm",
-        name: "Generalized Linear Models (GLMz)",
-        group: "GLM, Survival & Process",
-        modulePath: "../modules/regression/glm.js",
-        engine: "js-worker",
-        status: "ready"
-      },
-      {
-        id: "survival-analysis",
-        name: "Survival Analysis",
-        group: "GLM, Survival & Process",
-        modulePath: "../modules/regression/survivalAnalysis.js",
-        engine: "js-worker",
-        status: "ready"
-      },
-      {
-        id: "mediation-moderation",
-        name: "Mediation & Moderation (PROCESS)",
-        group: "GLM, Survival & Process",
-        modulePath: "../modules/regression/mediationModeration.js",
-        engine: "js-worker",
-        status: "planned"
-      }
+      { id: "simple-linear-regression", name: "Simple Linear Regression", group: "Linear & IV", engine: "js-sync", status: "ready", path: "../modules/regression/simpleLinear.js" },
+      { id: "multiple-linear-regression", name: "Multiple Linear Regression", group: "Linear & IV", engine: "js-sync", status: "ready", path: "../modules/regression/multipleLinear.js" },
+      { id: "curve-estimation", name: "Curve Estimation", group: "Linear & IV", engine: "js-sync", status: "ready", path: "../modules/regression/curveEstimation.js" },
+      { id: "tsls-2sls", name: "Two-Stage Least Squares (2SLS)", group: "Linear & IV", engine: "js-sync", status: "ready", path: "../modules/regression/tsls2sls.js" },
+      { id: "mediation-moderation", name: "Mediation & Moderation (PROCESS)", group: "Linear & IV", engine: "js-worker", status: "planned", path: "../modules/regression/mediationModeration.js" },
+      { id: "quantile-robust-reg", name: "Quantile & Robust Regression", group: "Linear & IV", engine: "js-worker", status: "planned", path: "../modules/regression/quantileRobustReg.js" },
+
+      { id: "binary-logistic", name: "Binary Logistic Regression", group: "Categorical & Limited", engine: "js-sync", status: "ready", path: "../modules/regression/binaryLogistic.js" },
+      { id: "ordinal-regression", name: "Ordinal Regression", group: "Categorical & Limited", engine: "js-worker", status: "ready", path: "../modules/regression/ordinalRegression.js" },
+      { id: "multinomial-regression", name: "Multinomial Regression", group: "Categorical & Limited", engine: "js-worker", status: "ready", path: "../modules/regression/multinomialRegression.js" },
+      { id: "probit-tobit", name: "Probit & Tobit Regression", group: "Categorical & Limited", engine: "js-worker", status: "ready", path: "../modules/regression/probitTobit.js" },
+
+      { id: "glm", name: "Generalized Linear Models (GLM)", group: "GLM & Survival", engine: "js-worker", status: "ready", path: "../modules/regression/glm.js" },
+      { id: "survival-analysis", name: "Survival Analysis", group: "GLM & Survival", engine: "js-worker", status: "ready", path: "../modules/regression/survivalAnalysis.js" }
     ]
   },
   {
     id: "panel",
     label: "Panel Data",
     requiresData: true,
+    icon: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="4" width="18" height="16" rx="2"/><line x1="3" y1="10" x2="21" y2="10"/><line x1="9" y1="4" x2="9" y2="20"/></svg>`,
     modules: [
-      {
-        id: "static-panel",
-        name: "Panel Data Regression (CEM / FEM / REM)",
-        modulePath: "../modules/panel/staticPanel.js",
-        engine: "js-worker",
-        status: "ready"
-      },
-      {
-        id: "dynamic-gmm",
-        name: "Dynamic Panel GMM",
-        modulePath: "../modules/panel/dynamicGmm.js",
-        engine: "js-worker",
-        status: "ready"
-      }
+      { id: "static-panel", name: "Panel Data Regression (CEM / FEM / REM)", engine: "js-worker", status: "ready", path: "../modules/panel/staticPanel.js" },
+      { id: "dynamic-gmm", name: "Dynamic Panel GMM", engine: "js-worker", status: "ready", path: "../modules/panel/dynamicGmm.js" }
     ]
   },
   {
     id: "timeseries",
     label: "Time Series",
     requiresData: true,
+    icon: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="3 17 8 11 13 14 21 5"/><line x1="3" y1="20" x2="21" y2="20"/></svg>`,
     modules: [
-      {
-        id: "correlogram",
-        name: "Correlogram (ACF & PACF)",
-        group: "Diagnostics & Relationships",
-        modulePath: "../modules/timeseries/correlogram.js",
-        engine: "js-worker",
-        status: "planned"
-      },
-      {
-        id: "stationarity",
-        name: "Stationarity Tests",
-        group: "Diagnostics & Relationships",
-        modulePath: "../modules/timeseries/stationarity.js",
-        engine: "js-worker",
-        status: "ready"
-      },
-      {
-        id: "granger-causality",
-        name: "Granger Causality",
-        group: "Diagnostics & Relationships",
-        modulePath: "../modules/timeseries/grangerCausality.js",
-        engine: "js-worker",
-        status: "planned"
-      },
-      {
-        id: "cointegration",
-        name: "Cointegration Tests",
-        group: "Diagnostics & Relationships",
-        modulePath: "../modules/timeseries/cointegration.js",
-        engine: "js-worker",
-        status: "planned"
-      },
-      {
-        id: "decomposition-smoothing",
-        name: "Decomposition & Smoothing",
-        group: "Univariate, Smoothing & Volatility",
-        modulePath: "../modules/timeseries/decompositionSmoothing.js",
-        engine: "js-worker",
-        status: "planned"
-      },
-      {
-        id: "arima",
-        name: "ARIMA Modeling",
-        group: "Univariate, Smoothing & Volatility",
-        modulePath: "../modules/timeseries/arima.js",
-        engine: "js-worker",
-        status: "planned"
-      },
-      {
-        id: "arch-garch",
-        name: "ARCH / GARCH Volatility",
-        group: "Univariate, Smoothing & Volatility",
-        modulePath: "../modules/timeseries/archGarch.js",
-        engine: "js-worker",
-        status: "planned"
-      },
-      {
-        id: "ecm",
-        name: "Error Correction Model (ECM)",
-        group: "Dynamic & Multivariate Systems",
-        modulePath: "../modules/timeseries/ecm.js",
-        engine: "js-worker",
-        status: "planned"
-      },
-      {
-        id: "ardl",
-        name: "ARDL Modeling",
-        group: "Dynamic & Multivariate Systems",
-        modulePath: "../modules/timeseries/ardl.js",
-        engine: "js-worker",
-        status: "planned"
-      },
-      {
-        id: "var",
-        name: "Vector Autoregression (VAR)",
-        group: "Dynamic & Multivariate Systems",
-        modulePath: "../modules/timeseries/varModel.js",
-        engine: "js-worker",
-        status: "planned"
-      },
-      {
-        id: "vecm",
-        name: "Vector Error Correction Model (VECM)",
-        group: "Dynamic & Multivariate Systems",
-        modulePath: "../modules/timeseries/vecm.js",
-        engine: "js-worker",
-        status: "planned"
-      }
+      { id: "correlogram", name: "Correlogram (ACF & PACF)", group: "Diagnostics & Relationships", engine: "js-worker", status: "planned", path: "../modules/timeseries/correlogram.js" },
+      { id: "stationarity", name: "Stationarity Tests", group: "Diagnostics & Relationships", engine: "js-worker", status: "ready", path: "../modules/timeseries/stationarity.js" },
+      { id: "granger-causality", name: "Granger Causality", group: "Diagnostics & Relationships", engine: "js-worker", status: "planned", path: "../modules/timeseries/grangerCausality.js" },
+      { id: "cointegration", name: "Cointegration Tests", group: "Diagnostics & Relationships", engine: "js-worker", status: "planned", path: "../modules/timeseries/cointegration.js" },
+
+      { id: "decomposition-smoothing", name: "Decomposition & Smoothing", group: "Univariate, Smoothing & Volatility", engine: "js-sync", status: "planned", path: "../modules/timeseries/decompositionSmoothing.js" },
+      { id: "arima", name: "ARIMA Modeling", group: "Univariate, Smoothing & Volatility", engine: "js-worker", status: "planned", path: "../modules/timeseries/arima.js" },
+      { id: "arch-garch", name: "ARCH / GARCH Volatility", group: "Univariate, Smoothing & Volatility", engine: "js-worker", status: "planned", path: "../modules/timeseries/archGarch.js" },
+
+      { id: "ecm", name: "Error Correction Model (ECM)", group: "Dynamic & Multivariate Systems", engine: "js-worker", status: "planned", path: "../modules/timeseries/ecm.js" },
+      { id: "ardl", name: "ARDL Modeling", group: "Dynamic & Multivariate Systems", engine: "js-worker", status: "planned", path: "../modules/timeseries/ardl.js" },
+      { id: "var", name: "Vector Autoregression (VAR)", group: "Dynamic & Multivariate Systems", engine: "js-worker", status: "planned", path: "../modules/timeseries/varModel.js" },
+      { id: "vecm", name: "Vector Error Correction Model (VECM)", group: "Dynamic & Multivariate Systems", engine: "js-worker", status: "planned", path: "../modules/timeseries/vecm.js" }
     ]
   },
   {
     id: "multivariate",
     label: "Multivariate",
     requiresData: true,
+    icon: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="7" cy="8" r="2.5"/><circle cx="17" cy="7" r="2.5"/><circle cx="12" cy="17" r="2.5"/><circle cx="17" cy="16" r="2"/><line x1="9" y1="9.5" x2="11" y2="14.8"/><line x1="15.2" y1="8.8" x2="13.2" y2="14.8"/></svg>`,
     modules: [
-      {
-        id: "factor-analysis",
-        name: "Factor Analysis",
-        modulePath: "../modules/multivariate/factorAnalysis.js",
-        engine: "js-sync",
-        status: "planned"
-      },
-      {
-        id: "discriminant-analysis",
-        name: "Discriminant Analysis",
-        modulePath: "../modules/multivariate/discriminantAnalysis.js",
-        engine: "js-sync",
-        status: "planned"
-      },
-      {
-        id: "kmeans-cluster",
-        name: "K-Means Clustering",
-        modulePath: "../modules/multivariate/kmeansCluster.js",
-        engine: "js-worker",
-        status: "planned"
-      },
-      {
-        id: "hierarchical-cluster",
-        name: "Hierarchical Clustering",
-        modulePath: "../modules/multivariate/hierarchicalCluster.js",
-        engine: "js-worker",
-        status: "planned"
-      }
+      { id: "factor-analysis", name: "Factor Analysis", engine: "js-sync", status: "planned", path: "../modules/multivariate/factorAnalysis.js" },
+      { id: "discriminant-analysis", name: "Discriminant Analysis", engine: "js-sync", status: "planned", path: "../modules/multivariate/discriminantAnalysis.js" },
+      { id: "kmeans-cluster", name: "K-Means Clustering", engine: "js-worker", status: "planned", path: "../modules/multivariate/kmeansCluster.js" },
+      { id: "hierarchical-cluster", name: "Hierarchical Clustering", engine: "js-worker", status: "planned", path: "../modules/multivariate/hierarchicalCluster.js" }
     ]
   },
   {
     id: "sem",
     label: "SEM & Path",
     requiresData: true,
+    icon: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="6" cy="12" r="3"/><circle cx="18" cy="6" r="3"/><circle cx="18" cy="18" r="3"/><line x1="8.7" y1="10.7" x2="15.3" y2="7.3"/><line x1="8.7" y1="13.3" x2="15.3" y2="16.7"/></svg>`,
     modules: [
-      {
-        id: "path-analysis",
-        name: "Path Analysis",
-        modulePath: "../modules/sem/pathAnalysis.js",
-        engine: "js-sync",
-        status: "planned"
-      },
-      {
-        id: "pls-sem",
-        name: "PLS-SEM",
-        modulePath: "../modules/sem/plsSem.js",
-        engine: "js-worker",
-        status: "planned"
-      },
-      {
-        id: "cb-sem",
-        name: "CB-SEM",
-        modulePath: "../modules/sem/cbSem.js",
-        engine: "js-worker",
-        status: "planned"
-      }
+      { id: "path-analysis", name: "Path Analysis", engine: "js-sync", status: "planned", path: "../modules/sem/pathAnalysis.js" },
+      { id: "pls-sem", name: "PLS-SEM", engine: "js-worker", status: "planned", path: "../modules/sem/plsSem.js" },
+      { id: "cb-sem", name: "CB-SEM", engine: "js-worker", status: "planned", path: "../modules/sem/cbSem.js" }
     ]
   },
   {
     id: "causal",
     label: "Causal & Efficiency",
     requiresData: true,
+    icon: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 19V5"/><path d="M4 19h16"/><path d="M6 15l5-6 4 3 5-7"/><circle cx="11" cy="9" r="1.5" fill="currentColor"/><circle cx="20" cy="5" r="1.5" fill="currentColor"/></svg>`,
     modules: [
-      {
-        id: "dea-efficiency",
-        name: "Data Envelopment Analysis (DEA)",
-        modulePath: "../modules/causal/deaEfficiency.js",
-        engine: "js-worker",
-        status: "planned"
-      },
-      {
-        id: "did-event-study",
-        name: "Difference-in-Differences (DiD)",
-        modulePath: "../modules/causal/didEventStudy.js",
-        engine: "js-worker",
-        status: "planned"
-      },
-      {
-        id: "psm-matching",
-        name: "Propensity Score Matching (PSM)",
-        modulePath: "../modules/causal/psmMatching.js",
-        engine: "js-worker",
-        status: "planned"
-      }
+      { id: "dea-efficiency", name: "Data Envelopment Analysis (DEA)", engine: "js-worker", status: "planned", path: "../modules/causal/deaEfficiency.js" },
+      { id: "did-event-study", name: "Difference-in-Differences (DiD)", engine: "js-worker", status: "planned", path: "../modules/causal/didEventStudy.js" },
+      { id: "psm-matching", name: "Propensity Score Matching (PSM)", engine: "js-worker", status: "planned", path: "../modules/causal/psmMatching.js" }
     ]
   },
   {
-    id: "quality",
+    id: "quality-meta",
     label: "Quality & Meta",
     requiresData: true,
+    icon: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="12" y1="3" x2="12" y2="21" stroke-dasharray="2 2"/><line x1="5" y1="7" x2="15" y2="7"/><rect x="8.5" y="5.5" width="3" height="3" fill="currentColor"/><line x1="8" y1="12" x2="19" y2="12"/><rect x="12" y="10.5" width="3" height="3" fill="currentColor"/><polygon points="12,16 16,18.5 12,21 8,18.5" fill="currentColor"/></svg>`,
     modules: [
-      {
-        id: "meta-analysis",
-        name: "Meta-Analysis",
-        modulePath: "../modules/quality/metaAnalysis.js",
-        engine: "js-worker",
-        status: "planned"
-      },
-      {
-        id: "spc-quality",
-        name: "Quality Control (SPC)",
-        modulePath: "../modules/quality/spcQuality.js",
-        engine: "js-sync",
-        status: "planned"
-      }
+      { id: "meta-analysis", name: "Meta-Analysis", engine: "js-sync", status: "planned", path: "../modules/quality/metaAnalysis.js" },
+      { id: "spc-quality", name: "Quality Control (SPC)", engine: "js-sync", status: "planned", path: "../modules/quality/spcQuality.js" }
     ]
   },
   {
     id: "utilities",
     label: "Utilities",
     requiresData: false,
+    icon: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="4" y="3" width="16" height="18" rx="2"/><line x1="8" y1="7" x2="16" y2="7"/><line x1="8" y1="11" x2="10" y2="11"/><line x1="14" y1="11" x2="16" y2="11"/><line x1="8" y1="15" x2="10" y2="15"/><line x1="14" y1="15" x2="16" y2="15"/></svg>`,
     modules: [
-      {
-        id: "sample-size",
-        name: "Minimum Sample Size",
-        modulePath: "../modules/utilities/sampleSize.js",
-        engine: "js-sync",
-        requiresData: false,
-        status: "planned"
-      },
-      {
-        id: "data-transform",
-        name: "Data Transform & Compute",
-        modulePath: "../modules/utilities/dataTransform.js",
-        engine: "js-sync",
-        requiresData: true,
-        status: "planned"
-      },
-      {
-        id: "dist-calculator",
-        name: "Distribution & Critical Tables",
-        modulePath: "../modules/utilities/distCalculator.js",
-        engine: "js-sync",
-        requiresData: false,
-        status: "planned"
-      }
+      { id: "sample-size", name: "Minimum Sample Size", engine: "js-sync", requiresData: false, status: "planned", path: "../modules/utilities/sampleSize.js" },
+      { id: "data-transform", name: "Data Transform & Compute", engine: "js-sync", requiresData: true, status: "planned", path: "../modules/utilities/dataTransform.js" },
+      { id: "dist-calculator", name: "Distribution & Critical Tables", engine: "js-sync", requiresData: false, status: "planned", path: "../modules/utilities/distCalculator.js" }
     ]
   }
 ];
 
-const moduleIndex = new Map();
-const loadedModules = new Map();
+class ModuleRegistry {
+  constructor() {
+    this._categories = RIBBON_CATEGORIES;
+    this._categoryIndex = new Map();
+    this._moduleIndex = new Map();
+    this._loadedCache = new Map();
 
-for (const cat of RIBBON_CATEGORIES) {
-  for (const mod of cat.modules) {
-    moduleIndex.set(mod.id, {
-      ...mod,
-      categoryId: cat.id,
-      categoryLabel: cat.label,
-      requiresData: mod.requiresData !== undefined ? mod.requiresData : cat.requiresData
-    });
+    for (const cat of this._categories) {
+      this._categoryIndex.set(cat.id, cat);
+      for (const mod of cat.modules) {
+        const requiresData = mod.requiresData !== undefined ? mod.requiresData : cat.requiresData !== false;
+        this._moduleIndex.set(mod.id, { ...mod, categoryId: cat.id, requiresData });
+      }
+    }
+  }
+
+  getCategories() {
+    return this._categories;
+  }
+
+  getCategory(catId) {
+    return this._categoryIndex.get(catId) || null;
+  }
+
+  getModuleMeta(moduleId) {
+    return this._moduleIndex.get(moduleId) || null;
+  }
+
+  async loadModule(moduleId) {
+    if (this._loadedCache.has(moduleId)) {
+      return this._loadedCache.get(moduleId);
+    }
+    const meta = this.getModuleMeta(moduleId);
+    if (!meta || meta.status !== "ready" || !meta.path) {
+      return null;
+    }
+    const moduleUrl = new URL(meta.path, import.meta.url);
+    const imported = await import(moduleUrl.href);
+    const definition = imported.default;
+    this._loadedCache.set(moduleId, definition);
+    return definition;
   }
 }
 
-export function getCategories() {
-  return RIBBON_CATEGORIES;
-}
-
-export function getModuleMeta(moduleId) {
-  return moduleIndex.get(moduleId) || null;
-}
-
-export function getAllModules() {
-  return Array.from(moduleIndex.values());
-}
-
-export async function loadModule(moduleId) {
-  const meta = moduleIndex.get(moduleId);
-  if (!meta) {
-    throw new Error(`Module "${moduleId}" is not registered.`);
-  }
-  if (meta.status !== "ready") {
-    throw new Error(`Module "${meta.name}" is currently planned and not yet available.`);
-  }
-  if (loadedModules.has(moduleId)) {
-    return loadedModules.get(moduleId);
-  }
-  const resolvedUrl = new URL(meta.modulePath, import.meta.url).href;
-  const imported = await import(resolvedUrl);
-  const mod = imported?.default || imported;
-  loadedModules.set(moduleId, mod);
-  return mod;
-}
+export const registry = new ModuleRegistry();
