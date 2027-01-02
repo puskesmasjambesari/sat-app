@@ -1,6 +1,6 @@
 /**
- * correlogram.js — SAT Correlogram (ACF, PACF, Q-Stat, CCF & Panel) Module
- * ------------------------------------------------------------------------
+ * correlogram.js — SAT Correlogram (ACF, PACF, Q-Stat, CCF & Panel) Module (v1.0.1)
+ * ---------------------------------------------------------------------------------
  * Compact 2-Mode Custom Panel (EViews 13, SPSS, JASP, STATA, R & Python parity):
  *  - Mode 1: Time Series
  *      Defaults checked: Correlogram Table (ACF, PACF, Ljung-Box Q) + ACF/PACF SVG Plot
@@ -14,6 +14,11 @@
  *      Optional: Two-Way / Overall Demean, Compare All Levels (+ optional ln),
  *                Entity-Clustered Robust SE & z-Stat, Cross-Section ACF Dispersion Summary,
  *                Panel Squared Series (ARCH), Panel CCF, EViews Side-by-Side Layout
+ *
+ * Revisions (v1.0.1):
+ *  1. Automatic duplicate Time / Period Index detection notice in Time Series mode.
+ *  2. Technical small-T within/two-way demeaning (-1/(T-1) Nickell effect) footnote on Panel Q tables.
+ *  3. Unified transformation tags (Level/1st/2nd Diff, ln, Δs) across all table & chart titles.
  *
  * 100% Vanilla JS ES6+ (Web Worker safe; zero DOM access at top-level or inside run()).
  */
@@ -103,6 +108,15 @@ function diffLabelFromOption(testIn) {
   if (testIn === "diff1") return "1st Difference";
   if (testIn === "diff2") return "2nd Difference";
   return "Level";
+}
+
+function formatTransformSummary(c, isPanel = false) {
+  const parts = [diffLabelFromOption(c.testIn)];
+  if (c.logTransform) parts.push("ln");
+  if (!isPanel && c.seasonalDiff && Number(c.seasonalPeriod) >= 2) {
+    parts.push(`Δ${Math.floor(Number(c.seasonalPeriod))}`);
+  }
+  return parts.join(", ");
 }
 
 function seMethodLabel(m) {
@@ -300,6 +314,22 @@ function buildPanelCorrTable(id, title, pCorr, includeRobust, includeBoxPierce) 
     );
   }
 
+  const footnotes = [
+    `Note. Gap-aware entity-boundary-safe Panel Correlogram. N = ${pCorr.nUnits} units; T range = ${pCorr.minT}–${pCorr.maxT} ` +
+    `(${pCorr.isBalanced ? "Balanced" : "Unbalanced"}); Total obs = ${pCorr.n}; Demeaning: ${demeanModeLabel(pCorr.demeanMode)}; ` +
+    `${pCorr.ciLevel}% pooled bound = ±${pCorr.ciBoundWhiteNoise.toFixed(4)}.` +
+    (includeRobust ? " Cluster-robust SE computed via entity-level influence functions." : "")
+  ];
+
+  // Technical note on finite-T within/two-way demeaning (-1/(T-1) mechanical correlation)
+  if ((pCorr.demeanMode === "within" || pCorr.demeanMode === "twoway") && pCorr.maxT <= 25) {
+    const nickellApprox = (-1 / Math.max(2, pCorr.maxT - 1)).toFixed(3);
+    footnotes.push(
+      `Technical note (small-T demeaning): Within-entity / two-way demeaning introduces a finite-T mechanical correlation of ` +
+      `approximately -1/(T-1) (≈ ${nickellApprox} at T = ${pCorr.maxT}), which can inflate pooled Ljung-Box / Box-Pierce Q statistics on short panels.`
+    );
+  }
+
   return {
     id,
     type: "table",
@@ -325,16 +355,11 @@ function buildPanelCorrTable(id, title, pCorr, includeRobust, includeBoxPierce) 
       }
       return obj;
     }),
-    footnotes: [
-      `Note. Gap-aware entity-boundary-safe Panel Correlogram. N = ${pCorr.nUnits} units; T range = ${pCorr.minT}–${pCorr.maxT} ` +
-      `(${pCorr.isBalanced ? "Balanced" : "Unbalanced"}); Total obs = ${pCorr.n}; Demeaning: ${demeanModeLabel(pCorr.demeanMode)}; ` +
-      `${pCorr.ciLevel}% pooled bound = ±${pCorr.ciBoundWhiteNoise.toFixed(4)}.` +
-      (includeRobust ? " Cluster-robust SE computed via entity-level influence functions." : "")
-    ]
+    footnotes
   };
 }
 
-function buildMultiTransformTable(id, title, panels, ciLevel) {
+function buildMultiTransformTable(id, title, panels, ciLevel, extraNote = "") {
   const valid = panels.filter((p) => p.ok && p.rows && p.rows.length > 0);
   if (valid.length === 0) return null;
 
@@ -358,15 +383,18 @@ function buildMultiTransformTable(id, title, panels, ciLevel) {
     rows.push(row);
   }
 
+  const footnotes = [
+    `Note. Showing first ${maxLagsShown} lags side-by-side across transformations. Asterisk (*) denotes correlation exceeding the ${ciLevel}% confidence bound.`
+  ];
+  if (extraNote) footnotes.push(extraNote);
+
   return {
     id,
     type: "table",
     title,
     columns: cols,
     rows,
-    footnotes: [
-      `Note. Showing first ${maxLagsShown} lags side-by-side across transformations. Asterisk (*) denotes correlation exceeding the ${ciLevel}% confidence bound.`
-    ]
+    footnotes
   };
 }
 
@@ -405,7 +433,7 @@ export default {
     category: "timeseries",
     engine: "js-worker",
     requiresData: true,
-    version: "1.0.0",
+    version: "1.0.1",
     customPanel: true
   },
 
@@ -536,7 +564,6 @@ export default {
           renderSlotBox("tsTimeVar", "Time / Period Index (Optional)", "Leave empty to preserve row order, or add 1 time column", c.tsTimeVar ? [c.tsTimeVar] : [], selCount === 1 && !c.tsTimeVar, false)
         ].join("");
 
-    // Section 1: Transformation & Lag Specification
     const specSection = renderSection("spec", "1. Correlogram of & Lag Specification", [
       renderSelect("testIn", "Correlogram of (EViews)", c.testIn, [
         { value: "level", label: "Level" },
@@ -567,7 +594,6 @@ export default {
       ]) : ""
     ].join(""));
 
-    // Section 2: Primary Outputs & Comparison
     const outputSection = renderSection("outputs", "2. Tables, Plots & Multi-Level Comparison", [
       renderCheckbox("showCorrTable", "Correlogram table (ACF, PACF, Ljung-Box Q)", c.showCorrTable),
       renderCheckbox("showCorrPlot", "ACF & PACF correlogram plot (SVG)", c.showCorrPlot, true),
@@ -585,7 +611,6 @@ export default {
       c.compareAllLevels ? renderCheckbox("showMultiGridPlot", "Multi-panel comparison grid plots (SVG)", c.showMultiGridPlot, false, true) : ""
     ].join(""));
 
-    // Section 3: Advanced Diagnostics (Portmanteau, ARCH, CCF, Panel Robust)
     const advSection = renderSection("advanced", "3. Advanced Diagnostics (STATA / SPSS / EViews)", [
       renderCheckbox("includeBoxPierce", "Add Box-Pierce Q statistic column", c.includeBoxPierce),
       !isPanel ? renderCheckbox("showWhiteNoiseSummary", "White-Noise Summary (LB, BP, McLeod-Li, Bartlett B)", c.showWhiteNoiseSummary, true) : "",
@@ -803,6 +828,7 @@ export default {
     const plotLayout = c.plotLayout === "eviews" ? "eviews" : "stacked";
     const seasHighlight = Boolean(c.highlightSeasonal);
     const seasCycle = seasHighlight ? Number(c.seasonalHighlightPeriod) || 12 : (c.seasonalDiff ? Number(c.seasonalPeriod) || 4 : 0);
+    const transformTag = formatTransformSummary(c, isPanel);
 
     const blocks = [];
     let totalUsed = 0;
@@ -814,6 +840,28 @@ export default {
     if (!isPanel) {
       const varNames = c.tsVars || [];
       runtime?.reportProgress?.("Extracting time series...");
+
+      // UX safeguard: detect duplicate Time / Period Index values (e.g., stacked panel data in TS mode)
+      if (c.tsTimeVar) {
+        const tCol = dataContext.getColumn(c.tsTimeVar) || [];
+        const seen = new Set();
+        let dupCount = 0;
+        for (let i = 0; i < tCol.length; i++) {
+          const raw = tCol[i];
+          if (raw === null || raw === undefined || raw === "") continue;
+          const key = String(raw).trim();
+          if (seen.has(key)) dupCount++;
+          else seen.add(key);
+        }
+        if (dupCount > 0) {
+          blocks.push({
+            id: "ntc_dup_time_id",
+            type: "notice",
+            level: "warning",
+            message: `Time / Period Index '${c.tsTimeVar}' contains ${dupCount} duplicate period value(s) (${seen.size} unique periods across ${seen.size + dupCount} rows). Sorting by duplicated timestamps interleaves cross-sections; switch to Panel Data mode for panel datasets.`
+          });
+        }
+      }
 
       const commonPack = (c.useBalancedSample || (c.showCcf && varNames.length >= 2))
         ? prepareCommonSampleSeries(dataContext, varNames, {
@@ -854,7 +902,7 @@ export default {
         blocks.push({
           id: "tbl_corr_ts_desc",
           type: "table",
-          title: `Descriptive Statistics (${diffLabelFromOption(c.testIn)}${c.logTransform ? ", ln" : ""})`,
+          title: `Descriptive Statistics (${transformTag})`,
           columns: [
             { key: "series", label: "Series", align: "left", format: "text" },
             { key: "n", label: "T", align: "right", format: "integer" },
@@ -875,14 +923,13 @@ export default {
         });
       }
 
-      // Per-series Correlogram, White-Noise Summary, Multi-Transform, Squared, Plots
       const wnRows = [];
       const wnPlots = [];
 
       for (let idx = 0; idx < seriesList.length; idx++) {
         const s = seriesList[idx];
         const sid = safeId(s.name);
-        const tag = `${s.name} (${diffLabelFromOption(c.testIn)}${c.logTransform ? ", ln" : ""})`;
+        const tag = `${s.name} (${transformTag})`;
         runtime?.reportProgress?.(`Computing correlogram for ${s.name} (${idx + 1}/${seriesList.length})...`);
 
         if (c.showCorrTable || c.showCorrPlot) {
@@ -931,13 +978,12 @@ export default {
               title: `Time Series Trajectory — ${tag}`,
               renderType: "svg",
               svg,
-              footnotes: [`Note. T = ${s.nUsed} observations.`]
+              footnotes: [`Note. T = ${s.nUsed} observations (${transformTag}).`]
             });
           }
         }
 
         if (c.compareAllLevels) {
-          // Always extract clean raw level values for multi-transform comparison (so raw + ln work simultaneously)
           const rawPack = extractTimeSeries(dataContext, s.name, {
             timeVar: c.tsTimeVar || null,
             logTransform: false,
@@ -958,12 +1004,25 @@ export default {
             blocks.push({ id: `ntc_mt_${sid}_${wIdx}`, type: "notice", level: "warning", message: `${s.name}: ${wp.error}` });
           });
 
-          const mtTbl = buildMultiTransformTable(`tbl_mt_${sid}`, `Multi-Level Correlogram Comparison — ${s.name}`, multiPanels, ciLevel);
+          const mtTitleSuffix = c.seasonalDiff && Number(c.seasonalPeriod) >= 2
+            ? ` (Seasonal Diff Δ${Math.floor(Number(c.seasonalPeriod))})`
+            : "";
+          const mtExtraNote = c.seasonalDiff && Number(c.seasonalPeriod) >= 2
+            ? `Seasonal differencing (Δ${Math.floor(Number(c.seasonalPeriod))}) applied prior to Level, 1st, and 2nd regular differences.`
+            : "";
+
+          const mtTbl = buildMultiTransformTable(
+            `tbl_mt_${sid}`,
+            `Multi-Level Correlogram Comparison — ${s.name}${mtTitleSuffix}`,
+            multiPanels,
+            ciLevel,
+            mtExtraNote
+          );
           if (mtTbl) blocks.push(mtTbl);
 
           if (c.showMultiGridPlot) {
             const svgAcf = buildMultiTransformGridSvg(multiPanels, {
-              title: `Transformation Comparison — ${s.name}`,
+              title: `Transformation Comparison — ${s.name}${mtTitleSuffix}`,
               metric: "acf",
               highlightSeasonal: seasHighlight
             });
@@ -971,14 +1030,14 @@ export default {
               blocks.push({
                 id: `plt_mt_acf_${sid}`,
                 type: "chart",
-                title: `Multi-Level ACF Comparison — ${s.name}`,
+                title: `Multi-Level ACF Comparison — ${s.name}${mtTitleSuffix}`,
                 renderType: "svg",
                 svg: svgAcf,
-                footnotes: [`Note. ACF across Level, 1st Difference, and 2nd Difference${c.compareIncludeLog ? " (Original & ln)" : ""}.`]
+                footnotes: [`Note. ACF across Level, 1st Difference, and 2nd Difference${c.compareIncludeLog ? " (Original & ln)" : ""}${mtTitleSuffix}.`]
               });
             }
             const svgPacf = buildMultiTransformGridSvg(multiPanels, {
-              title: `Transformation Comparison — ${s.name}`,
+              title: `Transformation Comparison — ${s.name}${mtTitleSuffix}`,
               metric: "pacf",
               highlightSeasonal: seasHighlight
             });
@@ -986,10 +1045,10 @@ export default {
               blocks.push({
                 id: `plt_mt_pacf_${sid}`,
                 type: "chart",
-                title: `Multi-Level PACF Comparison — ${s.name}`,
+                title: `Multi-Level PACF Comparison — ${s.name}${mtTitleSuffix}`,
                 renderType: "svg",
                 svg: svgPacf,
-                footnotes: [`Note. PACF across Level, 1st Difference, and 2nd Difference${c.compareIncludeLog ? " (Original & ln)" : ""}.`]
+                footnotes: [`Note. PACF across Level, 1st Difference, and 2nd Difference${c.compareIncludeLog ? " (Original & ln)" : ""}${mtTitleSuffix}.`]
               });
             }
           }
@@ -1055,7 +1114,7 @@ export default {
         blocks.push({
           id: "tbl_wn_summary",
           type: "table",
-          title: `White-Noise Portmanteau & Spectral Summary (${diffLabelFromOption(c.testIn)})`,
+          title: `White-Noise Portmanteau & Spectral Summary (${transformTag})`,
           columns: [
             { key: "series", label: "Series", align: "left", format: "text" },
             { key: "maxLag", label: "Lags", align: "right", format: "integer" },
@@ -1070,13 +1129,12 @@ export default {
           ],
           rows: wnRows,
           footnotes: [
-            "Note. H0: Series is white noise (no serial correlation for LB/BP/Bartlett B; no ARCH effects for McLeod-Li Q²). Bartlett's B follows Kolmogorov-Smirnov cumulative periodogram distribution (STATA wntestb)."
+            `Note. Specification: ${transformTag}. H0: Series is white noise (no serial correlation for LB/BP/Bartlett B; no ARCH effects for McLeod-Li Q²). Bartlett's B follows Kolmogorov-Smirnov cumulative periodogram distribution (STATA wntestb).`
           ]
         });
         blocks.push(...wnPlots);
       }
 
-      // Cross-Correlogram (CCF) for pairs when >= 2 variables
       if (c.showCcf && varNames.length >= 2 && commonPack) {
         let pairCount = 0;
         const maxPairs = 6;
@@ -1093,14 +1151,14 @@ export default {
             pairCount++;
             if (ccf.ok) {
               const pid = `${safeId(sx.name)}_${safeId(sy.name)}`;
-              blocks.push(buildCcfTable(`tbl_ccf_${pid}`, `Cross-Correlogram (CCF): ${sx.name} vs ${sy.name}`, ccf));
+              blocks.push(buildCcfTable(`tbl_ccf_${pid}`, `Cross-Correlogram (CCF): ${sx.name} vs ${sy.name} (${transformTag})`, ccf));
               if (c.showCcfPlot) {
-                const svg = buildCcfSvg(ccf);
+                const svg = buildCcfSvg(ccf, { title: `Cross-Correlogram: Corr(${sx.name}_t, ${sy.name}_{t+k}) — ${transformTag}` });
                 if (svg) {
                   blocks.push({
                     id: `plt_ccf_${pid}`,
                     type: "chart",
-                    title: `Cross-Correlogram Plot: ${sx.name} vs ${sy.name}`,
+                    title: `Cross-Correlogram Plot: ${sx.name} vs ${sy.name} (${transformTag})`,
                     renderType: "svg",
                     svg,
                     footnotes: [`Note. Common balanced sample T = ${ccf.n}; ${ciLevel}% white-noise confidence band = ±${ccf.bound.toFixed(4)}.`]
@@ -1123,7 +1181,7 @@ export default {
 
       return {
         title: "Correlogram Analysis (Time Series)",
-        subtitle: `${diffLabelFromOption(c.testIn)}${c.logTransform ? " | ln" : ""} | ${varNames.length} series`,
+        subtitle: `${transformTag} | ${varNames.length} series`,
         meta: { nUsed: totalUsed, nExcluded: totalExcluded },
         blocks
       };
@@ -1139,7 +1197,7 @@ export default {
     for (let idx = 0; idx < panelVars.length; idx++) {
       const vName = panelVars[idx];
       const sid = safeId(vName);
-      const tag = `${vName} (${diffLabelFromOption(c.testIn)}${c.logTransform ? ", ln" : ""})`;
+      const tag = `${vName} (${transformTag})`;
       runtime?.reportProgress?.(`Computing gap-aware Panel Correlogram for ${vName} (${idx + 1}/${panelVars.length})...`);
 
       const panel = preparePanelSeries(dataContext, c.panelEntityVar, c.panelTimeVar, vName, {
@@ -1281,7 +1339,13 @@ export default {
             });
           }
         }
-        const mtTbl = buildMultiTransformTable(`tbl_pmt_${sid}`, `Panel Multi-Level Correlogram Comparison — ${vName}`, multiPanels, ciLevel);
+        const mtTbl = buildMultiTransformTable(
+          `tbl_pmt_${sid}`,
+          `Panel Multi-Level Correlogram Comparison — ${vName}`,
+          multiPanels,
+          ciLevel,
+          `Demeaning method: ${demeanModeLabel(demeanMode)}.`
+        );
         if (mtTbl) blocks.push(mtTbl);
 
         if (c.showMultiGridPlot) {
@@ -1304,7 +1368,6 @@ export default {
       }
     }
 
-    // Panel Cross-Correlogram (CCF)
     if (c.showCcf && builtPanels.length >= 2) {
       let pairCount = 0;
       const maxPairs = 6;
@@ -1318,14 +1381,14 @@ export default {
           pairCount++;
           if (pCcf.ok) {
             const pid = `${safeId(pCcf.xName)}_${safeId(pCcf.yName)}`;
-            blocks.push(buildCcfTable(`tbl_pccf_${pid}`, `Panel Cross-Correlogram (CCF): ${pCcf.xName} vs ${pCcf.yName}`, pCcf));
+            blocks.push(buildCcfTable(`tbl_pccf_${pid}`, `Panel Cross-Correlogram (CCF): ${pCcf.xName} vs ${pCcf.yName} (${transformTag})`, pCcf));
             if (c.showCcfPlot) {
-              const svg = buildCcfSvg(pCcf, { title: `Panel Cross-Correlogram: Corr(${pCcf.xName}_it, ${pCcf.yName}_{i,t+k})` });
+              const svg = buildCcfSvg(pCcf, { title: `Panel Cross-Correlogram: Corr(${pCcf.xName}_it, ${pCcf.yName}_{i,t+k}) — ${transformTag}` });
               if (svg) {
                 blocks.push({
                   id: `plt_pccf_${pid}`,
                   type: "chart",
-                  title: `Panel Cross-Correlogram Plot: ${pCcf.xName} vs ${pCcf.yName}`,
+                  title: `Panel Cross-Correlogram Plot: ${pCcf.xName} vs ${pCcf.yName} (${transformTag})`,
                   renderType: "svg",
                   svg,
                   footnotes: [`Note. Gap-aware Panel CCF (${demeanModeLabel(demeanMode)}); N = ${pCcf.nUnits} units, obs = ${pCcf.n}.`]
@@ -1339,7 +1402,7 @@ export default {
 
     return {
       title: "Panel Correlogram Analysis",
-      subtitle: `${diffLabelFromOption(c.testIn)} | ${demeanModeLabel(demeanMode)} | Entity: ${c.panelEntityVar}, Time: ${c.panelTimeVar}`,
+      subtitle: `${transformTag} | ${demeanModeLabel(demeanMode)} | Entity: ${c.panelEntityVar}, Time: ${c.panelTimeVar}`,
       meta: { nUsed: totalUsed, nExcluded: totalExcluded },
       blocks
     };
