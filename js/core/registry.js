@@ -73,7 +73,7 @@ export const RIBBON_CATEGORIES = [
     requiresData: true,
     icon: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="3 17 8 11 13 14 21 5"/><line x1="3" y1="20" x2="21" y2="20"/></svg>`,
     modules: [
-      { id: "correlogram", name: "Correlogram (ACF & PACF)", group: "Diagnostics & Relationships", engine: "js-worker", status: "planned", path: "../modules/timeseries/correlogram.js" },
+      { id: "correlogram", name: "Correlogram (ACF & PACF)", group: "Diagnostics & Relationships", engine: "js-worker", status: "ready", path: "../modules/timeseries/correlogram.js" },
       { id: "stationarity", name: "Stationarity Tests", group: "Diagnostics & Relationships", engine: "js-worker", status: "ready", path: "../modules/timeseries/stationarity.js" },
       { id: "granger-causality", name: "Granger Causality", group: "Diagnostics & Relationships", engine: "js-worker", status: "planned", path: "../modules/timeseries/grangerCausality.js" },
       { id: "cointegration", name: "Cointegration Tests", group: "Diagnostics & Relationships", engine: "js-worker", status: "planned", path: "../modules/timeseries/cointegration.js" },
