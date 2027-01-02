@@ -1,4 +1,4 @@
-# SPEC.md — Statistikian Analytic Tools (SAT) v3.1
+# SPEC.md — Statistikian Analytic Tools (SAT) v3.2
 
 Dokumen ini adalah kontrak arsitektur tunggal (*Single Source of Truth*) untuk pengembangan, integrasi **53 modul analitik (10 kategori Ribbon)**, pengujian di GitHub Pages, dan migrasi hosting **SAT (Statistikian Analytic Tools)**. Seluruh sesi pengembangan lintas percakapan wajib mematuhi spesifikasi ini.
 
@@ -12,14 +12,14 @@ Dokumen ini adalah kontrak arsitektur tunggal (*Single Source of Truth*) untuk p
 * **Kebijakan Output:** Murni menyajikan hasil komputasi statistik (tabel berstandar APA, matriks, grafik vektor SVG, dan catatan teknis estimasi). **Dilarang menyertakan** kolom kesimpulan otomatis, narasi interpretasi hasil, atau penjelasan teori.
 * **Kebijakan Opsi Default:** Opsi konfigurasi yang tercentang secara *default* hanya mencakup fitur standar yang aktif secara bawaan di SPSS, JASP, EViews, STATA, R, atau Python.
 
-## 2. Struktur Direktori Proyek (Baseline Terverifikasi v3.1)
+## 2. Struktur Direktori Proyek (Baseline Terverifikasi v3.2)
 
 ```text
 sat-app/
 ├── .nojekyll                        # Wajib: menonaktifkan filter Jekyll di GitHub Pages
 ├── favicon.svg                      # Ikon vektor aplikasi (tertaut di index.html)
 ├── index.html                       # Entry point tunggal (App Shell bergaya JASP + Reference Banner)
-├── SPEC.md                          # Dokumen kontrak arsitektur ini (v3.1)
+├── SPEC.md                          # Dokumen kontrak arsitektur ini (v3.2)
 ├── css/
 │   ├── tokens.css                   # Variabel warna, tipografi, dimensi layout (--sidebar-width: 30%)
 │   ├── layout.css                   # Top Bar, Ribbon, Dropdown Groups, Welcome, Modal, Split-Pane (30%)
@@ -40,8 +40,10 @@ sat-app/
     │   ├── registry.js              # Pendaftaran 10 kategori Ribbon (53 modul) & Lazy Loader (`export const registry`)
     │   ├── runner.js                # Execution Adapter seragam (js-sync, js-worker, webr)
     │   ├── webrRuntime.js           # Lazy Singleton WebR (jalan terakhir, PostMessage)
-    │   ├── charts/                  # Shared SVG Chart Core (dibangun saat modul viz-trend-plots)
-    │   │   └── chartCore.js         # Skala sumbu, multi-panel grid, dual Y-axis, legenda, anotasi
+    │   ├── charts/                  # Shared SVG Chart Core (Terverifikasi v3.2 — Reusable lintas modul)
+    │   │   ├── chartCore.js         # Palet (EViews/APA/Okabe-Ito/Seaborn/Minitab), nice ticks, dual Y-axis, multi-panel grid, legenda, anotasi
+    │   │   ├── vizMathCore.js       # Zero-DOM stats graphics math (univariate & panel-aware transforms, Hist, KDE, Boxplot, ECDF, QQ/PP, 6 Curve Fits, MA, LOESS, O(T) HP Filter, Ellipse, Corr)
+    │   │   └── vizRenderers.js      # 7 High-Level SVG Builders (Time/Trend, Distribution/Raincloud, Scatter/Joint, SPLOM, Bar/Area, Heatmap, Parallel Profile)
     │   └── math/                    # Shared Math Core untuk seluruh modul Vanilla JS
     │       ├── linalg.js            # Matriks, solveLinear, invertMatrix, Cholesky, QR, OLS-QR, Jacobi Eigen
     │       ├── distributions.js     # logGamma, GammaP, BetaI(x, a, b), Normal/t/Chi2/F PDF/CDF/P/Quantile
@@ -59,7 +61,8 @@ sat-app/
         │   ├── descriptiveStats.js  # status: "ready"
         │   ├── normality.js         # status: "ready"
         │   ├── validity.js          # status: "ready" (Label UI: Reliability & Agreement)
-        │   ├── vizTrendPlots.js     # status: "planned" (Trend & Data Visualization)
+        │   ├── vizTrendPanel.js     # Custom Panel EViews 2-Level + Dual-Box Active Variable Selector
+        │   ├── vizTrendPlots.js     # status: "ready" (v1.1 — Trend & Data Visualization)
         │   └── outlierMissing.js    # status: "planned" (Outlier & Missing Data Diagnostics)
         ├── hypothesis/
         │   ├── oneSampleTests.js    # status: "planned" (One-Sample & Proportion Tests)
@@ -149,6 +152,10 @@ Modul baru dilarang menduplikasi fungsi inversi matriks atau distribusi probabil
 * **`js/core/math/linalg.js`:** `zeros`, `identity`, `cloneMatrix`, `transpose`, `dot`, `matMul`, `matVecMul`, `addMat`, `subMat`, `scaleMat`, `trace`, `solveLinear`, `invertMatrix`, `cholesky`, `qrDecomposition`, `olsSolveQR`, `jacobiEigen`.
 * **`js/core/math/distributions.js`:** `logGamma`, `regularizedGammaP`, `regularizedIncompleteBeta(x, a, b)` *(urutan argumen: `x` di posisi pertama)*, `normalPDF`, `normalCDF`, `normalQuantile`, `studentTCDF`, `studentTPValueTwoTailed`, `studentTQuantile`, `chiSquareCDF`, `chiSquarePValue`, `chiSquareQuantile`, `fCDF`, `fPValue`, `fQuantile`.
 * **`js/core/math/optimizers.js`:** `createSeededRNG`, `nelderMead`, `runIRLS`, `runBootstrap`.
+* **Reusable Visualization & Statistical Graphics Core (`js/core/charts/`)** *(terverifikasi paritas 4–6 digit R Studio, SPSS, EViews 13, JASP, Minitab & Python)*:
+  * `chartCore.js`: `CHART_PALETTES`, `getPalette`, `getSeriesColor`, `getSeriesDash`, `getSeriesMarker`, `computeNiceTicks` (Linear & Log10), `createScale`, `createBandScale`, `selectVisibleCategoryTicks`, `computeMultiPanelGrid`, `buildSvgWrapper`, `renderAxesFrame` (Single & Dual Y-Axis), `renderMarker`, `renderPolylinePath`, `renderAreaPath`, `renderBandPath`, `renderReferenceLines`, `renderShadedRegions`, `renderAnnotationBox`, `renderLegend`.
+  * `vizMathCore.js` *(Zero-DOM, aman untuk `js-sync` & `js-worker`)*: `computeQuantile` (SPSS Type 6, R Type 7, Tukey Hinges), `computeSummaryStats` (unbiased $G_1$/$G_2$, `SD = NaN` saat $N \le 1$), `applySeriesTransform`, `applyPanelSeriesTransform` (within-entity lag/base transforms), `computeHistogramBins` (FD/Scott/Sturges/Sqrt/Fixed), `computeKDE` (Gaussian Silverman `bw.nrd0` & Epanechnikov), `computeBoxplotStats` (Tukey/SPSS $1.5\times$/$3\times$ IQR & Notched CI), `computeECDF` (95% DKW band), `computeQQPPPoints` (Blom/Rankit/Hazen + 95% pointwise envelope), `fitParametricTrend` (6 kurva parametrik + 95% CI/PI + pelacakan domain $\le 0$), `computeMovingAverage` (Centered $2\times k$, Trailing, EMA), `computeLoessSmooth`, `computeHpFilter` (Cholesky pentadiagonal eksak $O(T)$), `computeConfidenceEllipse`, `computeCorrelationMatrix` (Pearson & Spearman), `computeGroupIntervals`, `computeSeasonalSubseries`.
+  * `vizRenderers.js`: `renderTimeTrendSvg` (Line/Area/Area Band/Bar/Spike/Mixed/Seasonal Subseries/Panel Spaghetti/Dual Y/Small Multiples/HP 2-Panel), `renderDistributionSvg` (Histogram/KDE/Boxplot/Violin/Raincloud/Strip/ECDF/QQ-PP/Interval Error), `renderScatterJointSvg` (Scatter/Connected/Bubble/Joint Marginal), `renderMatrixSplomSvg`, `renderCategoricalSvg`, `renderHeatmapSvg`, `renderParallelProfileSvg`.
 * **Reusable Hypothesis/GLM, Regression & Panel Engines:** `glmCore.js`, `glmDiagnostics.js`, `glmPlots.js`, `chiSquareCore.js`, `linearCore.js`, `linearDiagnostics.js`, `linearPlots.js`, `curveCore.js`, `ivCore.js`, `binaryGlmCore.js`, `binaryGlmDiagnostics.js`, `ordinalCore.js`, `ordinalDiagnostics.js`, `multinomialCore.js`, `multinomialDiagnostics.js`, `tobitCore.js`, `probitBioassayCore.js`, `probitTobitDiagnostics.js`, `glzCore.js`, `glzDiagnostics.js`, `survivalCore.js`, `survivalParametricCore.js`, `survivalDiagnostics.js`, `panelData.js`, `panelVce.js`, `panelCoreEstimators.js`, `panelAdvancedEstimators.js`, `panelDiagnostics.js`, `panelPlots.js`, `dynamicGmmCore.js`, `dynamicGmmDiagnostics.js`, `dynamicGmmPlots.js`.
 * **Reusable Time Series Modules (`js/modules/timeseries/`)** *(terverifikasi paritas 6–16 digit EViews 13, SPSS, STATA, R & Python)*:
   * `tsCore.js`: `buildSortedTimeOrder`, `differenceSeries`, `seasonalDifferenceSeries`, `extractTimeSeries` (`baseForDiff`), `prepareCommonSampleSeries`, `computeSeriesDescriptives`, `computeInfoCriteria`, `computeModifiedInfoCriteria`, `fitTsOls`, `computeSubsetFTest`, `computeSchwertMaxLag`, `evaluateKernelWeight`, `computeLongRunVariance` (Bartlett/Parzen/QS, NW Auto/Fixed, Andrews, Fixed, AR(1) Prewhitening), `computeSpectralArLrv`, `mackinnonCriticalValues` ($m = 1 \dots 6$), `mackinnonPValue` (3-titik Lagrange), `mackinnonZPValue` ($m = 1 \dots 6$), `computeCorrelogram`, `computeTsResidualDiagnostics`.
@@ -172,14 +179,14 @@ Modul baru dilarang menduplikasi fungsi inversi matriks atau distribusi probabil
 
 ## 5. Taksonomi Menu Top Ribbon (10 Kategori — 53 Modul)
 
-Seluruh kategori Ribbon berstatus *disabled* sebelum dataset dimuat, kecuali kategori bertanda `requiresData: false` (**Utilities** — dengan validasi per modul untuk `data-transform`). Progress saat ini: **23 / 53 modul `ready`**.
+Seluruh kategori Ribbon berstatus *disabled* sebelum dataset dimuat, kecuali kategori bertanda `requiresData: false` (**Utilities** — dengan validasi per modul untuk `data-transform`). Progress saat ini: **24 / 53 modul `ready`**.
 
 | Kategori | Sub-Menu Analisis (ID Modul) | Path Target (`js/modules/...`) | Target Engine | Status |
 | :--- | :--- | :--- | :--- | :--- |
 | **Descriptives** | Descriptive Statistics (`descriptive-stats`) | `descriptives/descriptiveStats.js` | `js-sync` | `ready` |
 |  | Normality Tests (`normality`) | `descriptives/normality.js` | `js-sync` | `ready` |
 |  | Reliability & Agreement (`validity`) | `descriptives/validity.js` | `js-sync` | `ready` |
-|  | Trend & Data Visualization (`viz-trend-plots`) | `descriptives/vizTrendPlots.js` | `js-sync` | `planned` |
+|  | Trend & Data Visualization (`viz-trend-plots`) | `descriptives/vizTrendPlots.js` | `js-sync` | `ready` |
 |  | Outlier & Missing Data Diagnostics (`outlier-missing`) | `descriptives/outlierMissing.js` | `js-sync` | `planned` |
 | **Hypothesis** | *Mean & Proportion:* One-Sample & Proportion Tests (`one-sample-tests`) | `hypothesis/oneSampleTests.js` | `js-sync` | `planned` |
 |  | *Mean & Proportion:* Independent T-Test & Mann-Whitney (`independent-t-mw`) | `hypothesis/independentTMW.js` | `js-sync` | `ready` |
@@ -254,7 +261,7 @@ Setiap fungsi `run()` wajib mengembalikan larik `blocks` yang hanya terdiri dari
 
 ## 10. Protokol Sesi Migrasi & Pengembangan Modul Baru
 
-1. **Lampirkan file `SPEC.md` v3.1 ini** bersama kode acuan (bila migrasi ST Engine).
+1. **Lampirkan file `SPEC.md` v3.2 ini** bersama kode acuan (bila migrasi ST Engine).
 2. **Vanilla JS First:** Manfaatkan `js/core/math/`, `js/core/charts/`, dan seluruh pustaka *reusable* di `js-worker` sebelum mempertimbangkan WebR.
 3. **Gunakan `dataContext.formatValueLabel()`** untuk setiap variabel kategori/grup/faktor/entitas/waktu.
 4. **Aktifkan di `js/core/registry.js`:** Ubah `status: "planned"` menjadi `status: "ready"` (tetap pertahankan `export const registry = new ModuleRegistry();`).
