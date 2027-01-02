@@ -2,10 +2,11 @@
  * js/core/charts/vizMathCore.js
  * Shared Statistical Graphics Math Engine for SAT (Zero-DOM, js-sync & js-worker safe)
  * Reuses js/core/math/linalg.js and js/core/math/distributions.js.
- * Provides: Transforms, Descriptives, Histogram Binning, KDE, Tukey/SPSS Boxplot,
- * ECDF + DKW Band, Q-Q & P-P + Envelopes, Parametric Curve Fits (CI/PI),
- * Moving Averages (Centered/Trailing/EMA), LOESS/LOWESS, Exact O(T) Hodrick-Prescott Filter,
- * Bivariate Confidence Ellipse, Correlation Matrix, Group Intervals, Seasonal Subseries.
+ * Provides: Univariate & Panel-Aware Transforms, Descriptives, Histogram Binning,
+ * KDE, Tukey/SPSS Boxplot, ECDF + DKW Band, Q-Q & P-P + Envelopes,
+ * Parametric Curve Fits (CI/PI + domain drop tracking), Moving Averages,
+ * LOESS/LOWESS, Exact O(T) Hodrick-Prescott Filter, Bivariate Confidence Ellipse,
+ * Correlation Matrix, Group Intervals, Seasonal Subseries.
  */
 
 import {
@@ -96,7 +97,8 @@ export function computeQuantile(sorted, p, method = 'r6') {
 }
 
 /**
- * Comprehensive descriptive summary aligned with SPSS/EViews/JASP.
+ * Comprehensive descriptive summary aligned with SPSS/EViews/JASP/R.
+ * Returns NaN for sample variance/SD/SE when n <= 1.
  */
 export function computeSummaryStats(rawValues, quantileMethod = 'r6') {
     const totalN = rawValues.length;
@@ -127,17 +129,17 @@ export function computeSummaryStats(rawValues, quantileMethod = 'r6') {
         m4 += d2 * d2;
     }
 
-    const variance = n > 1 ? m2 / (n - 1) : 0;
-    const sd = Math.sqrt(variance);
-    const se = n > 0 ? sd / Math.sqrt(n) : NaN;
+    const variance = n > 1 ? m2 / (n - 1) : NaN;
+    const sd = n > 1 ? Math.sqrt(variance) : NaN;
+    const se = n > 1 ? sd / Math.sqrt(n) : NaN;
 
     // SPSS / Excel unbiased G1 skewness & G2 excess kurtosis
     let skewness = NaN;
-    if (n >= 3 && sd > 0) {
+    if (n >= 3 && Number.isFinite(sd) && sd > 0) {
         skewness = (n / ((n - 1) * (n - 2))) * (m3 / Math.pow(sd, 3));
     }
     let kurtosis = NaN;
-    if (n >= 4 && sd > 0) {
+    if (n >= 4 && Number.isFinite(sd) && sd > 0) {
         const term1 = (n * (n + 1)) / ((n - 1) * (n - 2) * (n - 3)) * (m4 / Math.pow(sd, 4));
         const term2 = (3 * (n - 1) * (n - 1)) / ((n - 2) * (n - 3));
         kurtosis = term1 - term2;
@@ -150,7 +152,7 @@ export function computeSummaryStats(rawValues, quantileMethod = 'r6') {
 
     let ci95Low = NaN;
     let ci95High = NaN;
-    if (n >= 2) {
+    if (n >= 2 && Number.isFinite(se)) {
         const tCrit = studentTQuantile(0.975, n - 1);
         ci95Low = mean - tCrit * se;
         ci95High = mean + tCrit * se;
@@ -165,7 +167,7 @@ export function computeSummaryStats(rawValues, quantileMethod = 'r6') {
 }
 
 /**
- * Non-destructive EViews-style series transformation.
+ * Non-destructive EViews-style series transformation (Univariate).
  * Preserves array length using null for undefined/lost lead positions.
  */
 export function applySeriesTransform(values, transformType = 'level', options = {}) {
@@ -268,6 +270,59 @@ export function applySeriesTransform(values, transformType = 'level', options = 
 }
 
 /**
+ * Panel-Aware Series Transformation.
+ * For lag/base-dependent transforms (d1, d2, ds, pct, yoy, index100), executes strictly
+ * within each entity group in chronological order (timeOrder) to prevent cross-entity leakage.
+ * Pointwise/global transforms (level, ln, zscore) delegate directly to applySeriesTransform.
+ */
+export function applyPanelSeriesTransform(values, entityIds, transformType = 'level', options = {}) {
+    const n = values.length;
+    const isLagOrBase = ['d1', 'd2', 'ds', 'pct', 'yoy', 'index100'].includes(transformType);
+
+    if (!isLagOrBase || !Array.isArray(entityIds) || entityIds.length !== n) {
+        return {
+            ...applySeriesTransform(values, transformType, options),
+            panelAware: false,
+            entityCount: 0
+        };
+    }
+
+    const timeOrder = (Array.isArray(options.timeOrder) && options.timeOrder.length === n)
+        ? options.timeOrder
+        : Array.from({ length: n }, (_, i) => i);
+
+    const buckets = new Map();
+    for (let p = 0; p < n; p++) {
+        const idx = timeOrder[p];
+        const key = String(entityIds[idx] ?? '(Missing)');
+        if (!buckets.has(key)) buckets.set(key, []);
+        buckets.get(key).push(idx);
+    }
+
+    const out = new Array(n).fill(null);
+    let labelSuffix = '';
+    let droppedNonPositive = 0;
+
+    for (const idxList of buckets.values()) {
+        const subVals = idxList.map((i) => values[i]);
+        const tr = applySeriesTransform(subVals, transformType, options);
+        labelSuffix = tr.labelSuffix;
+        droppedNonPositive += tr.droppedNonPositive;
+        for (let k = 0; k < idxList.length; k++) {
+            out[idxList[k]] = tr.values[k];
+        }
+    }
+
+    return {
+        values: out,
+        labelSuffix,
+        droppedNonPositive,
+        panelAware: true,
+        entityCount: buckets.size
+    };
+}
+
+/**
  * Histogram Binning (Sturges, Scott, Freedman-Diaconis, Sqrt, or Fixed Bins).
  */
 export function computeHistogramBins(rawValues, options = {}) {
@@ -315,14 +370,14 @@ export function computeHistogramBins(rawValues, options = {}) {
     } else if (rule === 'sqrt') {
         k = Math.ceil(Math.sqrt(n));
     } else if (rule === 'scott') {
-        const h = 3.49 * stats.sd * Math.pow(n, -1 / 3);
+        const h = Number.isFinite(stats.sd) && stats.sd > 0 ? 3.49 * stats.sd * Math.pow(n, -1 / 3) : 0;
         k = h > 0 ? Math.ceil(range / h) : Math.ceil(Math.log2(n) + 1);
     } else {
         // Freedman-Diaconis with Scott/Sturges fallback when IQR === 0
         if (stats.iqr > 0) {
             const h = 2 * stats.iqr * Math.pow(n, -1 / 3);
             k = Math.ceil(range / h);
-        } else if (stats.sd > 0) {
+        } else if (Number.isFinite(stats.sd) && stats.sd > 0) {
             const h = 3.49 * stats.sd * Math.pow(n, -1 / 3);
             k = Math.ceil(range / h);
             ruleUsed = 'scott (IQR=0 fallback)';
@@ -373,7 +428,7 @@ export function computeKDE(rawValues, options = {}) {
     const stats = computeSummaryStats(vals, 'r7');
     const iqrScale = stats.iqr > 0 ? stats.iqr / 1.34 : stats.sd;
     const sigma = Math.min(stats.sd, iqrScale) || stats.sd;
-    if (!(sigma > 0)) return { points: [], bandwidth: NaN, kernel, n };
+    if (!Number.isFinite(sigma) || !(sigma > 0)) return { points: [], bandwidth: NaN, kernel, n };
 
     // R bw.nrd0 / Silverman's rule
     const silverman = 0.9 * sigma * Math.pow(n, -0.2);
@@ -495,7 +550,6 @@ export function computeECDF(rawValues, alpha = 0.05) {
     const eps = Math.sqrt(Math.log(2 / alpha) / (2 * n));
     const points = [];
     for (let i = 0; i < n; i++) {
-        // Collapse exact ties to last occurrence
         if (i < n - 1 && vals[i] === vals[i + 1]) continue;
         const f = (i + 1) / n;
         points.push({
@@ -525,7 +579,6 @@ export function computeQQPPPoints(rawValues, options = {}) {
     const stats = computeSummaryStats(vals, 'r7');
     const zAlpha = normalQuantile(1 - alpha / 2);
 
-    // Reference Q-Q line through (z_0.25, Q1) and (z_0.75, Q3) — exact R qqline / JASP
     const z25 = normalQuantile(0.25);
     const z75 = normalQuantile(0.75);
     const slope = (stats.q3 - stats.q1) / (z75 - z25);
@@ -539,12 +592,11 @@ export function computeQQPPPoints(rawValues, options = {}) {
         let p;
         if (positionMethod === 'hazen') p = (rank - 0.5) / n;
         else if (positionMethod === 'rankit') p = rank / (n + 1);
-        else p = (rank - 0.375) / (n + 0.25); // Blom (SPSS)
+        else p = (rank - 0.375) / (n + 0.25);
 
         const zTheo = normalQuantile(p);
         const yExpected = intercept + slope * zTheo;
         const pdf = Math.max(1e-8, normalPDF(zTheo));
-        // Pointwise SE for normal order statistic (Fox / JASP / car::qqPlot)
         const se = (slope / pdf) * Math.sqrt((p * (1 - p)) / n);
 
         qqPoints.push({
@@ -555,7 +607,7 @@ export function computeQQPPPoints(rawValues, options = {}) {
             ciHigh: yExpected + zAlpha * se
         });
 
-        const zStd = stats.sd > 0 ? (vals[i] - stats.mean) / stats.sd : 0;
+        const zStd = Number.isFinite(stats.sd) && stats.sd > 0 ? (vals[i] - stats.mean) / stats.sd : 0;
         ppPoints.push({
             empProb: p,
             theoProb: normalCDF(zStd)
@@ -575,7 +627,8 @@ export function computeQQPPPoints(rawValues, options = {}) {
 
 /**
  * Parametric Trend & Curve Fit (Linear, Quadratic, Cubic, Logarithmic, Exponential, Power)
- * with exact OLS QR/Linear Algebra, R², Adj. R², RMSE, F-test, and pointwise 95% CI & PI bands.
+ * with exact OLS QR/Linear Algebra, R², Adj. R², RMSE, F-test, pointwise 95% CI & PI bands,
+ * and explicit domain drop tracking (droppedDomainCount).
  */
 export function fitParametricTrend(xRaw, yRaw, modelType = 'linear', options = {}) {
     const {
@@ -583,21 +636,31 @@ export function fitParametricTrend(xRaw, yRaw, modelType = 'linear', options = {
         gridPoints = 120
     } = options;
 
+    let finitePairs = 0;
     const pairs = [];
     const len = Math.min(xRaw.length, yRaw.length);
     for (let i = 0; i < len; i++) {
         const xv = xRaw[i];
         const yv = yRaw[i];
         if (!Number.isFinite(xv) || !Number.isFinite(yv)) continue;
+        finitePairs++;
         if ((modelType === 'logarithmic' || modelType === 'power') && xv <= 0) continue;
         if ((modelType === 'exponential' || modelType === 'power') && yv <= 0) continue;
         pairs.push({ x: xv, y: yv });
     }
 
     const n = pairs.length;
+    const droppedDomainCount = finitePairs - n;
     const pCount = modelType === 'cubic' ? 4 : (modelType === 'quadratic' ? 3 : 2);
     if (n <= pCount) {
-        return { ok: false, error: `Insufficient valid observations (n=${n}) for ${modelType} fit.` };
+        return {
+            ok: false,
+            modelType,
+            n,
+            finitePairs,
+            droppedDomainCount,
+            error: `Insufficient valid observations (n=${n}${droppedDomainCount > 0 ? `, ${droppedDomainCount} dropped for ≤ 0 domain` : ''}) for ${modelType} fit.`
+        };
     }
 
     const buildRow = (x) => {
@@ -618,13 +681,13 @@ export function fitParametricTrend(xRaw, yRaw, modelType = 'linear', options = {
 
     const beta = safeOlsBeta(X, yEst);
     if (!beta || !beta.every(Number.isFinite)) {
-        return { ok: false, error: `Singular design matrix for ${modelType} trend fit.` };
+        return { ok: false, modelType, n, finitePairs, droppedDomainCount, error: `Singular design matrix for ${modelType} trend fit.` };
     }
 
     const XtX = matMul(transpose(X), X);
     const XtXInv = invertMatrix(XtX);
     if (!XtXInv) {
-        return { ok: false, error: `Unable to invert X'X for ${modelType} covariance matrix.` };
+        return { ok: false, modelType, n, finitePairs, droppedDomainCount, error: `Unable to invert X'X for ${modelType} covariance matrix.` };
     }
 
     const dfReg = pCount - 1;
@@ -673,7 +736,6 @@ export function fitParametricTrend(xRaw, yRaw, modelType = 'linear', options = {
         return { name: paramNames[j] || `b${j}`, estimate: b, se, t, p };
     });
 
-    // Smooth evaluation curve with CI & PI bands
     let xMin = Infinity, xMax = -Infinity;
     for (const pt of pairs) {
         if (pt.x < xMin) xMin = pt.x;
@@ -688,7 +750,6 @@ export function fitParametricTrend(xRaw, yRaw, modelType = 'linear', options = {
         let yHatEst = 0;
         for (let j = 0; j < pCount; j++) yHatEst += row[j] * beta[j];
 
-        // leverage h0 = x0' (X'X)^-1 x0
         let h0 = 0;
         for (let r = 0; r < pCount; r++) {
             let tmp = 0;
@@ -708,7 +769,6 @@ export function fitParametricTrend(xRaw, yRaw, modelType = 'linear', options = {
         curvePoints.push({ x: xg, y: yVal, ciLow, ciHigh, piLow, piHigh });
     }
 
-    // Readable equation string
     const f3 = (v) => (Math.abs(v) < 1e-3 && v !== 0 ? v.toExponential(2) : v.toFixed(3));
     const signStr = (v) => (v >= 0 ? ` + ${f3(v)}` : ` - ${f3(Math.abs(v))}`);
     let equation = '';
@@ -730,6 +790,8 @@ export function fitParametricTrend(xRaw, yRaw, modelType = 'linear', options = {
         ok: true,
         modelType,
         n,
+        finitePairs,
+        droppedDomainCount,
         df1: dfReg,
         df2: dfRes,
         beta,
@@ -787,7 +849,6 @@ export function computeMovingAverage(values, options = {}) {
         return out;
     }
 
-    // Centered SMA: exact odd window or 2 x k centered weighted MA for even k (EViews/SPSS/R)
     if (k % 2 === 1) {
         const half = (k - 1) / 2;
         for (let i = half; i < n - half; i++) {
@@ -816,13 +877,12 @@ export function computeMovingAverage(values, options = {}) {
 
 /**
  * Cleveland (1979) LOESS / LOWESS Local Polynomial Regression Smoother.
- * Evaluated on up to 140 evenly spaced grid points for instant js-sync execution even at large N.
  */
 export function computeLoessSmooth(xRaw, yRaw, options = {}) {
     const {
-        span = 0.5,         // fraction of points in local neighborhood (0.15 .. 1.0)
-        degree = 1,         // 1 (linear) | 2 (quadratic)
-        robustIters = 2,    // bisquare robustness iterations (LOWESS)
+        span = 0.5,
+        degree = 1,
+        robustIters = 2,
         evalPoints = 140
     } = options;
 
@@ -841,7 +901,6 @@ export function computeLoessSmooth(xRaw, yRaw, options = {}) {
     const q = Math.max(degree + 2, Math.min(n, Math.ceil(clampedSpan * n)));
 
     const fitAt = (x0, robWeights) => {
-        // Compute distances to x0
         const dists = new Array(n);
         for (let i = 0; i < n; i++) dists[i] = Math.abs(pairs[i].x - x0);
         const sortedD = dists.slice().sort((a, b) => a - b);
@@ -890,7 +949,6 @@ export function computeLoessSmooth(xRaw, yRaw, options = {}) {
         return totalW > 0 ? wY / totalW : NaN;
     };
 
-    // Robustness iterations on subsampled/full points (cap internal fit work for large N)
     const robWeights = new Array(n).fill(1);
     const maxRobN = 350;
     const doRob = n <= maxRobN ? robustIters : Math.min(1, robustIters);
@@ -903,7 +961,6 @@ export function computeLoessSmooth(xRaw, yRaw, options = {}) {
                 res[i] = Math.abs(pairs[i].y - yhat);
             }
         } else {
-            // Evaluate on 100 anchors and interpolate residuals
             const m = 100;
             const anchors = [];
             for (let k = 0; k < m; k++) {
@@ -943,15 +1000,12 @@ export function computeLoessSmooth(xRaw, yRaw, options = {}) {
 
 /**
  * Exact O(T) Hodrick-Prescott (HP) Filter via Symmetric Positive-Definite Pentadiagonal Cholesky.
- * Solves (I + lambda * K'K) * trend = y.
- * Matches EViews 13 and R mFilter::hpfilter to ~12+ decimal digits.
  */
 export function computeHpFilter(values, lambda = 1600) {
     const n = values.length;
     const trend = new Array(n).fill(null);
     const cycle = new Array(n).fill(null);
 
-    // Find contiguous valid indices (standard EViews behavior on leading/trailing NAs)
     const validIdx = [];
     const y = [];
     for (let i = 0; i < n; i++) {
@@ -970,27 +1024,20 @@ export function computeHpFilter(values, lambda = 1600) {
         return { trend, cycle, lambda, nUsed: T };
     }
 
-    // Build diagonal (d0), first super/sub-diagonal (d1), second super/sub-diagonal (d2) of A = I + lambda * K'K
     const d0 = new Float64Array(T);
-    const d1 = new Float64Array(T); // A[i, i+1]
-    const d2 = new Float64Array(T); // A[i, i+2]
-
+    const d1 = new Float64Array(T);
+    const d2 = new Float64Array(T);
     for (let i = 0; i < T; i++) d0[i] = 1.0;
 
-    // Each second-difference row (t = 0 .. T-3) contributes lambda * [1, -2, 1]^T [1, -2, 1]
     for (let t = 0; t <= T - 3; t++) {
         d0[t] += lambda;
         d0[t + 1] += 4 * lambda;
         d0[t + 2] += lambda;
-
         d1[t] += -2 * lambda;
         d1[t + 1] += -2 * lambda;
-
         d2[t] += lambda;
     }
 
-    // Banded Cholesky factorization A = L * L^T where L has bandwidth 2 (l0, l1, l2)
-    // l0[i] = L[i, i], l1[i] = L[i+1, i], l2[i] = L[i+2, i]
     const l0 = new Float64Array(T);
     const l1 = new Float64Array(T);
     const l2 = new Float64Array(T);
@@ -1011,7 +1058,6 @@ export function computeHpFilter(values, lambda = 1600) {
         }
     }
 
-    // Forward substitution: L * z = y
     const z = new Float64Array(T);
     for (let i = 0; i < T; i++) {
         let rhs = y[i];
@@ -1020,7 +1066,6 @@ export function computeHpFilter(values, lambda = 1600) {
         z[i] = rhs / l0[i];
     }
 
-    // Back substitution: L^T * tau = z
     const tau = new Float64Array(T);
     for (let i = T - 1; i >= 0; i--) {
         let rhs = z[i];
@@ -1040,7 +1085,6 @@ export function computeHpFilter(values, lambda = 1600) {
 
 /**
  * Bivariate Normal Confidence Ellipse (90% / 95% / 99%).
- * Exact analytical 2x2 eigen-decomposition of sample covariance matrix.
  */
 export function computeConfidenceEllipse(xRaw, yRaw, level = 0.95, nPoints = 96) {
     const xs = [], ys = [];
@@ -1071,7 +1115,6 @@ export function computeConfidenceEllipse(xRaw, yRaw, level = 0.95, nPoints = 96)
     syy /= (n - 1);
     sxy /= (n - 1);
 
-    // Exact 2x2 symmetric eigenvalues
     const tr = sxx + syy;
     const diff = sxx - syy;
     const disc = Math.sqrt(Math.max(0, diff * diff + 4 * sxy * sxy));
@@ -1100,9 +1143,6 @@ export function computeConfidenceEllipse(xRaw, yRaw, level = 0.95, nPoints = 96)
     return { center: { x: mx, y: my }, rx, ry, angleRad: angle, level, n, points };
 }
 
-/**
- * Computes tie-averaged ranks for Spearman correlation.
- */
 function computeAverageRanks(arr) {
     const n = arr.length;
     const indexed = arr.map((v, i) => ({ v, i })).sort((a, b) => a.v - b.v);
@@ -1119,7 +1159,7 @@ function computeAverageRanks(arr) {
 }
 
 /**
- * Pairwise Pearson or Spearman correlation matrix (for SPLOM & Correlation Heatmap).
+ * Pairwise Pearson or Spearman correlation matrix.
  */
 export function computeCorrelationMatrix(seriesList, method = 'pearson') {
     const k = seriesList.length;
@@ -1190,13 +1230,13 @@ export function computeGroupIntervals(groups, errorType = 'ci95') {
     return groups.map((g) => {
         const stats = computeSummaryStats(g.values, 'r6');
         let halfWidth = 0;
-        if (stats.n >= 2) {
+        if (stats.n >= 2 && Number.isFinite(stats.se)) {
             if (errorType === 'ci99') halfWidth = studentTQuantile(0.995, stats.n - 1) * stats.se;
             else if (errorType === 'se1') halfWidth = stats.se;
             else if (errorType === 'se2') halfWidth = 2 * stats.se;
             else if (errorType === 'sd1') halfWidth = stats.sd;
             else if (errorType === 'sd2') halfWidth = 2 * stats.sd;
-            else halfWidth = studentTQuantile(0.975, stats.n - 1) * stats.se; // ci95
+            else halfWidth = studentTQuantile(0.975, stats.n - 1) * stats.se;
         }
         return {
             label: g.label,
@@ -1209,7 +1249,7 @@ export function computeGroupIntervals(groups, errorType = 'ci95') {
 }
 
 /**
- * Seasonal Subseries / Cycle aggregation (R ggseasonplot / monthplot & EViews Seasonal Graph).
+ * Seasonal Subseries / Cycle aggregation.
  */
 export function computeSeasonalSubseries(values, period = 4, xLabels = null) {
     const s = Math.max(2, Math.min(24, Math.round(period || 4)));
