@@ -2,11 +2,6 @@
  * js/modules/descriptives/vizTrendPlots.js
  * Trend & Data Visualization Module for Statistikian Analytic Tools (SAT)
  * Category: Descriptives | Engine: js-sync | customPanel: true
- * Reuses:
- *   - js/core/charts/chartCore.js
- *   - js/core/charts/vizMathCore.js
- *   - js/core/charts/vizRenderers.js
- *   - js/modules/timeseries/tsCore.js (buildSortedTimeOrder)
  */
 
 import {
@@ -42,6 +37,14 @@ import {
 
 import { buildSortedTimeOrder } from '../timeseries/tsCore.js';
 
+function unwrapCustomConfig(config) {
+    const base = getDefaultCustomConfig();
+    const raw = (config && typeof config === 'object' && config.custom && typeof config.custom === 'object')
+        ? config.custom
+        : (config || {});
+    return { ...base, ...raw };
+}
+
 function toNum(v) {
     if (v === null || v === undefined || v === '') return NaN;
     if (typeof v === 'number') return Number.isFinite(v) ? v : NaN;
@@ -64,9 +67,6 @@ function formatLabel(dataContext, varName, rawVal) {
     return String(rawVal);
 }
 
-/**
- * Safely delegates chronological sorting to tsCore.buildSortedTimeOrder with fallback.
- */
 function resolveSortedIndices(rawCol, rowIndices) {
     const subCol = rowIndices.map((i) => rawCol[i]);
     try {
@@ -97,9 +97,6 @@ function resolveSortedIndices(rawCol, rowIndices) {
     return mapped.map((m) => m.rowIdx);
 }
 
-/**
- * Resolves EViews-style shaded event band indices from label text or 1-based row number.
- */
 function resolveShadedBands(config, xLabels) {
     const sRaw = String(config.shadeStart || '').trim();
     const eRaw = String(config.shadeEnd || '').trim();
@@ -107,17 +104,14 @@ function resolveShadedBands(config, xLabels) {
 
     const findIdx = (token, fromEnd = false) => {
         const low = token.toLowerCase();
-        // Exact match first
         for (let i = 0; i < xLabels.length; i++) {
             const idx = fromEnd ? xLabels.length - 1 - i : i;
             if (String(xLabels[idx]).toLowerCase() === low) return idx;
         }
-        // Prefix / substring match
         for (let i = 0; i < xLabels.length; i++) {
             const idx = fromEnd ? xLabels.length - 1 - i : i;
             if (String(xLabels[idx]).toLowerCase().includes(low)) return idx;
         }
-        // 1-based observation index fallback
         const num = parseInt(token, 10);
         if (Number.isInteger(num) && num >= 1 && num <= xLabels.length) return num - 1;
         return -1;
@@ -133,20 +127,20 @@ function resolveShadedBands(config, xLabels) {
     }];
 }
 
-function buildRenderOpts(config) {
+function buildRenderOpts(cfg) {
     return {
-        ...config,
-        yMin: parseOptionalNumber(config.yMin),
-        yMax: parseOptionalNumber(config.yMax),
-        refCustomY: parseOptionalNumber(config.refCustomY),
-        seasonalPeriod: Math.max(2, parseInt(config.seasonalPeriod, 10) || 4),
-        maWindow: Math.max(2, parseInt(config.maWindow, 10) || 5),
-        loessSpan: Math.max(0.15, Math.min(1.0, parseFloat(config.loessSpan) || 0.5)),
-        loessDegree: parseInt(config.loessDegree, 10) === 2 ? 2 : 1,
-        hpLambda: Math.max(1, parseFloat(config.hpLambda) || 1600),
-        customBins: Math.max(2, parseInt(config.customBins, 10) || 12),
-        kdeBwMult: Math.max(0.2, parseFloat(config.kdeBwMult) || 1.0),
-        ellipseLevel: parseFloat(config.ellipseLevel) || 0.95
+        ...cfg,
+        yMin: parseOptionalNumber(cfg.yMin),
+        yMax: parseOptionalNumber(cfg.yMax),
+        refCustomY: parseOptionalNumber(cfg.refCustomY),
+        seasonalPeriod: Math.max(2, parseInt(cfg.seasonalPeriod, 10) || 4),
+        maWindow: Math.max(2, parseInt(cfg.maWindow, 10) || 5),
+        loessSpan: Math.max(0.15, Math.min(1.0, parseFloat(cfg.loessSpan) || 0.5)),
+        loessDegree: parseInt(cfg.loessDegree, 10) === 2 ? 2 : 1,
+        hpLambda: Math.max(1, parseFloat(cfg.hpLambda) || 1600),
+        customBins: Math.max(2, parseInt(cfg.customBins, 10) || 12),
+        kdeBwMult: Math.max(0.2, parseFloat(cfg.kdeBwMult) || 1.0),
+        ellipseLevel: parseFloat(cfg.ellipseLevel) || 0.95
     };
 }
 
@@ -165,18 +159,15 @@ function aggregateValues(vals, method = 'mean') {
     return clean.reduce((a, b) => a + b, 0) / clean.length;
 }
 
-/**
- * Splits active row indices into facet slices (up to 12 facets for readability).
- */
-function buildFacetSlices(dataContext, config, totalN) {
+function buildFacetSlices(dataContext, cfg, totalN) {
     const allIdx = Array.from({ length: totalN }, (_, i) => i);
-    if (!config.facetVar) {
+    if (!cfg.facetVar) {
         return { slices: [{ facetLabel: '', indices: allIdx }], truncated: 0 };
     }
-    const fCol = dataContext.getColumn(config.facetVar) || [];
+    const fCol = dataContext.getColumn(cfg.facetVar) || [];
     const map = new Map();
     for (let i = 0; i < totalN; i++) {
-        const lbl = formatLabel(dataContext, config.facetVar, fCol[i]);
+        const lbl = formatLabel(dataContext, cfg.facetVar, fCol[i]);
         if (!map.has(lbl)) map.set(lbl, []);
         map.get(lbl).push(i);
     }
@@ -184,21 +175,43 @@ function buildFacetSlices(dataContext, config, totalN) {
     const maxFacets = 12;
     const truncated = Math.max(0, entries.length - maxFacets);
     const slices = entries.slice(0, maxFacets).map(([lbl, indices]) => ({
-        facetLabel: `${config.facetVar} = ${lbl}`,
+        facetLabel: `${cfg.facetVar} = ${lbl}`,
         indices
     }));
     return { slices, truncated };
 }
 
-/**
- * ============================================================================
- * MODULE ORCHESTRATOR EXPORT (SAT Module Interface Contract)
- * ============================================================================
- */
+function buildCorrelationTableBlock(corrMatrix, facetLabel = '') {
+    const labels = corrMatrix.labels;
+    const columns = [
+        { key: 'var', label: 'Variable', align: 'left' },
+        ...labels.map((lbl, idx) => ({ key: `c_${idx}`, label: lbl, align: 'right' }))
+    ];
+    const rows = labels.map((lbl, r) => {
+        const row = { var: lbl };
+        labels.forEach((_, c) => {
+            const rv = corrMatrix.r[r][c];
+            const pv = corrMatrix.p[r][c];
+            if (r === c) row[`c_${c}`] = '1.000';
+            else if (!Number.isFinite(rv)) row[`c_${c}`] = '—';
+            else row[`c_${c}`] = `${rv.toFixed(3)} (${pv < 0.001 ? '<.001' : pv.toFixed(3)})`;
+        });
+        return row;
+    });
+    return {
+        type: 'table',
+        title: `${corrMatrix.method === 'spearman' ? 'Spearman' : 'Pearson'} Correlation Matrix${facetLabel ? ` — ${facetLabel}` : ''}`,
+        subtitle: 'Cell format: r (two-tailed p-value)',
+        columns,
+        rows
+    };
+}
+
 const vizTrendPlotsModule = {
     meta: {
         id: 'viz-trend-plots',
         name: 'Trend & Data Visualization',
+        subtitle: 'Select series, choose an EViews-style graph type & overlays, and click Run Analysis.',
         category: 'descriptives',
         engine: 'js-sync',
         customPanel: true,
@@ -216,64 +229,64 @@ const vizTrendPlotsModule = {
 
     validate(dataContext, config) {
         const errors = [];
+        const cfg = unwrapCustomConfig(config);
+
         if (!dataContext || !Array.isArray(dataContext.variables) || dataContext.variables.length === 0) {
             errors.push('No dataset loaded. Please load or enter data first.');
-            return { valid: false, ok: false, errors, message: errors.join(' ') };
-        }
+        } else {
+            const yVars = Array.isArray(cfg.yVars) ? cfg.yVars : [];
+            const fam = cfg.graphFamily || 'time-trend';
+            const sub = cfg.subType || 'line-symbol';
 
-        const yVars = Array.isArray(config?.yVars) ? config.yVars : [];
-        const fam = config?.graphFamily || 'time-trend';
-        const sub = config?.subType || 'line-symbol';
-
-        if (yVars.length === 0) {
-            errors.push('Select at least one numeric variable in Series / Y Variables.');
-        }
-
-        if (fam === 'time-trend' && sub === 'area-band' && yVars.length < 2) {
-            errors.push('Area Band (Min–Max Envelope) requires at least 2 numeric series.');
-        }
-        if (fam === 'time-trend' && sub === 'panel-spaghetti') {
-            if (!config.groupVar) errors.push('Panel Spaghetti requires an Entity / Panel ID variable in Group / Color.');
-            if (!config.xVar) errors.push('Panel Spaghetti requires a Time variable in Time / X Axis.');
-        }
-        if (fam === 'xy-rel') {
-            if (sub === 'splom') {
-                const vars = new Set(yVars);
-                if (config.xVar) vars.add(config.xVar);
-                if (vars.size < 2) errors.push('Scatterplot Matrix (SPLOM) requires at least 2 numeric variables.');
-            } else {
-                if (!config.xVar && yVars.length < 2) {
-                    errors.push('Select an X-Axis variable, or select at least 2 Y variables (first acts as X, second as Y).');
+            if (yVars.length === 0) {
+                errors.push('Select at least one numeric variable in Series / Y Variables.');
+            }
+            if (fam === 'time-trend' && sub === 'area-band' && yVars.length < 2) {
+                errors.push('Area Band (Min–Max Envelope) requires at least 2 numeric series.');
+            }
+            if (fam === 'time-trend' && sub === 'panel-spaghetti') {
+                if (!cfg.groupVar) errors.push('Panel Spaghetti requires an Entity / Panel ID variable.');
+                if (!cfg.xVar) errors.push('Panel Spaghetti requires a Time Axis variable.');
+            }
+            if (fam === 'xy-rel') {
+                if (sub === 'splom') {
+                    const vars = new Set(yVars);
+                    if (cfg.xVar) vars.add(cfg.xVar);
+                    if (vars.size < 2) errors.push('Scatterplot Matrix (SPLOM) requires at least 2 numeric variables.');
+                } else {
+                    if (!cfg.xVar && yVars.length < 2) {
+                        errors.push('Select an X-Axis variable, or select at least 2 Y variables (first acts as X, second as Y).');
+                    }
+                    if (sub === 'bubble' && !cfg.sizeVar) {
+                        errors.push('Bubble Chart requires a positive numeric Bubble Size variable.');
+                    }
                 }
-                if (sub === 'bubble' && !config.sizeVar) {
-                    errors.push('Bubble Chart requires a positive numeric Bubble Size variable.');
+            }
+            if (fam === 'multi-structure') {
+                if ((sub === 'corr-heatmap' || sub === 'parallel-profile') && yVars.length < 2) {
+                    errors.push(`${sub === 'corr-heatmap' ? 'Correlation Heatmap' : 'Parallel Coordinates'} requires at least 2 numeric variables.`);
                 }
             }
         }
-        if (fam === 'multi-structure') {
-            if ((sub === 'corr-heatmap' || sub === 'parallel-profile') && yVars.length < 2) {
-                errors.push(`${sub === 'corr-heatmap' ? 'Correlation Heatmap' : 'Parallel Coordinates'} requires at least 2 numeric variables.`);
-            }
-        }
 
-        return {
-            valid: errors.length === 0,
-            ok: errors.length === 0,
-            errors,
-            message: errors.join(' ')
-        };
+        // Compatible with both array-returning and { valid, errors } runner contracts
+        errors.valid = errors.length === 0;
+        errors.ok = errors.length === 0;
+        errors.errors = [...errors];
+        errors.message = errors.join(' ');
+        return errors;
     },
 
     async run(dataContext, config) {
         const check = this.validate(dataContext, config);
-        if (!check.valid) {
+        if (check.length > 0) {
             return {
                 title: 'Trend & Data Visualization',
-                blocks: [{ type: 'notice', level: 'error', title: 'Configuration Error', message: check.message }]
+                blocks: [{ type: 'notice', level: 'error', title: 'Configuration Error', message: check.join(' ') }]
             };
         }
 
-        const opts = buildRenderOpts(config);
+        const opts = buildRenderOpts(unwrapCustomConfig(config));
         const fam = opts.graphFamily;
         const sub = opts.subType;
         const yVars = opts.yVars;
@@ -307,7 +320,6 @@ const vizTrendPlotsModule = {
             for (const slice of slices) {
                 const subTag = slice.facetLabel ? `Facet: ${slice.facetLabel} (N = ${slice.indices.length})` : '';
 
-                // 1A. Panel Spaghetti + Cross-Sectional Mean
                 if (sub === 'panel-spaghetti') {
                     const yCol = dataContext.getColumn(yVars[0]) || [];
                     const timeSet = new Map();
@@ -333,7 +345,6 @@ const vizTrendPlotsModule = {
                     const panelEntities = [];
                     let transformSuffix = '';
                     for (const [eLbl, rawArr] of entMap.entries()) {
-                        // Panel-aware transformation: applied strictly within each entity
                         const tr = applySeriesTransform(rawArr, opts.transform, { seasonalPeriod: opts.seasonalPeriod });
                         totalDroppedNonPos += tr.droppedNonPositive;
                         transformSuffix = tr.labelSuffix;
@@ -365,7 +376,6 @@ const vizTrendPlotsModule = {
                     continue;
                 }
 
-                // 1B. Standard Single / Multi-Series Time & Trend
                 const orderedIdx = (xRawCol && opts.sortByX)
                     ? resolveSortedIndices(xRawCol, slice.indices)
                     : slice.indices;
@@ -437,7 +447,6 @@ const vizTrendPlotsModule = {
                     svg
                 });
 
-                // Optional Seasonal Subseries Table
                 if (sub === 'seasonal-subseries' && opts.showSummaryTable) {
                     const seasonal = computeSeasonalSubseries(seriesList[0].values, opts.seasonalPeriod, xLabels);
                     blocks.push({
@@ -463,7 +472,6 @@ const vizTrendPlotsModule = {
                     });
                 }
 
-                // Optional HP Filter Variance Summary
                 if (opts.smoother === 'hp' && opts.showSummaryTable) {
                     const hp = computeHpFilter(seriesList[0].values, opts.hpLambda);
                     const stRaw = computeSummaryStats(seriesList[0].values, 'r6');
@@ -552,7 +560,6 @@ const vizTrendPlotsModule = {
                     primaryLabel = groups.length === 1 ? groups[0].label : 'Selected Variables';
                 }
 
-                // Q-Q & P-P renders per group if multiple groups exist (up to 4)
                 if (sub === 'qq-pp' && groups.length > 1) {
                     groups.slice(0, 4).forEach((g) => {
                         const svg = renderDistributionSvg({
@@ -577,7 +584,6 @@ const vizTrendPlotsModule = {
                     });
                 }
 
-                // Populate Distribution Summary Table (SPSS Explore / Minitab parity)
                 for (const g of groups) {
                     const st = computeSummaryStats(g.values, opts.quantileMethod || 'r6');
                     const bp = computeBoxplotStats(g.values, { quantileMethod: opts.quantileMethod || 'r6' });
@@ -646,12 +652,11 @@ const vizTrendPlotsModule = {
             for (const slice of slices) {
                 const subTag = slice.facetLabel ? `Facet: ${slice.facetLabel}` : '';
 
-                // 3A. Scatterplot Matrix (SPLOM)
                 if (sub === 'splom') {
                     const splomNames = [...yVars];
                     if (opts.xVar && !splomNames.includes(opts.xVar)) {
                         const meta = dataContext.getVariableMeta ? dataContext.getVariableMeta(opts.xVar) : null;
-                        if (!meta || String(meta.type || '').toLowerCase() === 'numeric') {
+                        if (!meta || String(meta.type || '').toLowerCase() !== 'string') {
                             splomNames.unshift(opts.xVar);
                         }
                     }
@@ -696,7 +701,6 @@ const vizTrendPlotsModule = {
                     continue;
                 }
 
-                // 3B. XY Scatter, Connected Path, Bubble, Joint/Marginal
                 const useFirstYAsX = !opts.xVar && yVars.length >= 2;
                 const xName = useFirstYAsX ? yVars[0] : opts.xVar;
                 const activeYNames = useFirstYAsX ? yVars.slice(1) : yVars;
@@ -760,7 +764,6 @@ const vizTrendPlotsModule = {
                     svg
                 });
 
-                // Bivariate correlation & fit table
                 const allX = groups.flatMap((g) => g.x);
                 const allY = groups.flatMap((g) => g.y);
                 const corr = computeCorrelationMatrix([
@@ -811,7 +814,6 @@ const vizTrendPlotsModule = {
             for (const slice of slices) {
                 const subTag = slice.facetLabel ? `Facet: ${slice.facetLabel}` : '';
 
-                // 4A. Correlation Heatmap
                 if (sub === 'corr-heatmap') {
                     const seriesList = yVars.map((vName) => {
                         const col = dataContext.getColumn(vName) || [];
@@ -828,7 +830,6 @@ const vizTrendPlotsModule = {
                     continue;
                 }
 
-                // 4B. Parallel Coordinates / Profile Plot
                 if (sub === 'parallel-profile') {
                     const seriesList = yVars.map((vName) => {
                         const col = dataContext.getColumn(vName) || [];
@@ -882,7 +883,6 @@ const vizTrendPlotsModule = {
                     continue;
                 }
 
-                // 4C. Clustered Bar, Stacked Bar, 100% Stacked Bar, Stacked Area
                 const catSourceCol = xRawCol || grpCol;
                 const catVarName = xRawCol ? opts.xVar : (grpCol ? opts.groupVar : '');
                 const pivotByGroup = Boolean(xRawCol && grpCol && yVars.length === 1);
@@ -927,7 +927,6 @@ const vizTrendPlotsModule = {
                         });
                     }
                 } else {
-                    // No Category/Group assigned: compare across observation rows (capped at 60)
                     const useIdx = slice.indices.slice(0, 60);
                     if (slice.indices.length > 60) {
                         notes.push(`Unaggregated bar/area chart displays first 60 of ${slice.indices.length} rows. Assign a Category/Time variable to aggregate.`);
@@ -979,7 +978,6 @@ const vizTrendPlotsModule = {
             }
         }
 
-        // Technical Notices (no narrative conclusions, pure computation metadata)
         if (totalDroppedNonPos > 0) {
             blocks.push({
                 type: 'notice',
@@ -1007,31 +1005,5 @@ const vizTrendPlotsModule = {
         };
     }
 };
-
-function buildCorrelationTableBlock(corrMatrix, facetLabel = '') {
-    const labels = corrMatrix.labels;
-    const columns = [
-        { key: 'var', label: 'Variable', align: 'left' },
-        ...labels.map((lbl, idx) => ({ key: `c_${idx}`, label: lbl, align: 'right' }))
-    ];
-    const rows = labels.map((lbl, r) => {
-        const row = { var: lbl };
-        labels.forEach((_, c) => {
-            const rv = corrMatrix.r[r][c];
-            const pv = corrMatrix.p[r][c];
-            if (r === c) row[`c_${c}`] = '1.000';
-            else if (!Number.isFinite(rv)) row[`c_${c}`] = '—';
-            else row[`c_${c}`] = `${rv.toFixed(3)} (${pv < 0.001 ? '<.001' : pv.toFixed(3)})`;
-        });
-        return row;
-    });
-    return {
-        type: 'table',
-        title: `${corrMatrix.method === 'spearman' ? 'Spearman' : 'Pearson'} Correlation Matrix${facetLabel ? ` — ${facetLabel}` : ''}`,
-        subtitle: 'Cell format: r (two-tailed p-value)',
-        columns,
-        rows
-    };
-}
 
 export default vizTrendPlotsModule;
