@@ -1,11 +1,11 @@
 /**
  * js/modules/descriptives/vizTrendPanel.js
  * EViews-Style Hierarchical 2-Level Custom Panel for Trend & Data Visualization
- * Complies with SAT Module Interface Contract (customPanel: true):
- *   - 100% English UI
- *   - Checkbox-First Available Variables with Color-Coded Scale Badges
- *   - Defensive signature resolver compatible with all configPanel.js customPanel hooks
- *   - High-specificity CSS guards against global .config-panel select height rules
+ * Fully aligned with ConfigPanelUI (configPanel.js):
+ *   - Reads/mutates config.custom ({ slots, options, custom })
+ *   - Consumes { config, variables, rerender, clearErrors, toast }
+ *   - High-specificity CSS guards for single-select dropdown height
+ *   - 100% English UI, Checkbox-First with Color-Coded Scale Badges
  */
 
 import { CHART_PALETTES } from '../../core/charts/chartCore.js';
@@ -66,12 +66,14 @@ export const GRAPH_FAMILIES = [
     }
 ];
 
-const STYLE_ID = 'sat-viz-trend-panel-style-v2';
+const STYLE_ID = 'sat-viz-trend-panel-style-v3';
 
 function injectPanelStyles() {
     if (typeof document === 'undefined' || document.getElementById(STYLE_ID)) return;
-    const old = document.getElementById('sat-viz-trend-panel-style');
-    if (old) old.remove();
+    ['sat-viz-trend-panel-style', 'sat-viz-trend-panel-style-v2'].forEach((id) => {
+        const old = document.getElementById(id);
+        if (old) old.remove();
+    });
 
     const style = document.createElement('style');
     style.id = STYLE_ID;
@@ -93,9 +95,9 @@ function injectPanelStyles() {
         .vtp-row { display:grid; grid-template-columns:1fr 1fr; gap:7px; align-items:end; }
         .vtp-row-3 { display:grid; grid-template-columns:1fr 1fr 1fr; gap:6px; align-items:end; }
 
-        /* High-specificity guards to prevent global .config-panel select height overrides */
-        .vtp-root select.vtp-select,
-        .config-panel .vtp-root select.vtp-select {
+        /* High-specificity guards against global .config-panel select height overrides */
+        #config-panel .vtp-root select.vtp-select,
+        .vtp-root select.vtp-select {
             display:block !important;
             width:100% !important;
             max-width:100% !important;
@@ -115,8 +117,8 @@ function injectPanelStyles() {
             text-overflow:ellipsis !important;
             white-space:nowrap !important;
         }
-        .vtp-root input.vtp-input,
-        .config-panel .vtp-root input.vtp-input {
+        #config-panel .vtp-root input.vtp-input,
+        .vtp-root input.vtp-input {
             display:block !important;
             width:100% !important;
             max-width:100% !important;
@@ -131,15 +133,15 @@ function injectPanelStyles() {
             background-color:#ffffff !important;
             color:#0f172a !important;
         }
-        .vtp-root select.vtp-select:focus,
-        .vtp-root input.vtp-input:focus {
+        #config-panel .vtp-root select.vtp-select:focus,
+        #config-panel .vtp-root input.vtp-input:focus {
             outline:none !important;
             border-color:#2563eb !important;
             box-shadow:0 0 0 2px rgba(37,99,235,0.12) !important;
         }
 
         .vtp-varbox {
-            max-height:150px; overflow-y:auto; border:1px solid #cbd5e1; border-radius:4px;
+            max-height:156px; overflow-y:auto; border:1px solid #cbd5e1; border-radius:4px;
             background:#ffffff; padding:3px; display:flex; flex-direction:column; gap:2px;
         }
         .vtp-varitem {
@@ -269,102 +271,33 @@ export function getDefaultCustomConfig() {
 }
 
 /**
- * Extracts normalized variable array from any SAT DataStore / DataContext / Array shape.
+ * Returns mutable reference to config.custom (aligns with ConfigPanelUI's { slots, options, custom }).
  */
-function extractVariablesFromSource(src) {
-    if (!src) return null;
-    if (Array.isArray(src)) return src;
-    if (typeof src !== 'object') return null;
-
-    if (Array.isArray(src.variables)) return src.variables;
-    if (typeof src.getVariables === 'function') {
-        const res = src.getVariables();
-        if (Array.isArray(res)) return res;
+function resolveCustomState(rootConfig) {
+    if (!rootConfig || typeof rootConfig !== 'object') {
+        return getDefaultCustomConfig();
     }
-    if (typeof src.getContext === 'function') {
-        const ctx = src.getContext();
-        if (ctx && Array.isArray(ctx.variables)) return ctx.variables;
+    // ConfigPanelUI wraps custom panel config under rootConfig.custom
+    if ('slots' in rootConfig || 'options' in rootConfig || 'custom' in rootConfig) {
+        if (!rootConfig.custom || typeof rootConfig.custom !== 'object') {
+            rootConfig.custom = getDefaultCustomConfig();
+        }
+        ensureConfigDefaults(rootConfig.custom);
+        return rootConfig.custom;
     }
-    if (src.state && Array.isArray(src.state.variables)) return src.state.variables;
-    if (src.data && Array.isArray(src.data.variables)) return src.data.variables;
-    if (src.dataContext) return extractVariablesFromSource(src.dataContext);
-    if (src.dataStore) return extractVariablesFromSource(src.dataStore);
-    if (src.store) return extractVariablesFromSource(src.store);
-    return null;
+    ensureConfigDefaults(rootConfig);
+    return rootConfig;
 }
 
-function isDataSourceObject(obj) {
-    if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return false;
-    return (
-        Array.isArray(obj.variables) ||
-        typeof obj.getColumn === 'function' ||
-        typeof obj.getVariables === 'function' ||
-        typeof obj.getMatrix === 'function' ||
-        typeof obj.getContext === 'function' ||
-        (obj.state && Array.isArray(obj.state.variables))
-    );
-}
-
-/**
- * Resolves all possible SAT configPanel.js customPanel call signatures:
- *   - (container, { dataContext, dataStore, variables, config, onChange, ... })
- *   - (container, dataContext, config, onChange)
- *   - (container, config, dataContext, onChange)
- *   - (container, variables, config, onChange)
- *   - (container, config, variables, onChange)
- */
-function resolveCustomPanelArgs(rawArgs) {
-    let variables = null;
-    let config = null;
-    let onChange = null;
-
-    // 1. Check bundled options object signature: (container, { config, variables/dataContext/dataStore, onChange })
-    if (rawArgs.length === 1 && rawArgs[0] && typeof rawArgs[0] === 'object' && !Array.isArray(rawArgs[0])) {
-        const bag = rawArgs[0];
-        variables = extractVariablesFromSource(bag.variables)
-            || extractVariablesFromSource(bag.dataContext)
-            || extractVariablesFromSource(bag.dataStore)
-            || extractVariablesFromSource(bag.store)
-            || extractVariablesFromSource(bag);
-        config = bag.config || bag.customConfig || (typeof bag.getConfig === 'function' ? bag.getConfig() : null) || (!isDataSourceObject(bag.state) ? bag.state : null);
-        onChange = bag.onChange || bag.onConfigChange || bag.updateConfig || bag.onUpdate || bag.setConfig || null;
-    } else {
-        // 2. Positional arguments: classify each arg by shape
-        for (const arg of rawArgs) {
-            if (!arg) continue;
-            if (typeof arg === 'function') {
-                if (!onChange) onChange = arg;
-                continue;
-            }
-            if (Array.isArray(arg)) {
-                if (!variables) variables = arg;
-                continue;
-            }
-            if (typeof arg === 'object') {
-                if (isDataSourceObject(arg)) {
-                    if (!variables) variables = extractVariablesFromSource(arg);
-                    continue;
-                }
-                if (!config) config = arg;
-            }
+function ensureConfigDefaults(cfg) {
+    const defs = getDefaultCustomConfig();
+    for (const [k, v] of Object.entries(defs)) {
+        if (cfg[k] === undefined) {
+            cfg[k] = Array.isArray(v) ? [...v] : v;
         }
     }
-
-    const normalizedVars = (Array.isArray(variables) ? variables : []).map((v) => {
-        if (typeof v === 'string') return { name: v, type: 'Numeric', measure: 'Scale' };
-        return {
-            ...v,
-            name: String(v.name ?? v.id ?? v.key ?? ''),
-            type: v.type ?? v.dataType ?? v.varType ?? '',
-            measure: v.measure ?? v.scale ?? v.level ?? ''
-        };
-    }).filter((v) => v.name.length > 0);
-
-    return {
-        variables: normalizedVars,
-        config: config || getDefaultCustomConfig(),
-        onChange: typeof onChange === 'function' ? onChange : (() => {})
-    };
+    if (!Array.isArray(cfg.yVars)) cfg.yVars = [];
+    if (!Array.isArray(cfg.rightAxisVars)) cfg.rightAxisVars = [];
 }
 
 function getVarBadgeInfo(v) {
@@ -378,26 +311,10 @@ function getVarBadgeInfo(v) {
 
 function isNumericVar(v) {
     const t = String(v.type || '').toLowerCase();
-    if (t) {
-        if (t === 'string' || t === 'text' || t === 'char' || t === 'date' || t === 'datetime' || t === 'boolean') {
-            return false;
-        }
-        return true;
-    }
+    if (t === 'string' || t === 'text' || t === 'char' || t === 'boolean') return false;
+    if (t === 'numeric' || t === 'number' || t === 'float' || t === 'integer') return true;
     const m = String(v.measure || '').toLowerCase();
-    if (m === 'nominal') return false;
-    return true;
-}
-
-function ensureConfigDefaults(config) {
-    const defs = getDefaultCustomConfig();
-    for (const [k, v] of Object.entries(defs)) {
-        if (config[k] === undefined) {
-            config[k] = Array.isArray(v) ? [...v] : v;
-        }
-    }
-    if (!Array.isArray(config.yVars)) config.yVars = [];
-    if (!Array.isArray(config.rightAxisVars)) config.rightAxisVars = [];
+    return m !== 'nominal';
 }
 
 function createEl(tag, attrs = {}, children = []) {
@@ -445,12 +362,17 @@ function buildCard(title, openByDefault, bodyNodes) {
 }
 
 /**
- * Main SAT Custom Panel Renderer.
+ * Main SAT Custom Panel Renderer matching ConfigPanelUI:
+ *   mod.renderCustomPanel(mountEl, { config, variables, rerender, clearErrors, toast })
  */
-export function renderCustomPanel(container, ...rawArgs) {
+export function renderCustomPanel(container, ctx = {}) {
     injectPanelStyles();
-    const { variables, config, onChange } = resolveCustomPanelArgs(rawArgs);
-    ensureConfigDefaults(config);
+
+    const variables = Array.isArray(ctx.variables)
+        ? ctx.variables
+        : (Array.isArray(ctx.dataContext?.variables) ? ctx.dataContext.variables : []);
+    const cfg = resolveCustomState(ctx.config);
+    const clearErrors = typeof ctx.clearErrors === 'function' ? ctx.clearErrors : (() => {});
 
     const draw = () => {
         const scrollParent = container.closest('.cfg-scroll') || container.parentElement;
@@ -466,18 +388,18 @@ export function renderCustomPanel(container, ...rawArgs) {
             ...numericVars.map((v) => ({ value: v.name, label: v.name }))
         ];
 
-        const notify = (rerender = false) => {
-            onChange(config);
-            if (rerender) draw();
+        const notify = (needsRedraw = false) => {
+            clearErrors();
+            if (needsRedraw) draw();
         };
 
-        const activeFamilyObj = GRAPH_FAMILIES.find((f) => f.id === config.graphFamily) || GRAPH_FAMILIES[0];
-        if (!activeFamilyObj.subTypes.some((st) => st.id === config.subType)) {
-            config.subType = activeFamilyObj.subTypes[0].id;
+        const activeFamilyObj = GRAPH_FAMILIES.find((f) => f.id === cfg.graphFamily) || GRAPH_FAMILIES[0];
+        if (!activeFamilyObj.subTypes.some((st) => st.id === cfg.subType)) {
+            cfg.subType = activeFamilyObj.subTypes[0].id;
         }
 
-        const fam = config.graphFamily;
-        const sub = config.subType;
+        const fam = cfg.graphFamily;
+        const sub = cfg.subType;
         const root = createEl('div', { className: 'vtp-root' });
 
         // =====================================================================
@@ -487,15 +409,15 @@ export function renderCustomPanel(container, ...rawArgs) {
             type: 'text',
             className: 'vtp-input',
             placeholder: 'Filter numeric series...',
-            value: config._searchVar || ''
+            value: cfg._searchVar || ''
         });
 
         const varListBox = createEl('div', { className: 'vtp-varbox' });
-        const countLabel = createEl('span', { textContent: `${config.yVars.length} selected`, className: 'vtp-hint' });
+        const countLabel = createEl('span', { textContent: `${cfg.yVars.length} selected`, className: 'vtp-hint' });
 
         const renderVarCheckboxes = () => {
             varListBox.innerHTML = '';
-            const q = (config._searchVar || '').trim().toLowerCase();
+            const q = (cfg._searchVar || '').trim().toLowerCase();
             const filtered = numericVars.filter((v) => !q || v.name.toLowerCase().includes(q));
             if (filtered.length === 0) {
                 varListBox.appendChild(createEl('div', {
@@ -505,17 +427,17 @@ export function renderCustomPanel(container, ...rawArgs) {
                 return;
             }
             for (const v of filtered) {
-                const checked = config.yVars.includes(v.name);
+                const checked = cfg.yVars.includes(v.name);
                 const badge = getVarBadgeInfo(v);
                 const cb = createEl('input', { type: 'checkbox', checked });
                 cb.addEventListener('change', (e) => {
                     if (e.target.checked) {
-                        if (!config.yVars.includes(v.name)) config.yVars.push(v.name);
+                        if (!cfg.yVars.includes(v.name)) cfg.yVars.push(v.name);
                     } else {
-                        config.yVars = config.yVars.filter((n) => n !== v.name);
-                        config.rightAxisVars = config.rightAxisVars.filter((n) => n !== v.name);
+                        cfg.yVars = cfg.yVars.filter((n) => n !== v.name);
+                        cfg.rightAxisVars = cfg.rightAxisVars.filter((n) => n !== v.name);
                     }
-                    countLabel.textContent = `${config.yVars.length} selected`;
+                    countLabel.textContent = `${cfg.yVars.length} selected`;
                     notify(true);
                 });
                 varListBox.appendChild(createEl('label', { className: 'vtp-varitem', title: v.name }, [
@@ -527,7 +449,7 @@ export function renderCustomPanel(container, ...rawArgs) {
         };
         renderVarCheckboxes();
         searchInput.addEventListener('input', (e) => {
-            config._searchVar = e.target.value;
+            cfg._searchVar = e.target.value;
             renderVarCheckboxes();
         });
 
@@ -536,8 +458,8 @@ export function renderCustomPanel(container, ...rawArgs) {
             className: 'vtp-btn-mini',
             textContent: 'Clear',
             onClick: () => {
-                config.yVars = [];
-                config.rightAxisVars = [];
+                cfg.yVars = [];
+                cfg.rightAxisVars = [];
                 notify(true);
             }
         });
@@ -563,7 +485,7 @@ export function renderCustomPanel(container, ...rawArgs) {
             const xOpts = (fam === 'xy-rel' && sub !== 'splom') ? numVarOptions : allVarOptions;
             varSectionNodes.push(createEl('div', { className: 'vtp-field' }, [
                 createEl('span', { className: 'vtp-label', textContent: xAxisLabelMap[fam] }),
-                buildSelect(xOpts, config.xVar, (val) => { config.xVar = val; notify(true); })
+                buildSelect(xOpts, cfg.xVar, (val) => { cfg.xVar = val; notify(true); })
             ]));
         }
 
@@ -574,18 +496,18 @@ export function renderCustomPanel(container, ...rawArgs) {
         varSectionNodes.push(createEl('div', { className: 'vtp-row' }, [
             createEl('div', { className: 'vtp-field' }, [
                 createEl('span', { className: 'vtp-label', textContent: grpTitle }),
-                buildSelect(allVarOptions, config.groupVar, (val) => { config.groupVar = val; notify(true); })
+                buildSelect(allVarOptions, cfg.groupVar, (val) => { cfg.groupVar = val; notify(true); })
             ]),
             createEl('div', { className: 'vtp-field' }, [
                 createEl('span', { className: 'vtp-label', textContent: 'Facet / Small Multiples' }),
-                buildSelect(allVarOptions, config.facetVar, (val) => { config.facetVar = val; notify(false); })
+                buildSelect(allVarOptions, cfg.facetVar, (val) => { cfg.facetVar = val; notify(false); })
             ])
         ]));
 
         if (fam === 'xy-rel' && sub === 'bubble') {
             varSectionNodes.push(createEl('div', { className: 'vtp-field' }, [
                 createEl('span', { className: 'vtp-label', textContent: 'Bubble Size Variable (Positive Numeric)' }),
-                buildSelect(numVarOptions, config.sizeVar, (val) => { config.sizeVar = val; notify(false); })
+                buildSelect(numVarOptions, cfg.sizeVar, (val) => { cfg.sizeVar = val; notify(false); })
             ]));
         }
 
@@ -600,11 +522,11 @@ export function renderCustomPanel(container, ...rawArgs) {
                     createEl('span', { className: 'vtp-label', textContent: 'Graph Family (Level 1)' }),
                     buildSelect(
                         GRAPH_FAMILIES.map((f) => ({ value: f.id, label: f.label })),
-                        config.graphFamily,
+                        cfg.graphFamily,
                         (val) => {
-                            config.graphFamily = val;
+                            cfg.graphFamily = val;
                             const nextFam = GRAPH_FAMILIES.find((f) => f.id === val);
-                            config.subType = nextFam ? nextFam.subTypes[0].id : 'line-symbol';
+                            cfg.subType = nextFam ? nextFam.subTypes[0].id : 'line-symbol';
                             notify(true);
                         }
                     )
@@ -613,14 +535,14 @@ export function renderCustomPanel(container, ...rawArgs) {
                     createEl('span', { className: 'vtp-label', textContent: 'Graph Type (Level 2)' }),
                     buildSelect(
                         activeFamilyObj.subTypes.map((st) => ({ value: st.id, label: st.label })),
-                        config.subType,
-                        (val) => { config.subType = val; notify(true); }
+                        cfg.subType,
+                        (val) => { cfg.subType = val; notify(true); }
                     )
                 ])
             ])
         ];
 
-        if (fam === 'time-trend' && config.yVars.length > 1 && sub !== 'area-band' && sub !== 'seasonal-subseries' && sub !== 'panel-spaghetti') {
+        if (fam === 'time-trend' && cfg.yVars.length > 1 && sub !== 'area-band' && sub !== 'seasonal-subseries' && sub !== 'panel-spaghetti') {
             graphNodes.push(createEl('div', { className: 'vtp-subbox' }, [
                 createEl('div', { className: 'vtp-row' }, [
                     createEl('div', { className: 'vtp-field' }, [
@@ -628,23 +550,23 @@ export function renderCustomPanel(container, ...rawArgs) {
                         buildSelect([
                             { value: 'single', label: 'Single Graph (Overlay / Dual Y)' },
                             { value: 'small-multiples', label: 'Multiple Graphs (Small Multiples)' }
-                        ], config.multiSeriesMode, (val) => { config.multiSeriesMode = val; notify(true); })
+                        ], cfg.multiSeriesMode, (val) => { cfg.multiSeriesMode = val; notify(true); })
                     ]),
-                    config.multiSeriesMode === 'small-multiples'
-                        ? buildCheckbox('Shared Y-Axis Scale', config.sharedYScale, (v) => { config.sharedYScale = v; notify(false); })
+                    cfg.multiSeriesMode === 'small-multiples'
+                        ? buildCheckbox('Shared Y-Axis Scale', cfg.sharedYScale, (v) => { cfg.sharedYScale = v; notify(false); })
                         : createEl('span', { className: 'vtp-hint', textContent: 'Assign Right Y-Axis below if units differ.' })
                 ])
             ]));
 
-            if (config.multiSeriesMode === 'single') {
-                const rightChecks = config.yVars.map((vName) => buildCheckbox(
+            if (cfg.multiSeriesMode === 'single') {
+                const rightChecks = cfg.yVars.map((vName) => buildCheckbox(
                     `${vName} → Right Y`,
-                    config.rightAxisVars.includes(vName),
+                    cfg.rightAxisVars.includes(vName),
                     (checked) => {
                         if (checked) {
-                            if (!config.rightAxisVars.includes(vName)) config.rightAxisVars.push(vName);
+                            if (!cfg.rightAxisVars.includes(vName)) cfg.rightAxisVars.push(vName);
                         } else {
-                            config.rightAxisVars = config.rightAxisVars.filter((n) => n !== vName);
+                            cfg.rightAxisVars = cfg.rightAxisVars.filter((n) => n !== vName);
                         }
                         notify(false);
                     }
@@ -664,7 +586,7 @@ export function renderCustomPanel(container, ...rawArgs) {
                     { value: 'sum', label: 'Sum (Total)' },
                     { value: 'median', label: 'Median' },
                     { value: 'count', label: 'Valid Count (N)' }
-                ], config.aggMethod, (val) => { config.aggMethod = val; notify(false); })
+                ], cfg.aggMethod, (val) => { cfg.aggMethod = val; notify(false); })
             ]));
         }
 
@@ -674,7 +596,7 @@ export function renderCustomPanel(container, ...rawArgs) {
                 buildSelect([
                     { value: 'pearson', label: 'Pearson r' },
                     { value: 'spearman', label: 'Spearman ρ (Rank)' }
-                ], config.corrMethod, (val) => { config.corrMethod = val; notify(false); })
+                ], cfg.corrMethod, (val) => { cfg.corrMethod = val; notify(false); })
             ]));
         }
 
@@ -685,7 +607,7 @@ export function renderCustomPanel(container, ...rawArgs) {
                     { value: 'minmax', label: 'Min–Max Normalized [0, 1]' },
                     { value: 'zscore', label: 'Z-Score Standardized' },
                     { value: 'raw', label: 'Raw Original Scale' }
-                ], config.parallelScale, (val) => { config.parallelScale = val; notify(false); })
+                ], cfg.parallelScale, (val) => { cfg.parallelScale = val; notify(false); })
             ]));
         }
 
@@ -694,7 +616,7 @@ export function renderCustomPanel(container, ...rawArgs) {
         // =====================================================================
         // SECTION 3: SERIES TRANSFORMATION (NON-DESTRUCTIVE, EVIEWS-STYLE)
         // =====================================================================
-        const needsSeason = config.transform === 'ds' || config.transform === 'yoy' || (fam === 'time-trend' && sub === 'seasonal-subseries');
+        const needsSeason = cfg.transform === 'ds' || cfg.transform === 'yoy' || (fam === 'time-trend' && sub === 'seasonal-subseries');
         const transformNodes = [
             createEl('div', { className: 'vtp-row' }, [
                 createEl('div', { className: 'vtp-field' }, [
@@ -709,7 +631,7 @@ export function renderCustomPanel(container, ...rawArgs) {
                         { value: 'yoy', label: 'YoY % Change (s)' },
                         { value: 'index100', label: 'Base Index (t0 = 100)' },
                         { value: 'zscore', label: 'Z-Score Standardized' }
-                    ], config.transform, (val) => { config.transform = val; notify(true); })
+                    ], cfg.transform, (val) => { cfg.transform = val; notify(true); })
                 ]),
                 needsSeason
                     ? createEl('div', { className: 'vtp-field' }, [
@@ -717,12 +639,12 @@ export function renderCustomPanel(container, ...rawArgs) {
                         createEl('input', {
                             type: 'number', min: 2, max: 24, step: 1,
                             className: 'vtp-input',
-                            value: config.seasonalPeriod,
-                            onInput: (e) => { config.seasonalPeriod = Math.max(2, parseInt(e.target.value, 10) || 4); notify(false); }
+                            value: cfg.seasonalPeriod,
+                            onInput: (e) => { cfg.seasonalPeriod = Math.max(2, parseInt(e.target.value, 10) || 4); notify(false); }
                         })
                     ])
                     : (fam === 'time-trend'
-                        ? buildCheckbox('Sort by Time / X Axis', config.sortByX, (v) => { config.sortByX = v; notify(false); })
+                        ? buildCheckbox('Sort by Time / X Axis', cfg.sortByX, (v) => { cfg.sortByX = v; notify(false); })
                         : createEl('span', { className: 'vtp-hint', textContent: 'Non-destructive; DataStore unchanged.' }))
             ])
         ];
@@ -744,15 +666,15 @@ export function renderCustomPanel(container, ...rawArgs) {
                     { value: 'logarithmic', label: 'Logarithmic — a + b·ln(x)' },
                     { value: 'exponential', label: 'Exponential — a·exp(b·x)' },
                     { value: 'power', label: 'Power — a·x^b' }
-                ], config.trendFit, (val) => { config.trendFit = val; notify(true); })
+                ], cfg.trendFit, (val) => { cfg.trendFit = val; notify(true); })
             ]));
 
-            if (config.trendFit !== 'none' && sub !== 'splom') {
+            if (cfg.trendFit !== 'none' && sub !== 'splom') {
                 overlayNodes.push(createEl('div', { className: 'vtp-check-grid' }, [
-                    buildCheckbox('95% Confidence Band (CI)', config.showCiBand, (v) => { config.showCiBand = v; notify(false); }),
-                    buildCheckbox('95% Prediction Band (PI)', config.showPiBand, (v) => { config.showPiBand = v; notify(false); }),
-                    buildCheckbox('Equation & R² Box', config.showEquation, (v) => { config.showEquation = v; notify(false); }),
-                    ...(fam === 'xy-rel' && config.groupVar ? [buildCheckbox('Fit Separately by Group', config.fitByGroup, (v) => { config.fitByGroup = v; notify(false); })] : [])
+                    buildCheckbox('95% Confidence Band (CI)', cfg.showCiBand, (v) => { cfg.showCiBand = v; notify(false); }),
+                    buildCheckbox('95% Prediction Band (PI)', cfg.showPiBand, (v) => { cfg.showPiBand = v; notify(false); }),
+                    buildCheckbox('Equation & R² Box', cfg.showEquation, (v) => { cfg.showEquation = v; notify(false); }),
+                    ...(fam === 'xy-rel' && cfg.groupVar ? [buildCheckbox('Fit Separately by Group', cfg.fitByGroup, (v) => { cfg.fitByGroup = v; notify(false); })] : [])
                 ]));
             }
         }
@@ -772,30 +694,30 @@ export function renderCustomPanel(container, ...rawArgs) {
                     { value: 'hp', label: 'Hodrick-Prescott (HP) Filter' }
                 ];
 
-            if (!smOpts.some((o) => o.value === config.smoother)) config.smoother = 'none';
+            if (!smOpts.some((o) => o.value === cfg.smoother)) cfg.smoother = 'none';
 
             overlayNodes.push(createEl('div', { className: 'vtp-field' }, [
                 createEl('span', { className: 'vtp-label', textContent: 'Non-Parametric Smoother / Filter' }),
-                buildSelect(smOpts, config.smoother, (val) => { config.smoother = val; notify(true); })
+                buildSelect(smOpts, cfg.smoother, (val) => { cfg.smoother = val; notify(true); })
             ]));
 
-            if (['sma-centered', 'sma-trailing', 'ema'].includes(config.smoother)) {
+            if (['sma-centered', 'sma-trailing', 'ema'].includes(cfg.smoother)) {
                 overlayNodes.push(createEl('div', { className: 'vtp-field' }, [
                     createEl('span', { className: 'vtp-label', textContent: 'Moving Average Window (k)' }),
                     createEl('input', {
                         type: 'number', min: 2, max: 100, step: 1, className: 'vtp-input',
-                        value: config.maWindow,
-                        onInput: (e) => { config.maWindow = Math.max(2, parseInt(e.target.value, 10) || 5); notify(false); }
+                        value: cfg.maWindow,
+                        onInput: (e) => { cfg.maWindow = Math.max(2, parseInt(e.target.value, 10) || 5); notify(false); }
                     })
                 ]));
-            } else if (config.smoother === 'loess') {
+            } else if (cfg.smoother === 'loess') {
                 overlayNodes.push(createEl('div', { className: 'vtp-row' }, [
                     createEl('div', { className: 'vtp-field' }, [
                         createEl('span', { className: 'vtp-label', textContent: 'LOESS Span (α: 0.15–1.0)' }),
                         createEl('input', {
                             type: 'number', min: 0.15, max: 1.0, step: 0.05, className: 'vtp-input',
-                            value: config.loessSpan,
-                            onInput: (e) => { config.loessSpan = Math.max(0.15, Math.min(1.0, parseFloat(e.target.value) || 0.5)); notify(false); }
+                            value: cfg.loessSpan,
+                            onInput: (e) => { cfg.loessSpan = Math.max(0.15, Math.min(1.0, parseFloat(e.target.value) || 0.5)); notify(false); }
                         })
                     ]),
                     createEl('div', { className: 'vtp-field' }, [
@@ -803,10 +725,10 @@ export function renderCustomPanel(container, ...rawArgs) {
                         buildSelect([
                             { value: '1', label: '1 — Local Linear' },
                             { value: '2', label: '2 — Local Quadratic' }
-                        ], config.loessDegree, (val) => { config.loessDegree = parseInt(val, 10) || 1; notify(false); })
+                        ], cfg.loessDegree, (val) => { cfg.loessDegree = parseInt(val, 10) || 1; notify(false); })
                     ])
                 ]));
-            } else if (config.smoother === 'hp') {
+            } else if (cfg.smoother === 'hp') {
                 const presets = [
                     { label: 'Annual (100)', val: 100 },
                     { label: 'Quarterly (1600)', val: 1600 },
@@ -815,9 +737,9 @@ export function renderCustomPanel(container, ...rawArgs) {
                 const pillRow = createEl('div', { className: 'vtp-pill-row' }, presets.map((pr) =>
                     createEl('button', {
                         type: 'button',
-                        className: `vtp-pill ${Number(config.hpLambda) === pr.val ? 'active' : ''}`,
+                        className: `vtp-pill ${Number(cfg.hpLambda) === pr.val ? 'active' : ''}`,
                         textContent: pr.label,
-                        onClick: () => { config.hpLambda = pr.val; notify(true); }
+                        onClick: () => { cfg.hpLambda = pr.val; notify(true); }
                     })
                 ));
                 overlayNodes.push(createEl('div', { className: 'vtp-subbox' }, [
@@ -828,8 +750,8 @@ export function renderCustomPanel(container, ...rawArgs) {
                             createEl('span', { className: 'vtp-label', textContent: 'Custom λ' }),
                             createEl('input', {
                                 type: 'number', min: 1, step: 10, className: 'vtp-input',
-                                value: config.hpLambda,
-                                onInput: (e) => { config.hpLambda = Math.max(1, parseFloat(e.target.value) || 1600); notify(false); }
+                                value: cfg.hpLambda,
+                                onInput: (e) => { cfg.hpLambda = Math.max(1, parseFloat(e.target.value) || 1600); notify(false); }
                             })
                         ]),
                         createEl('div', { className: 'vtp-field' }, [
@@ -837,7 +759,7 @@ export function renderCustomPanel(container, ...rawArgs) {
                             buildSelect([
                                 { value: 'overlay', label: 'Overlay on Series' },
                                 { value: 'two-panel', label: '2-Panel (Trend & Cycle)' }
-                            ], config.hpLayout, (val) => { config.hpLayout = val; notify(false); })
+                            ], cfg.hpLayout, (val) => { cfg.hpLayout = val; notify(false); })
                         ])
                     ])
                 ]));
@@ -846,18 +768,18 @@ export function renderCustomPanel(container, ...rawArgs) {
 
         if (fam === 'xy-rel' && sub !== 'splom') {
             overlayNodes.push(createEl('div', { className: 'vtp-check-grid' }, [
-                buildCheckbox('Confidence Ellipse', config.showEllipse, (v) => { config.showEllipse = v; notify(true); }),
-                buildCheckbox('Rug Plot (X & Y)', config.showRug, (v) => { config.showRug = v; notify(false); }),
-                buildCheckbox('Label Outliers (|Z|>3)', config.labelOutliers, (v) => { config.labelOutliers = v; notify(false); })
+                buildCheckbox('Confidence Ellipse', cfg.showEllipse, (v) => { cfg.showEllipse = v; notify(true); }),
+                buildCheckbox('Rug Plot (X & Y)', cfg.showRug, (v) => { cfg.showRug = v; notify(false); }),
+                buildCheckbox('Label Outliers (|Z|>3)', cfg.labelOutliers, (v) => { cfg.labelOutliers = v; notify(false); })
             ]));
-            if (config.showEllipse) {
+            if (cfg.showEllipse) {
                 overlayNodes.push(createEl('div', { className: 'vtp-field' }, [
                     createEl('span', { className: 'vtp-label', textContent: 'Ellipse Confidence Level' }),
                     buildSelect([
                         { value: '0.90', label: '90%' },
                         { value: '0.95', label: '95% (Default)' },
                         { value: '0.99', label: '99%' }
-                    ], config.ellipseLevel, (val) => { config.ellipseLevel = parseFloat(val) || 0.95; notify(false); })
+                    ], cfg.ellipseLevel, (val) => { cfg.ellipseLevel = parseFloat(val) || 0.95; notify(false); })
                 ]));
             }
         }
@@ -871,7 +793,7 @@ export function renderCustomPanel(container, ...rawArgs) {
                             { value: 'frequency', label: 'Frequency (Count)' },
                             { value: 'density', label: 'Density' },
                             { value: 'percent', label: 'Percent (%)' }
-                        ], config.histYMode, (val) => { config.histYMode = val; notify(false); })
+                        ], cfg.histYMode, (val) => { cfg.histYMode = val; notify(false); })
                     ]),
                     createEl('div', { className: 'vtp-field' }, [
                         createEl('span', { className: 'vtp-label', textContent: 'Binning Rule' }),
@@ -881,42 +803,42 @@ export function renderCustomPanel(container, ...rawArgs) {
                             { value: 'sturges', label: 'Sturges' },
                             { value: 'sqrt', label: 'Square Root' },
                             { value: 'fixed', label: 'Custom Bin Count' }
-                        ], config.binRule, (val) => { config.binRule = val; notify(true); })
+                        ], cfg.binRule, (val) => { cfg.binRule = val; notify(true); })
                     ])
                 ]));
-                if (config.binRule === 'fixed') {
+                if (cfg.binRule === 'fixed') {
                     overlayNodes.push(createEl('div', { className: 'vtp-field' }, [
                         createEl('span', { className: 'vtp-label', textContent: 'Number of Bins' }),
                         createEl('input', {
                             type: 'number', min: 2, max: 60, className: 'vtp-input',
-                            value: config.customBins,
-                            onInput: (e) => { config.customBins = Math.max(2, parseInt(e.target.value, 10) || 12); notify(false); }
+                            value: cfg.customBins,
+                            onInput: (e) => { cfg.customBins = Math.max(2, parseInt(e.target.value, 10) || 12); notify(false); }
                         })
                     ]));
                 }
                 overlayNodes.push(createEl('div', { className: 'vtp-check-grid' }, [
-                    buildCheckbox('Normal Curve Overlay', config.overlayNormal, (v) => { config.overlayNormal = v; notify(false); }),
-                    buildCheckbox('KDE Curve Overlay', config.overlayKde, (v) => { config.overlayKde = v; notify(false); }),
-                    buildCheckbox('Frequency Polygon', config.overlayPolygon, (v) => { config.overlayPolygon = v; notify(false); }),
-                    buildCheckbox('Rug Plot', config.showRug, (v) => { config.showRug = v; notify(false); })
+                    buildCheckbox('Normal Curve Overlay', cfg.overlayNormal, (v) => { cfg.overlayNormal = v; notify(false); }),
+                    buildCheckbox('KDE Curve Overlay', cfg.overlayKde, (v) => { cfg.overlayKde = v; notify(false); }),
+                    buildCheckbox('Frequency Polygon', cfg.overlayPolygon, (v) => { cfg.overlayPolygon = v; notify(false); }),
+                    buildCheckbox('Rug Plot', cfg.showRug, (v) => { cfg.showRug = v; notify(false); })
                 ]));
             }
 
-            if (sub === 'kde' || sub === 'violin' || sub === 'raincloud' || (sub === 'histogram' && config.overlayKde)) {
+            if (sub === 'kde' || sub === 'violin' || sub === 'raincloud' || (sub === 'histogram' && cfg.overlayKde)) {
                 overlayNodes.push(createEl('div', { className: 'vtp-row' }, [
                     createEl('div', { className: 'vtp-field' }, [
                         createEl('span', { className: 'vtp-label', textContent: 'KDE Kernel' }),
                         buildSelect([
                             { value: 'gaussian', label: 'Gaussian (Silverman)' },
                             { value: 'epanechnikov', label: 'Epanechnikov' }
-                        ], config.kdeKernel, (val) => { config.kdeKernel = val; notify(false); })
+                        ], cfg.kdeKernel, (val) => { cfg.kdeKernel = val; notify(false); })
                     ]),
                     createEl('div', { className: 'vtp-field' }, [
                         createEl('span', { className: 'vtp-label', textContent: 'Bandwidth Adjust (×h)' }),
                         createEl('input', {
                             type: 'number', min: 0.25, max: 3.0, step: 0.1, className: 'vtp-input',
-                            value: config.kdeBwMult,
-                            onInput: (e) => { config.kdeBwMult = Math.max(0.2, parseFloat(e.target.value) || 1.0); notify(false); }
+                            value: cfg.kdeBwMult,
+                            onInput: (e) => { cfg.kdeBwMult = Math.max(0.2, parseFloat(e.target.value) || 1.0); notify(false); }
                         })
                     ])
                 ]));
@@ -924,10 +846,10 @@ export function renderCustomPanel(container, ...rawArgs) {
 
             if (sub === 'kde' || sub === 'ecdf') {
                 overlayNodes.push(createEl('div', { className: 'vtp-check-grid' }, [
-                    buildCheckbox('Normal Reference Curve', config.overlayNormal, (v) => { config.overlayNormal = v; notify(false); }),
+                    buildCheckbox('Normal Reference Curve', cfg.overlayNormal, (v) => { cfg.overlayNormal = v; notify(false); }),
                     sub === 'kde'
-                        ? buildCheckbox('Rug Plot', config.showRug, (v) => { config.showRug = v; notify(false); })
-                        : buildCheckbox('95% DKW Confidence Band', config.showCiBand !== false, (v) => { config.showCiBand = v; notify(false); })
+                        ? buildCheckbox('Rug Plot', cfg.showRug, (v) => { cfg.showRug = v; notify(false); })
+                        : buildCheckbox('95% DKW Confidence Band', cfg.showCiBand !== false, (v) => { cfg.showCiBand = v; notify(false); })
                 ]));
             }
 
@@ -938,14 +860,14 @@ export function renderCustomPanel(container, ...rawArgs) {
                         { value: 'r6', label: 'SPSS / Minitab (R Type 6)' },
                         { value: 'tukey', label: 'EViews / Tukey Hinges' },
                         { value: 'r7', label: 'R / Excel Default (Type 7)' }
-                    ], config.quantileMethod, (val) => { config.quantileMethod = val; notify(false); })
+                    ], cfg.quantileMethod, (val) => { cfg.quantileMethod = val; notify(false); })
                 ]));
                 overlayNodes.push(createEl('div', { className: 'vtp-check-grid' }, [
-                    buildCheckbox('Mean Marker (Diamond)', config.showMeanMarker, (v) => { config.showMeanMarker = v; notify(false); }),
+                    buildCheckbox('Mean Marker (Diamond)', cfg.showMeanMarker, (v) => { cfg.showMeanMarker = v; notify(false); }),
                     ...(sub === 'boxplot' ? [
-                        buildCheckbox('Notched Median CI', config.notchedBox, (v) => { config.notchedBox = v; notify(false); }),
-                        buildCheckbox('Overlay Jittered Points', config.showJitter, (v) => { config.showJitter = v; notify(false); }),
-                        buildCheckbox('Label Outliers (1.5×/3× IQR)', config.labelOutliers, (v) => { config.labelOutliers = v; notify(false); })
+                        buildCheckbox('Notched Median CI', cfg.notchedBox, (v) => { cfg.notchedBox = v; notify(false); }),
+                        buildCheckbox('Overlay Jittered Points', cfg.showJitter, (v) => { cfg.showJitter = v; notify(false); }),
+                        buildCheckbox('Label Outliers (1.5×/3× IQR)', cfg.labelOutliers, (v) => { cfg.labelOutliers = v; notify(false); })
                     ] : [])
                 ]));
             }
@@ -961,19 +883,19 @@ export function renderCustomPanel(container, ...rawArgs) {
                             { value: 'se2', label: 'Mean ± 2 SE' },
                             { value: 'sd1', label: 'Mean ± 1 SD' },
                             { value: 'sd2', label: 'Mean ± 2 SD' }
-                        ], config.errorBarType, (val) => { config.errorBarType = val; notify(false); })
+                        ], cfg.errorBarType, (val) => { cfg.errorBarType = val; notify(false); })
                     ]),
-                    buildCheckbox('Connect Group Means', config.connectMeans, (v) => { config.connectMeans = v; notify(false); })
+                    buildCheckbox('Connect Group Means', cfg.connectMeans, (v) => { cfg.connectMeans = v; notify(false); })
                 ]));
             }
 
             if (sub === 'qq-pp') {
-                overlayNodes.push(buildCheckbox('95% Pointwise Q-Q Envelope', config.showCiBand !== false, (v) => { config.showCiBand = v; notify(false); }));
+                overlayNodes.push(buildCheckbox('95% Pointwise Q-Q Envelope', cfg.showCiBand !== false, (v) => { cfg.showCiBand = v; notify(false); }));
             }
         }
 
         if (fam === 'time-trend' && sub !== 'seasonal-subseries' && sub !== 'panel-spaghetti') {
-            overlayNodes.push(buildCheckbox('Tag IQR Outliers on Primary Series', config.labelOutliers, (v) => { config.labelOutliers = v; notify(false); }));
+            overlayNodes.push(buildCheckbox('Tag IQR Outliers on Primary Series', cfg.labelOutliers, (v) => { cfg.labelOutliers = v; notify(false); }));
         }
 
         if (overlayNodes.length > 0) {
@@ -985,45 +907,45 @@ export function renderCustomPanel(container, ...rawArgs) {
         // =====================================================================
         const axisStyleNodes = [
             createEl('div', { className: 'vtp-check-grid' }, [
-                buildCheckbox('Include Zero on Y', config.yIncludeZero, (v) => { config.yIncludeZero = v; notify(false); }),
-                buildCheckbox('Log10 Y-Axis', config.yLogScale, (v) => { config.yLogScale = v; notify(false); }),
-                ...(fam === 'xy-rel' ? [buildCheckbox('Log10 X-Axis', config.xLogScale, (v) => { config.xLogScale = v; notify(false); })] : []),
-                buildCheckbox('Show Gridlines', config.showGrid, (v) => { config.showGrid = v; notify(false); }),
-                buildCheckbox('Summary / Fit APA Table', config.showSummaryTable, (v) => { config.showSummaryTable = v; notify(false); })
+                buildCheckbox('Include Zero on Y', cfg.yIncludeZero, (v) => { cfg.yIncludeZero = v; notify(false); }),
+                buildCheckbox('Log10 Y-Axis', cfg.yLogScale, (v) => { cfg.yLogScale = v; notify(false); }),
+                ...(fam === 'xy-rel' ? [buildCheckbox('Log10 X-Axis', cfg.xLogScale, (v) => { cfg.xLogScale = v; notify(false); })] : []),
+                buildCheckbox('Show Gridlines', cfg.showGrid, (v) => { cfg.showGrid = v; notify(false); }),
+                buildCheckbox('Summary / Fit APA Table', cfg.showSummaryTable, (v) => { cfg.showSummaryTable = v; notify(false); })
             ]),
             createEl('div', { className: 'vtp-row' }, [
                 createEl('div', { className: 'vtp-field' }, [
                     createEl('span', { className: 'vtp-label', textContent: 'Y-Axis Min (Auto)' }),
                     createEl('input', {
                         type: 'number', step: 'any', className: 'vtp-input', placeholder: 'Auto',
-                        value: config.yMin,
-                        onInput: (e) => { config.yMin = e.target.value; notify(false); }
+                        value: cfg.yMin,
+                        onInput: (e) => { cfg.yMin = e.target.value; notify(false); }
                     })
                 ]),
                 createEl('div', { className: 'vtp-field' }, [
                     createEl('span', { className: 'vtp-label', textContent: 'Y-Axis Max (Auto)' }),
                     createEl('input', {
                         type: 'number', step: 'any', className: 'vtp-input', placeholder: 'Auto',
-                        value: config.yMax,
-                        onInput: (e) => { config.yMax = e.target.value; notify(false); }
+                        value: cfg.yMax,
+                        onInput: (e) => { cfg.yMax = e.target.value; notify(false); }
                     })
                 ])
             ]),
             createEl('div', { className: 'vtp-subbox' }, [
                 createEl('span', { className: 'vtp-label', textContent: 'Reference Lines' }),
                 createEl('div', { className: 'vtp-check-grid' }, [
-                    buildCheckbox('Zero Line (0)', config.refZero, (v) => { config.refZero = v; notify(false); }),
-                    buildCheckbox('Mean Line', config.refMean, (v) => { config.refMean = v; notify(false); }),
-                    buildCheckbox('Median Line', config.refMedian, (v) => { config.refMedian = v; notify(false); }),
-                    buildCheckbox('±1 SD Lines', config.refSd1, (v) => { config.refSd1 = v; notify(false); }),
-                    buildCheckbox('±2 SD Lines', config.refSd2, (v) => { config.refSd2 = v; notify(false); })
+                    buildCheckbox('Zero Line (0)', cfg.refZero, (v) => { cfg.refZero = v; notify(false); }),
+                    buildCheckbox('Mean Line', cfg.refMean, (v) => { cfg.refMean = v; notify(false); }),
+                    buildCheckbox('Median Line', cfg.refMedian, (v) => { cfg.refMedian = v; notify(false); }),
+                    buildCheckbox('±1 SD Lines', cfg.refSd1, (v) => { cfg.refSd1 = v; notify(false); }),
+                    buildCheckbox('±2 SD Lines', cfg.refSd2, (v) => { cfg.refSd2 = v; notify(false); })
                 ]),
                 createEl('div', { className: 'vtp-field' }, [
                     createEl('span', { className: 'vtp-label', textContent: 'Custom Reference Y Value' }),
                     createEl('input', {
                         type: 'number', step: 'any', className: 'vtp-input', placeholder: 'Optional numeric threshold',
-                        value: config.refCustomY,
-                        onInput: (e) => { config.refCustomY = e.target.value; notify(false); }
+                        value: cfg.refCustomY,
+                        onInput: (e) => { cfg.refCustomY = e.target.value; notify(false); }
                     })
                 ])
             ])
@@ -1037,24 +959,24 @@ export function renderCustomPanel(container, ...rawArgs) {
                         createEl('span', { className: 'vtp-hint', textContent: 'Start (X or Row#)' }),
                         createEl('input', {
                             type: 'text', className: 'vtp-input', placeholder: 'e.g. 2020',
-                            value: config.shadeStart,
-                            onInput: (e) => { config.shadeStart = e.target.value; notify(false); }
+                            value: cfg.shadeStart,
+                            onInput: (e) => { cfg.shadeStart = e.target.value; notify(false); }
                         })
                     ]),
                     createEl('div', { className: 'vtp-field' }, [
                         createEl('span', { className: 'vtp-hint', textContent: 'End (X or Row#)' }),
                         createEl('input', {
                             type: 'text', className: 'vtp-input', placeholder: 'e.g. 2021',
-                            value: config.shadeEnd,
-                            onInput: (e) => { config.shadeEnd = e.target.value; notify(false); }
+                            value: cfg.shadeEnd,
+                            onInput: (e) => { cfg.shadeEnd = e.target.value; notify(false); }
                         })
                     ]),
                     createEl('div', { className: 'vtp-field' }, [
                         createEl('span', { className: 'vtp-hint', textContent: 'Band Label' }),
                         createEl('input', {
                             type: 'text', className: 'vtp-input', placeholder: 'Shock',
-                            value: config.shadeLabel,
-                            onInput: (e) => { config.shadeLabel = e.target.value; notify(false); }
+                            value: cfg.shadeLabel,
+                            onInput: (e) => { cfg.shadeLabel = e.target.value; notify(false); }
                         })
                     ])
                 ])
@@ -1066,8 +988,8 @@ export function renderCustomPanel(container, ...rawArgs) {
                 createEl('span', { className: 'vtp-label', textContent: 'Color Palette' }),
                 buildSelect(
                     Object.entries(CHART_PALETTES).map(([k, p]) => ({ value: k, label: p.name })),
-                    config.palette,
-                    (val) => { config.palette = val; notify(false); }
+                    cfg.palette,
+                    (val) => { cfg.palette = val; notify(false); }
                 )
             ]),
             createEl('div', { className: 'vtp-field' }, [
@@ -1079,7 +1001,7 @@ export function renderCustomPanel(container, ...rawArgs) {
                     { value: 'inside-tr', label: 'Inside TR' },
                     { value: 'inside-tl', label: 'Inside TL' },
                     { value: 'none', label: 'Hidden' }
-                ], config.legendPos, (val) => { config.legendPos = val; notify(false); })
+                ], cfg.legendPos, (val) => { cfg.legendPos = val; notify(false); })
             ]),
             createEl('div', { className: 'vtp-field' }, [
                 createEl('span', { className: 'vtp-label', textContent: 'Aspect Ratio' }),
@@ -1088,7 +1010,7 @@ export function renderCustomPanel(container, ...rawArgs) {
                     { value: 'wide', label: 'Wide (16:7)' },
                     { value: 'tall', label: 'Tall' },
                     { value: 'square', label: 'Square' }
-                ], config.aspectPreset, (val) => { config.aspectPreset = val; notify(false); })
+                ], cfg.aspectPreset, (val) => { cfg.aspectPreset = val; notify(false); })
             ])
         ]));
 
@@ -1105,29 +1027,32 @@ export function renderCustomPanel(container, ...rawArgs) {
     draw();
 }
 
-export function onVariableRenamed(config, oldName, newName) {
-    if (!config) return config;
-    if (Array.isArray(config.yVars)) {
-        config.yVars = config.yVars.map((v) => (v === oldName ? newName : v));
+export function onVariableRenamed(rootConfig, oldName, newName) {
+    const cfg = resolveCustomState(rootConfig);
+    if (Array.isArray(cfg.yVars)) {
+        cfg.yVars = cfg.yVars.map((v) => (v === oldName ? newName : v));
     }
-    if (Array.isArray(config.rightAxisVars)) {
-        config.rightAxisVars = config.rightAxisVars.map((v) => (v === oldName ? newName : v));
+    if (Array.isArray(cfg.rightAxisVars)) {
+        cfg.rightAxisVars = cfg.rightAxisVars.map((v) => (v === oldName ? newName : v));
     }
     for (const field of ['xVar', 'groupVar', 'facetVar', 'sizeVar']) {
-        if (config[field] === oldName) config[field] = newName;
+        if (cfg[field] === oldName) cfg[field] = newName;
     }
-    return config;
+    return rootConfig;
 }
 
-export function onDataMutated(config, dataContext) {
-    if (!config) return config;
-    const vars = extractVariablesFromSource(dataContext);
-    if (!Array.isArray(vars)) return config;
-    const existing = new Set(vars.map((v) => (typeof v === 'string' ? v : String(v.name ?? v.id ?? ''))));
-    if (Array.isArray(config.yVars)) config.yVars = config.yVars.filter((v) => existing.has(v));
-    if (Array.isArray(config.rightAxisVars)) config.rightAxisVars = config.rightAxisVars.filter((v) => existing.has(v));
+export function onDataMutated(rootConfig, variables) {
+    const cfg = resolveCustomState(rootConfig);
+    const varList = Array.isArray(variables)
+        ? variables
+        : (Array.isArray(variables?.variables) ? variables.variables : null);
+    if (!varList) return rootConfig;
+
+    const existing = new Set(varList.map((v) => (typeof v === 'string' ? v : String(v.name ?? ''))));
+    if (Array.isArray(cfg.yVars)) cfg.yVars = cfg.yVars.filter((v) => existing.has(v));
+    if (Array.isArray(cfg.rightAxisVars)) cfg.rightAxisVars = cfg.rightAxisVars.filter((v) => existing.has(v));
     for (const field of ['xVar', 'groupVar', 'facetVar', 'sizeVar']) {
-        if (config[field] && !existing.has(config[field])) config[field] = '';
+        if (cfg[field] && !existing.has(cfg[field])) cfg[field] = '';
     }
-    return config;
+    return rootConfig;
 }
