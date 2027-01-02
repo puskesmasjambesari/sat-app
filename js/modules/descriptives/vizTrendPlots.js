@@ -1,7 +1,12 @@
 /**
  * js/modules/descriptives/vizTrendPlots.js
- * Trend & Data Visualization Module for Statistikian Analytic Tools (SAT)
+ * Trend & Data Visualization Module for Statistikian Analytic Tools (SAT) — v1.1
  * Category: Descriptives | Engine: js-sync | customPanel: true
+ * Reuses:
+ *   - js/core/charts/chartCore.js
+ *   - js/core/charts/vizMathCore.js (applyPanelSeriesTransform, domain tracking, SD=NaN at N<=1)
+ *   - js/core/charts/vizRenderers.js
+ *   - js/modules/timeseries/tsCore.js (buildSortedTimeOrder)
  */
 
 import {
@@ -17,6 +22,7 @@ import {
     filterFinite,
     computeSummaryStats,
     applySeriesTransform,
+    applyPanelSeriesTransform,
     computeBoxplotStats,
     fitParametricTrend,
     computeHpFilter,
@@ -36,6 +42,8 @@ import {
 } from '../../core/charts/vizRenderers.js';
 
 import { buildSortedTimeOrder } from '../timeseries/tsCore.js';
+
+const LAG_OR_BASE_TRANSFORMS = new Set(['d1', 'd2', 'ds', 'pct', 'yoy', 'index100']);
 
 function unwrapCustomConfig(config) {
     const base = getDefaultCustomConfig();
@@ -67,13 +75,16 @@ function formatLabel(dataContext, varName, rawVal) {
     return String(rawVal);
 }
 
-function resolveSortedIndices(rawCol, rowIndices) {
+/**
+ * Returns local index permutation [0..rowIndices.length-1] ordered by rawCol[rowIndices[k]].
+ */
+function resolveLocalTimeOrder(rawCol, rowIndices) {
     const subCol = rowIndices.map((i) => rawCol[i]);
     try {
         const res = buildSortedTimeOrder(subCol);
         const ord = Array.isArray(res) ? res : (res?.order || res?.indices);
         if (Array.isArray(ord) && ord.length === rowIndices.length && ord.every((idx) => Number.isInteger(idx) && idx >= 0 && idx < rowIndices.length)) {
-            return ord.map((localIdx) => rowIndices[localIdx]);
+            return ord;
         }
     } catch (_) {
         // Fallback comparator below
@@ -83,7 +94,7 @@ function resolveSortedIndices(rawCol, rowIndices) {
         const v = rawCol[rowIdx];
         const num = toNum(v);
         const ts = !Number.isFinite(num) && v ? Date.parse(String(v)) : NaN;
-        return { rowIdx, pos, num, ts, str: String(v ?? '') };
+        return { pos, num, ts, str: String(v ?? '') };
     });
 
     const allNum = mapped.every((m) => Number.isFinite(m.num));
@@ -94,7 +105,59 @@ function resolveSortedIndices(rawCol, rowIndices) {
         if (allDate) return a.ts - b.ts || a.pos - b.pos;
         return a.str.localeCompare(b.str, undefined, { numeric: true }) || a.pos - b.pos;
     });
-    return mapped.map((m) => m.rowIdx);
+    return mapped.map((m) => m.pos);
+}
+
+function resolveSortedIndices(rawCol, rowIndices) {
+    const localOrd = resolveLocalTimeOrder(rawCol, rowIndices);
+    return localOrd.map((localIdx) => rowIndices[localIdx]);
+}
+
+/**
+ * Builds panel context (entityLabels + chronological local timeOrder) for a slice when groupVar is set.
+ */
+function buildPanelTransformContext(dataContext, rowIndices, opts, alreadySortedByTime = false) {
+    if (!opts.groupVar) return null;
+    const grpCol = dataContext.getColumn(opts.groupVar);
+    if (!grpCol) return null;
+
+    const entityLabels = rowIndices.map((rIdx) => formatLabel(dataContext, opts.groupVar, grpCol[rIdx]));
+    let timeOrder = null;
+    if (!alreadySortedByTime && opts.xVar) {
+        const xCol = dataContext.getColumn(opts.xVar);
+        if (xCol) timeOrder = resolveLocalTimeOrder(xCol, rowIndices);
+    }
+    return { entityLabels, timeOrder };
+}
+
+/**
+ * Applies either panel-aware or univariate non-destructive transformation to a slice of a numeric column.
+ */
+function transformSliceColumn(dataContext, varName, rowIndices, opts, panelCtx = null, forceRaw = false) {
+    const col = dataContext.getColumn(varName) || [];
+    const rawVals = rowIndices.map((rIdx) => toNum(col[rIdx]));
+    if (forceRaw || !opts.transform || opts.transform === 'level') {
+        return {
+            values: rawVals.map((v) => (Number.isFinite(v) ? v : null)),
+            labelSuffix: '',
+            droppedNonPositive: 0,
+            panelAware: false,
+            entityCount: 0
+        };
+    }
+
+    if (panelCtx && LAG_OR_BASE_TRANSFORMS.has(opts.transform)) {
+        return applyPanelSeriesTransform(rawVals, panelCtx.entityLabels, opts.transform, {
+            seasonalPeriod: opts.seasonalPeriod,
+            timeOrder: panelCtx.timeOrder
+        });
+    }
+
+    return {
+        ...applySeriesTransform(rawVals, opts.transform, { seasonalPeriod: opts.seasonalPeriod }),
+        panelAware: false,
+        entityCount: 0
+    };
 }
 
 function resolveShadedBands(config, xLabels) {
@@ -130,6 +193,7 @@ function resolveShadedBands(config, xLabels) {
 function buildRenderOpts(cfg) {
     return {
         ...cfg,
+        transformScope: cfg.transformScope === 'xy' ? 'xy' : 'y-only',
         yMin: parseOptionalNumber(cfg.yMin),
         yMax: parseOptionalNumber(cfg.yMax),
         refCustomY: parseOptionalNumber(cfg.refCustomY),
@@ -162,7 +226,7 @@ function aggregateValues(vals, method = 'mean') {
 function buildFacetSlices(dataContext, cfg, totalN) {
     const allIdx = Array.from({ length: totalN }, (_, i) => i);
     if (!cfg.facetVar) {
-        return { slices: [{ facetLabel: '', indices: allIdx }], truncated: 0 };
+        return { slices: [{ facetLabel: '', indices: allIdx }], truncated: 0, totalUnique: 1, avgPerFacet: totalN };
     }
     const fCol = dataContext.getColumn(cfg.facetVar) || [];
     const map = new Map();
@@ -173,12 +237,14 @@ function buildFacetSlices(dataContext, cfg, totalN) {
     }
     const entries = Array.from(map.entries());
     const maxFacets = 12;
-    const truncated = Math.max(0, entries.length - maxFacets);
+    const totalUnique = entries.length;
+    const avgPerFacet = totalN / Math.max(1, totalUnique);
+    const truncated = Math.max(0, totalUnique - maxFacets);
     const slices = entries.slice(0, maxFacets).map(([lbl, indices]) => ({
         facetLabel: `${cfg.facetVar} = ${lbl}`,
         indices
     }));
-    return { slices, truncated };
+    return { slices, truncated, totalUnique, avgPerFacet };
 }
 
 function buildCorrelationTableBlock(corrMatrix, facetLabel = '') {
@@ -239,7 +305,7 @@ const vizTrendPlotsModule = {
             const sub = cfg.subType || 'line-symbol';
 
             if (yVars.length === 0) {
-                errors.push('Select at least one numeric variable in Series / Y Variables.');
+                errors.push('Select at least one numeric variable in Selected Series to Analyze.');
             }
             if (fam === 'time-trend' && sub === 'area-band' && yVars.length < 2) {
                 errors.push('Area Band (Min–Max Envelope) requires at least 2 numeric series.');
@@ -269,7 +335,6 @@ const vizTrendPlotsModule = {
             }
         }
 
-        // Compatible with both array-returning and { valid, errors } runner contracts
         errors.valid = errors.length === 0;
         errors.ok = errors.length === 0;
         errors.errors = [...errors];
@@ -295,18 +360,20 @@ const vizTrendPlotsModule = {
 
         const blocks = [];
         const notes = [];
-        const { slices, truncated } = buildFacetSlices(dataContext, opts, totalN);
+        const warnings = [];
+        const domainWarnings = [];
+        const { slices, truncated, totalUnique, avgPerFacet } = buildFacetSlices(dataContext, opts, totalN);
 
-        if (truncated > 0) {
-            blocks.push({
-                type: 'notice',
-                level: 'warning',
-                title: 'Facet Limit Applied',
-                message: `Facet variable "${opts.facetVar}" contains ${slices.length + truncated} unique levels; displaying the first ${slices.length} levels.`
-            });
+        if (opts.facetVar && (truncated > 0 || avgPerFacet <= 2)) {
+            warnings.push(
+                `Facet variable "${opts.facetVar}" has ${totalUnique} unique values (avg N = ${avgPerFacet.toFixed(1)} per facet)` +
+                (truncated > 0 ? `; displaying the first ${slices.length} levels.` : '. Faceting works best with categorical grouping variables.')
+            );
         }
 
         let totalDroppedNonPos = 0;
+        let usedPanelAwareTransform = false;
+        let panelEntityCount = 0;
         const summaryRows = [];
         const fitRows = [];
 
@@ -316,10 +383,12 @@ const vizTrendPlotsModule = {
         if (fam === 'time-trend') {
             const xRawCol = opts.xVar ? (dataContext.getColumn(opts.xVar) || []) : null;
             const grpCol = opts.groupVar ? (dataContext.getColumn(opts.groupVar) || []) : null;
+            let dupTimeWarned = false;
 
             for (const slice of slices) {
                 const subTag = slice.facetLabel ? `Facet: ${slice.facetLabel} (N = ${slice.indices.length})` : '';
 
+                // 1A. Panel Spaghetti + Cross-Sectional Mean
                 if (sub === 'panel-spaghetti') {
                     const yCol = dataContext.getColumn(yVars[0]) || [];
                     const timeSet = new Map();
@@ -350,53 +419,84 @@ const vizTrendPlotsModule = {
                         transformSuffix = tr.labelSuffix;
                         panelEntities.push({ label: eLbl, values: tr.values });
                     }
+                    if (LAG_OR_BASE_TRANSFORMS.has(opts.transform)) {
+                        usedPanelAwareTransform = true;
+                        panelEntityCount = panelEntities.length;
+                    }
 
                     const xNumeric = orderedTimes.map((t) => toNum(t.raw));
                     const isNumericX = xNumeric.every(Number.isFinite) && orderedTimes.length > 1;
+                    const seriesDisp = `${yVars[0]}${transformSuffix}`;
                     const svg = renderTimeTrendSvg({
                         panelEntities,
                         xLabels: orderedTimes.map((t) => t.label),
                         xNumeric: isNumericX ? xNumeric : null,
                         isNumericX,
                         xAxisLabel: opts.xVar,
-                        yLeftLabel: `${yVars[0]}${transformSuffix}`,
-                        title: `Panel Spaghetti Plot — ${yVars[0]}${transformSuffix}`,
+                        yLeftLabel: seriesDisp,
+                        title: `Panel Spaghetti Plot — ${seriesDisp}`,
                         subtitle: subTag || `Entities = ${panelEntities.length}, Time Periods = ${orderedTimes.length}`
                     }, opts);
 
-                    blocks.push({ type: 'chart', title: `Panel Spaghetti — ${yVars[0]}${slice.facetLabel ? ` (${slice.facetLabel})` : ''}`, renderType: 'svg', svg });
+                    blocks.push({ type: 'chart', title: `Panel Spaghetti — ${seriesDisp}${slice.facetLabel ? ` (${slice.facetLabel})` : ''}`, renderType: 'svg', svg });
 
                     const allPanelVals = panelEntities.flatMap((e) => e.values);
                     const st = computeSummaryStats(allPanelVals, 'r6');
                     summaryRows.push({
-                        series: slice.facetLabel ? `${yVars[0]} (${slice.facetLabel})` : `${yVars[0]} (${panelEntities.length} entities)`,
+                        series: slice.facetLabel
+                            ? `${seriesDisp} [${slice.facetLabel}] (${panelEntities.length} entities)`
+                            : `${seriesDisp} (${panelEntities.length} entities)`,
                         n: st.n, missing: st.missing, mean: fmtNum(st.mean, 4), sd: fmtNum(st.sd, 4),
                         min: fmtNum(st.min, 4), median: fmtNum(st.median, 4), max: fmtNum(st.max, 4), pctChange: '—'
                     });
                     continue;
                 }
 
+                // 1B. Standard Single / Multi-Series Time & Trend
                 const orderedIdx = (xRawCol && opts.sortByX)
                     ? resolveSortedIndices(xRawCol, slice.indices)
                     : slice.indices;
 
                 const xLabels = orderedIdx.map((rIdx, i) => (xRawCol ? formatLabel(dataContext, opts.xVar, xRawCol[rIdx]) : String(i + 1)));
+
+                // Detect repeated timestamps without Panel ID (common panel-data pitfall)
+                if (xRawCol && !grpCol && !dupTimeWarned && xLabels.length > 1) {
+                    const uniqueCount = new Set(xLabels).size;
+                    if (uniqueCount < xLabels.length) {
+                        dupTimeWarned = true;
+                        warnings.push(
+                            `Duplicate X/Time values detected (${xLabels.length - uniqueCount} repeated timestamps across ${xLabels.length} rows) without a Group / Panel ID. ` +
+                            `If this is panel data, assign Entity ID in "Group / Panel ID / Hue" (for within-entity transforms) or use "Panel Spaghetti + Mean".`
+                        );
+                    }
+                }
+
+                const panelCtx = buildPanelTransformContext(dataContext, orderedIdx, opts, Boolean(xRawCol && opts.sortByX));
                 const xNumArr = xRawCol ? orderedIdx.map((rIdx) => toNum(xRawCol[rIdx])) : null;
                 const isNumericX = Boolean(xNumArr && xNumArr.length > 1 && xNumArr.every(Number.isFinite));
                 const xCoord = orderedIdx.map((_, i) => (isNumericX ? xNumArr[i] : i + 1));
 
                 const seriesList = yVars.map((vName) => {
-                    const col = dataContext.getColumn(vName) || [];
-                    const rawVals = orderedIdx.map((rIdx) => toNum(col[rIdx]));
-                    const tr = applySeriesTransform(rawVals, opts.transform, { seasonalPeriod: opts.seasonalPeriod });
+                    const tr = transformSliceColumn(dataContext, vName, orderedIdx, opts, panelCtx, false);
                     totalDroppedNonPos += tr.droppedNonPositive;
+                    if (tr.panelAware) {
+                        usedPanelAwareTransform = true;
+                        panelEntityCount = tr.entityCount;
+                    }
                     const label = `${vName}${tr.labelSuffix}`;
                     const axis = opts.rightAxisVars.includes(vName) ? 'right' : 'left';
 
                     let precomputedFit = null;
                     if (opts.trendFit && opts.trendFit !== 'none') {
                         precomputedFit = fitParametricTrend(xCoord, tr.values, opts.trendFit, { confLevel: 0.95 });
-                        if (precomputedFit.ok) {
+                        if (precomputedFit.droppedDomainCount > 0) {
+                            domainWarnings.push(
+                                `${opts.trendFit.toUpperCase()} fit for "${label}" excluded ${precomputedFit.droppedDomainCount} non-positive observation(s) (≤ 0); estimated on N = ${precomputedFit.n} of ${precomputedFit.finitePairs} valid pairs.`
+                            );
+                        }
+                        if (!precomputedFit.ok) {
+                            domainWarnings.push(`Trend fit skipped for "${label}": ${precomputedFit.error}`);
+                        } else {
                             fitRows.push({
                                 series: slice.facetLabel ? `${label} [${slice.facetLabel}]` : label,
                                 model: opts.trendFit.toUpperCase(),
@@ -529,13 +629,17 @@ const vizTrendPlotsModule = {
 
             for (const slice of slices) {
                 const subTag = slice.facetLabel ? `Facet: ${slice.facetLabel}` : '';
+                const panelCtx = buildPanelTransformContext(dataContext, slice.indices, opts, false);
                 let groups = [];
                 let primaryLabel = yVars[0];
 
                 if (grpCol) {
-                    const col = dataContext.getColumn(yVars[0]) || [];
-                    const trFull = applySeriesTransform(slice.indices.map((i) => toNum(col[i])), opts.transform, { seasonalPeriod: opts.seasonalPeriod });
+                    const trFull = transformSliceColumn(dataContext, yVars[0], slice.indices, opts, panelCtx, false);
                     totalDroppedNonPos += trFull.droppedNonPositive;
+                    if (trFull.panelAware) {
+                        usedPanelAwareTransform = true;
+                        panelEntityCount = trFull.entityCount;
+                    }
                     primaryLabel = `${yVars[0]}${trFull.labelSuffix}`;
 
                     const gMap = new Map();
@@ -548,8 +652,7 @@ const vizTrendPlotsModule = {
                     groups = Array.from(gMap.entries()).map(([label, obj]) => ({ label, values: obj.values, rowLabels: obj.rowLabels }));
                 } else {
                     groups = yVars.map((vName) => {
-                        const col = dataContext.getColumn(vName) || [];
-                        const tr = applySeriesTransform(slice.indices.map((i) => toNum(col[i])), opts.transform, { seasonalPeriod: opts.seasonalPeriod });
+                        const tr = transformSliceColumn(dataContext, vName, slice.indices, opts, null, false);
                         totalDroppedNonPos += tr.droppedNonPositive;
                         return {
                             label: `${vName}${tr.labelSuffix}`,
@@ -648,10 +751,13 @@ const vizTrendPlotsModule = {
         // =====================================================================
         else if (fam === 'xy-rel') {
             const grpCol = opts.groupVar ? (dataContext.getColumn(opts.groupVar) || []) : null;
+            const applyToX = opts.transformScope === 'xy';
 
             for (const slice of slices) {
                 const subTag = slice.facetLabel ? `Facet: ${slice.facetLabel}` : '';
+                const panelCtx = buildPanelTransformContext(dataContext, slice.indices, opts, false);
 
+                // 3A. Scatterplot Matrix (SPLOM)
                 if (sub === 'splom') {
                     const splomNames = [...yVars];
                     if (opts.xVar && !splomNames.includes(opts.xVar)) {
@@ -666,9 +772,13 @@ const vizTrendPlotsModule = {
                     }
 
                     const seriesList = cappedNames.map((vName) => {
-                        const col = dataContext.getColumn(vName) || [];
-                        const tr = applySeriesTransform(slice.indices.map((i) => toNum(col[i])), opts.transform, { seasonalPeriod: opts.seasonalPeriod });
+                        const keepRaw = !applyToX && opts.xVar && vName === opts.xVar && !yVars.includes(vName);
+                        const tr = transformSliceColumn(dataContext, vName, slice.indices, opts, panelCtx, keepRaw);
                         totalDroppedNonPos += tr.droppedNonPositive;
+                        if (tr.panelAware) {
+                            usedPanelAwareTransform = true;
+                            panelEntityCount = tr.entityCount;
+                        }
                         return { label: `${vName}${tr.labelSuffix}`, values: tr.values };
                     });
 
@@ -701,13 +811,17 @@ const vizTrendPlotsModule = {
                     continue;
                 }
 
+                // 3B. XY Scatter, Connected Path, Bubble, Joint/Marginal
                 const useFirstYAsX = !opts.xVar && yVars.length >= 2;
                 const xName = useFirstYAsX ? yVars[0] : opts.xVar;
                 const activeYNames = useFirstYAsX ? yVars.slice(1) : yVars;
 
-                const xColRaw = dataContext.getColumn(xName) || [];
-                const trX = applySeriesTransform(slice.indices.map((i) => toNum(xColRaw[i])), opts.transform, { seasonalPeriod: opts.seasonalPeriod });
+                const trX = transformSliceColumn(dataContext, xName, slice.indices, opts, panelCtx, !applyToX);
                 totalDroppedNonPos += trX.droppedNonPositive;
+                if (trX.panelAware) {
+                    usedPanelAwareTransform = true;
+                    panelEntityCount = trX.entityCount;
+                }
                 const xDispLabel = `${xName}${trX.labelSuffix}`;
 
                 const sizeColRaw = (sub === 'bubble' && opts.sizeVar) ? (dataContext.getColumn(opts.sizeVar) || []) : null;
@@ -717,9 +831,12 @@ const vizTrendPlotsModule = {
                 let yDispLabel = activeYNames[0];
 
                 if (grpCol) {
-                    const yColRaw = dataContext.getColumn(activeYNames[0]) || [];
-                    const trY = applySeriesTransform(slice.indices.map((i) => toNum(yColRaw[i])), opts.transform, { seasonalPeriod: opts.seasonalPeriod });
+                    const trY = transformSliceColumn(dataContext, activeYNames[0], slice.indices, opts, panelCtx, false);
                     totalDroppedNonPos += trY.droppedNonPositive;
+                    if (trY.panelAware) {
+                        usedPanelAwareTransform = true;
+                        panelEntityCount = trY.entityCount;
+                    }
                     yDispLabel = `${activeYNames[0]}${trY.labelSuffix}`;
 
                     const gMap = new Map();
@@ -735,8 +852,7 @@ const vizTrendPlotsModule = {
                     groups = Array.from(gMap.entries()).map(([label, obj]) => ({ label, ...obj }));
                 } else {
                     groups = activeYNames.map((yName) => {
-                        const yColRaw = dataContext.getColumn(yName) || [];
-                        const trY = applySeriesTransform(slice.indices.map((i) => toNum(yColRaw[i])), opts.transform, { seasonalPeriod: opts.seasonalPeriod });
+                        const trY = transformSliceColumn(dataContext, yName, slice.indices, opts, null, false);
                         totalDroppedNonPos += trY.droppedNonPositive;
                         return {
                             label: `${yName}${trY.labelSuffix}`,
@@ -746,16 +862,23 @@ const vizTrendPlotsModule = {
                             rowLabels: slice.indices.map((rIdx) => String(rIdx + 1))
                         };
                     });
-                    yDispLabel = groups.length === 1 ? groups[0].label : 'Y Series';
+                    yDispLabel = groups.length === 1 ? groups[0].label : activeYNames.join(', ');
                 }
+
+                // Multi-Y without Group must fit per Y series (never pool distinct Y variables)
+                const isMultiYUnpooled = !grpCol && groups.length > 1;
+                const scatterOpts = {
+                    ...opts,
+                    fitByGroup: opts.fitByGroup || isMultiYUnpooled
+                };
 
                 const svg = renderScatterJointSvg({
                     xLabel: xDispLabel,
-                    yLabel: yDispLabel,
+                    yLabel: groups.length === 1 ? groups[0].label : (grpCol ? yDispLabel : 'Y Series'),
                     sizeLabel: opts.sizeVar || '',
                     groups,
                     subtitle: subTag
-                }, opts);
+                }, scatterOpts);
 
                 blocks.push({
                     type: 'chart',
@@ -764,25 +887,51 @@ const vizTrendPlotsModule = {
                     svg
                 });
 
-                const allX = groups.flatMap((g) => g.x);
-                const allY = groups.flatMap((g) => g.y);
-                const corr = computeCorrelationMatrix([
-                    { label: xDispLabel, values: allX },
-                    { label: yDispLabel, values: allY }
-                ], 'pearson');
                 const modelToFit = opts.trendFit && opts.trendFit !== 'none' ? opts.trendFit : 'linear';
-                const fit = fitParametricTrend(allX, allY, modelToFit, { confLevel: 0.95 });
+                const pushBivariateRow = (pairLabel, xv, yv) => {
+                    const corr = computeCorrelationMatrix([
+                        { label: xDispLabel, values: xv },
+                        { label: pairLabel, values: yv }
+                    ], 'pearson');
+                    const fit = fitParametricTrend(xv, yv, modelToFit, { confLevel: 0.95 });
+                    if (opts.trendFit && opts.trendFit !== 'none') {
+                        if (fit.droppedDomainCount > 0) {
+                            domainWarnings.push(
+                                `${modelToFit.toUpperCase()} fit for "${pairLabel}" excluded ${fit.droppedDomainCount} non-positive observation(s) (≤ 0); estimated on N = ${fit.n} of ${fit.finitePairs} valid pairs.`
+                            );
+                        }
+                        if (!fit.ok) {
+                            domainWarnings.push(`Trend fit skipped for "${pairLabel}": ${fit.error}`);
+                        }
+                    }
+                    fitRows.push({
+                        pair: slice.facetLabel ? `${pairLabel} [${slice.facetLabel}]` : pairLabel,
+                        n: corr.n[0][1],
+                        r: fmtNum(corr.r[0][1], 4),
+                        pCorr: formatPValue(corr.p[0][1]),
+                        model: modelToFit.toUpperCase(),
+                        fitN: fit.ok ? fit.n : '—',
+                        equation: fit.ok ? fit.equation : '—',
+                        r2: fit.ok ? fmtNum(fit.r2, 4) : '—',
+                        rmse: fit.ok ? fmtNum(fit.rmse, 4) : '—'
+                    });
+                };
 
-                fitRows.push({
-                    pair: slice.facetLabel ? `${yDispLabel} ~ ${xDispLabel} [${slice.facetLabel}]` : `${yDispLabel} ~ ${xDispLabel}`,
-                    n: corr.n[0][1],
-                    r: fmtNum(corr.r[0][1], 4),
-                    pCorr: formatPValue(corr.p[0][1]),
-                    model: modelToFit.toUpperCase(),
-                    equation: fit.ok ? fit.equation : '—',
-                    r2: fit.ok ? fmtNum(fit.r2, 4) : '—',
-                    rmse: fit.ok ? fmtNum(fit.rmse, 4) : '—'
-                });
+                if (isMultiYUnpooled) {
+                    // Separate row for each Y variable against X (no artificial pooling)
+                    for (const g of groups) {
+                        pushBivariateRow(`${g.label} ~ ${xDispLabel}`, g.x, g.y);
+                    }
+                } else {
+                    const allX = groups.flatMap((g) => g.x);
+                    const allY = groups.flatMap((g) => g.y);
+                    pushBivariateRow(`${yDispLabel} ~ ${xDispLabel}`, allX, allY);
+                    if (grpCol && opts.fitByGroup && groups.length > 1) {
+                        for (const g of groups) {
+                            pushBivariateRow(`${yDispLabel} ~ ${xDispLabel} (${opts.groupVar}=${g.label})`, g.x, g.y);
+                        }
+                    }
+                }
             }
 
             if (opts.showSummaryTable && fitRows.length > 0) {
@@ -795,6 +944,7 @@ const vizTrendPlotsModule = {
                         { key: 'r', label: 'Pearson r', align: 'right' },
                         { key: 'pCorr', label: 'p (r)', align: 'right' },
                         { key: 'model', label: 'Fit Model', align: 'left' },
+                        { key: 'fitN', label: 'Fit N', align: 'right' },
                         { key: 'equation', label: 'Equation', align: 'left' },
                         { key: 'r2', label: 'R²', align: 'right' },
                         { key: 'rmse', label: 'RMSE', align: 'right' }
@@ -813,12 +963,16 @@ const vizTrendPlotsModule = {
 
             for (const slice of slices) {
                 const subTag = slice.facetLabel ? `Facet: ${slice.facetLabel}` : '';
+                const panelCtx = buildPanelTransformContext(dataContext, slice.indices, opts, false);
 
                 if (sub === 'corr-heatmap') {
                     const seriesList = yVars.map((vName) => {
-                        const col = dataContext.getColumn(vName) || [];
-                        const tr = applySeriesTransform(slice.indices.map((i) => toNum(col[i])), opts.transform, { seasonalPeriod: opts.seasonalPeriod });
+                        const tr = transformSliceColumn(dataContext, vName, slice.indices, opts, panelCtx, false);
                         totalDroppedNonPos += tr.droppedNonPositive;
+                        if (tr.panelAware) {
+                            usedPanelAwareTransform = true;
+                            panelEntityCount = tr.entityCount;
+                        }
                         return { label: `${vName}${tr.labelSuffix}`, values: tr.values };
                     });
                     const corrMatrix = computeCorrelationMatrix(seriesList, opts.corrMethod || 'pearson');
@@ -832,9 +986,12 @@ const vizTrendPlotsModule = {
 
                 if (sub === 'parallel-profile') {
                     const seriesList = yVars.map((vName) => {
-                        const col = dataContext.getColumn(vName) || [];
-                        const tr = applySeriesTransform(slice.indices.map((i) => toNum(col[i])), opts.transform, { seasonalPeriod: opts.seasonalPeriod });
+                        const tr = transformSliceColumn(dataContext, vName, slice.indices, opts, panelCtx, false);
                         totalDroppedNonPos += tr.droppedNonPositive;
+                        if (tr.panelAware) {
+                            usedPanelAwareTransform = true;
+                            panelEntityCount = tr.entityCount;
+                        }
                         return { label: `${vName}${tr.labelSuffix}`, values: tr.values };
                     });
                     let groupIndex = null;
@@ -883,6 +1040,7 @@ const vizTrendPlotsModule = {
                     continue;
                 }
 
+                // 4C. Clustered Bar, Stacked Bar, 100% Stacked Bar, Stacked Area
                 const catSourceCol = xRawCol || grpCol;
                 const catVarName = xRawCol ? opts.xVar : (grpCol ? opts.groupVar : '');
                 const pivotByGroup = Boolean(xRawCol && grpCol && yVars.length === 1);
@@ -892,15 +1050,20 @@ const vizTrendPlotsModule = {
 
                 if (catSourceCol) {
                     const catBuckets = new Map();
-                    for (const rIdx of slice.indices) {
+                    slice.indices.forEach((rIdx, localPos) => {
                         const cLbl = formatLabel(dataContext, catVarName, catSourceCol[rIdx]);
                         if (!catBuckets.has(cLbl)) catBuckets.set(cLbl, []);
-                        catBuckets.get(cLbl).push(rIdx);
-                    }
+                        catBuckets.get(cLbl).push({ rIdx, localPos });
+                    });
                     categories = Array.from(catBuckets.keys());
 
                     if (pivotByGroup) {
-                        const yCol = dataContext.getColumn(yVars[0]) || [];
+                        const trY = transformSliceColumn(dataContext, yVars[0], slice.indices, opts, panelCtx, false);
+                        totalDroppedNonPos += trY.droppedNonPositive;
+                        if (trY.panelAware) {
+                            usedPanelAwareTransform = true;
+                            panelEntityCount = trY.entityCount;
+                        }
                         const gNames = [];
                         const gSeen = new Set();
                         for (const rIdx of slice.indices) {
@@ -910,18 +1073,23 @@ const vizTrendPlotsModule = {
                         seriesList = gNames.map((gLbl) => ({
                             label: gLbl,
                             values: categories.map((cLbl) => {
-                                const rowsInCat = catBuckets.get(cLbl).filter((rIdx) => formatLabel(dataContext, opts.groupVar, grpCol[rIdx]) === gLbl);
-                                return aggregateValues(rowsInCat.map((rIdx) => toNum(yCol[rIdx])), opts.aggMethod);
+                                const entriesInCat = catBuckets.get(cLbl).filter((it) => formatLabel(dataContext, opts.groupVar, grpCol[it.rIdx]) === gLbl);
+                                return aggregateValues(entriesInCat.map((it) => trY.values[it.localPos]), opts.aggMethod);
                             })
                         }));
                     } else {
                         seriesList = yVars.map((vName) => {
-                            const col = dataContext.getColumn(vName) || [];
+                            const tr = transformSliceColumn(dataContext, vName, slice.indices, opts, panelCtx, false);
+                            totalDroppedNonPos += tr.droppedNonPositive;
+                            if (tr.panelAware) {
+                                usedPanelAwareTransform = true;
+                                panelEntityCount = tr.entityCount;
+                            }
                             return {
-                                label: vName,
+                                label: `${vName}${tr.labelSuffix}`,
                                 values: categories.map((cLbl) => {
-                                    const rowsInCat = catBuckets.get(cLbl);
-                                    return aggregateValues(rowsInCat.map((rIdx) => toNum(col[rIdx])), opts.aggMethod);
+                                    const entriesInCat = catBuckets.get(cLbl);
+                                    return aggregateValues(entriesInCat.map((it) => tr.values[it.localPos]), opts.aggMethod);
                                 })
                             };
                         });
@@ -933,8 +1101,7 @@ const vizTrendPlotsModule = {
                     }
                     categories = useIdx.map((rIdx) => String(rIdx + 1));
                     seriesList = yVars.map((vName) => {
-                        const col = dataContext.getColumn(vName) || [];
-                        const tr = applySeriesTransform(useIdx.map((i) => toNum(col[i])), opts.transform, { seasonalPeriod: opts.seasonalPeriod });
+                        const tr = transformSliceColumn(dataContext, vName, useIdx, opts, null, false);
                         totalDroppedNonPos += tr.droppedNonPositive;
                         return { label: `${vName}${tr.labelSuffix}`, values: tr.values };
                     });
@@ -957,20 +1124,26 @@ const vizTrendPlotsModule = {
                 });
 
                 if (opts.showSummaryTable) {
+                    const maxTableRows = 50;
+                    const truncatedTable = categories.length > maxTableRows;
                     const cols = [
                         { key: 'category', label: catVarName || 'Observation', align: 'left' },
                         ...seriesList.map((s, idx) => ({ key: `s_${idx}`, label: s.label, align: 'right' }))
                     ];
-                    const tRows = categories.slice(0, 50).map((cat, cIdx) => {
+                    const tRows = categories.slice(0, maxTableRows).map((cat, cIdx) => {
                         const row = { category: cat };
                         seriesList.forEach((s, sIdx) => {
                             row[`s_${sIdx}`] = fmtNum(s.values[cIdx], 4);
                         });
                         return row;
                     });
+                    if (truncatedTable) {
+                        notes.push(`Category table truncated to first ${maxTableRows} of ${categories.length} categories (all ${categories.length} plotted in SVG).`);
+                    }
                     blocks.push({
                         type: 'table',
                         title: `Category Values (${catSourceCol ? opts.aggMethod.toUpperCase() : 'RAW'})${slice.facetLabel ? ` — ${slice.facetLabel}` : ''}`,
+                        subtitle: truncatedTable ? `Showing first ${maxTableRows} of ${categories.length} categories (all categories plotted in chart)` : undefined,
                         columns: cols,
                         rows: tRows
                     });
@@ -978,6 +1151,25 @@ const vizTrendPlotsModule = {
             }
         }
 
+        // =====================================================================
+        // TECHNICAL NOTICES & WARNINGS (Pure Computation Metadata)
+        // =====================================================================
+        if (warnings.length > 0) {
+            blocks.push({
+                type: 'notice',
+                level: 'warning',
+                title: 'Data Structure Warning',
+                message: warnings.join(' ')
+            });
+        }
+        if (domainWarnings.length > 0) {
+            blocks.push({
+                type: 'notice',
+                level: 'warning',
+                title: 'Parametric Fit Domain Restriction',
+                message: domainWarnings.join(' ')
+            });
+        }
         if (totalDroppedNonPos > 0) {
             blocks.push({
                 type: 'notice',
@@ -987,7 +1179,9 @@ const vizTrendPlotsModule = {
             });
         }
         if (opts.transform !== 'level') {
-            notes.unshift(`Applied non-destructive transformation: ${opts.transform.toUpperCase()}.`);
+            const scopeStr = fam === 'xy-rel' ? ` (${opts.transformScope === 'xy' ? 'X & Y' : 'Y only'})` : '';
+            const panelStr = usedPanelAwareTransform ? ` — Panel-aware within ${panelEntityCount} "${opts.groupVar}" entities` : '';
+            notes.unshift(`Applied non-destructive transformation: ${opts.transform.toUpperCase()}${scopeStr}${panelStr}.`);
         }
         if (notes.length > 0) {
             blocks.push({
